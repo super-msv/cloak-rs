@@ -15,7 +15,7 @@ use cloak_policy::{Filter, Owner, Route, Rule, Subject};
 use cloak_reqwest::Connector;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpSocket, TcpStream, UdpSocket, UnixListener, UnixStream};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Notify, broadcast};
 
 use crate::config::Config;
@@ -115,7 +115,7 @@ pub struct Daemon {
     events: broadcast::Sender<Event>,
     history: Mutex<VecDeque<Event>>,
     direct_dns: Vec<SocketAddr>,
-    mark: Option<u32>,
+    bypass: Option<cloak_reqwest::Bypass>,
     /// While above zero, the daemon itself is making requests that pass
     /// through the TUN device (fetching server lists): look out for them.
     own_requests: AtomicUsize,
@@ -177,11 +177,15 @@ impl Daemon {
     /// Checks the configuration and runtime changes and connects the
     /// profiles in use. Server lists are fetched here, before the system's
     /// traffic is redirected.
-    pub async fn new(config: Config, mark: Option<u32>) -> Result<Arc<Daemon>, String> {
+    pub async fn new(
+        config: Config,
+        bypass: Option<cloak_reqwest::Bypass>,
+    ) -> Result<Arc<Daemon>, String> {
         let runtime = Runtime::load(&config);
         let policy = compile(&config, &runtime)?;
         cloak_policy::blocklist::resolve(&block_lists(&config, &runtime))?;
         let direct_dns = crate::config::parse_servers(&crate::system::direct_dns_servers(&config))?;
+        tracing::debug!("direct DNS servers: {direct_dns:?}");
         let (events, _) = broadcast::channel(1024);
         let daemon = Arc::new(Daemon {
             config: RwLock::new(Arc::new(config)),
@@ -193,7 +197,7 @@ impl Daemon {
             events,
             history: Mutex::new(VecDeque::new()),
             direct_dns,
-            mark,
+            bypass,
             own_requests: AtomicUsize::new(0),
             shutdown: Notify::new(),
             started: Instant::now(),
@@ -203,6 +207,18 @@ impl Daemon {
         daemon.connect_profiles(None).await?;
         daemon.load_blocklists(false).await;
         Ok(daemon)
+    }
+
+    /// Lets the kill switch pass every connected profile's servers, and
+    /// the direct DNS servers.
+    pub fn allow_servers(&self) {
+        for p in self.profiles.read().unwrap().values() {
+            if let Some(c) = &p.connector {
+                allow_endpoints(c);
+            }
+        }
+        let dns: Vec<IpAddr> = self.direct_dns.iter().map(|s| s.ip()).collect();
+        crate::system::allow(&dns);
     }
 
     fn config(&self) -> Arc<Config> {
@@ -238,7 +254,10 @@ impl Daemon {
                 None => base,
             };
             self.own_requests.fetch_add(1, Ordering::SeqCst);
-            let built = profiles::build(&options, self.mark).await;
+            let built = profiles::build(&options, self.bypass.clone()).await;
+            if let Ok(connector) = &built {
+                allow_endpoints(connector);
+            }
             self.own_requests.fetch_sub(1, Ordering::SeqCst);
             let profile = match built {
                 Ok(connector) => {
@@ -413,8 +432,8 @@ impl Daemon {
     async fn resolve_direct(&self, host: &str) -> io::Result<Vec<Ipv4Addr>> {
         use cloak_reqwest::dns::{Answer, TYPE_A, parse_response, query};
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-        if let Some(mark) = self.mark {
-            cloak_reqwest::set_socket_mark(&socket, mark)?;
+        if let Some(bypass) = &self.bypass {
+            bypass.apply(&socket, false)?;
         }
         let id: u16 = rand_id();
         let msg = query(id, host, TYPE_A)
@@ -474,9 +493,10 @@ impl Daemon {
         let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
         for addr in addrs {
             let socket = TcpSocket::new_v4()?;
-            if let Some(mark) = self.mark {
-                cloak_reqwest::set_socket_mark(&socket, mark)?;
+            if let Some(bypass) = &self.bypass {
+                bypass.apply(&socket, false)?;
             }
+            crate::system::allow(&[addr.into()]);
             match tokio::time::timeout(CONNECT_TIMEOUT, socket.connect((addr, port).into())).await {
                 Ok(Ok(s)) => return Ok(s),
                 Ok(Err(e)) => last = e,
@@ -591,6 +611,7 @@ impl Daemon {
         if let Err(e) = &result
             && event.kind == "connect"
         {
+            tracing::debug!("{target}:{port} ({route:?}) failed: {e}");
             event.kind = "error".into();
             event.error = Some(e.to_string());
         }
@@ -599,10 +620,15 @@ impl Daemon {
     }
 
     /// The control socket.
-    pub async fn serve(self: Arc<Self>, listener: UnixListener) {
+    pub async fn serve(self: Arc<Self>, mut listener: crate::ipc::Listener) {
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
+            let stream = match listener.accept().await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::debug!("control: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
             };
             let daemon = self.clone();
             tokio::spawn(async move {
@@ -613,8 +639,8 @@ impl Daemon {
         }
     }
 
-    async fn client(self: Arc<Self>, stream: UnixStream) -> io::Result<()> {
-        let (read, mut write) = stream.into_split();
+    async fn client(self: Arc<Self>, stream: impl crate::ipc::Conn) -> io::Result<()> {
+        let (read, mut write) = tokio::io::split(stream);
         let mut line = String::new();
         BufReader::new(read).read_line(&mut line).await?;
         let request: Request = match serde_json::from_str(&line) {
@@ -1105,14 +1131,25 @@ fn summary(c: &Connector) -> String {
     )
 }
 
-fn rand_id() -> u16 {
-    let mut b = [0u8; 2];
-    // SAFETY: a valid buffer of the given length.
-    unsafe { libc::getrandom(b.as_mut_ptr().cast(), 2, 0) };
-    u16::from_ne_bytes(b)
+/// Lets the kill switch pass a profile's VPN servers (where it can't tell
+/// cloak's own packets apart).
+fn allow_endpoints(connector: &Connector) {
+    let addrs: Vec<IpAddr> = connector
+        .endpoints()
+        .iter()
+        .map(|e| e.wireguard.server.ip())
+        .collect();
+    crate::system::allow(&addrs);
 }
 
-async fn send<T: Serialize>(w: &mut tokio::net::unix::OwnedWriteHalf, value: &T) -> io::Result<()> {
+fn rand_id() -> u16 {
+    rand::random()
+}
+
+async fn send<T: Serialize>(
+    w: &mut (impl tokio::io::AsyncWrite + Unpin),
+    value: &T,
+) -> io::Result<()> {
     let mut line = serde_json::to_string(value).expect("serializable");
     line.push('\n');
     w.write_all(line.as_bytes()).await

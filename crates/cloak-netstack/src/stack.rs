@@ -8,7 +8,6 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,10 +22,11 @@ use smoltcp::wire::{
     HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, IpProtocol, Ipv4Packet, Ipv4Repr,
     TcpPacket, UdpPacket, UdpRepr,
 };
-use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
+
+use crate::tun::Tun;
 
 use crate::fake_dns::FakeDns;
 
@@ -119,13 +119,9 @@ pub struct Stats {
 pub async fn run(
     handler: Arc<dyn Handler>,
     config: Config,
-    tun: OwnedFd,
+    tun: Tun,
     stop: impl Future<Output = ()>,
 ) -> io::Result<Stats> {
-    set_nonblocking(&tun)?;
-    // SAFETY: we own the descriptor, and it stays open and unreplaced for as
-    // long as the AsyncFd holding it.
-    let tun = unsafe { AsyncFd::register(tun)? };
     let mut stack = Stack::new(handler, config);
     let wake = stack.wake.clone();
     let mut packet = vec![0u8; 65536];
@@ -140,15 +136,11 @@ pub async fn run(
             .unwrap_or(Duration::from_secs(60));
 
         tokio::select! {
-            guard = tun.readable() => {
-                let mut guard = guard?;
+            n = tun.recv(&mut packet) => {
+                stack.receive(&packet[..n?], &tun);
                 // Take everything that's queued before running the stack.
-                loop {
-                    match guard.try_io(|fd| read(fd.get_ref(), &mut packet)) {
-                        Ok(Ok(n)) => stack.receive(&packet[..n], &tun),
-                        Ok(Err(e)) => return Err(e),
-                        Err(_would_block) => break,
-                    }
+                while let Some(n) = tun.try_recv(&mut packet)? {
+                    stack.receive(&packet[..n], &tun);
                 }
             }
             _ = wake.notified() => {}
@@ -266,7 +258,7 @@ impl Stack {
     }
 
     /// One packet from the program.
-    fn receive(&mut self, packet: &[u8], tun: &AsyncFd<OwnedFd>) {
+    fn receive(&mut self, packet: &[u8], tun: &Tun) {
         let Ok(ip) = Ipv4Packet::new_checked(packet) else {
             return; // IPv6 or garbage: not supported, dropped
         };
@@ -284,7 +276,7 @@ impl Stack {
                 {
                     self.stats.dns_queries += 1;
                     let reply = udp_packet(dst, 53, src, udp.src_port(), &answer);
-                    let _ = write(tun.get_ref(), &reply);
+                    let _ = tun.send(&reply);
                 }
                 // Other UDP (QUIC, WebRTC…) is not supported: dropped, and
                 // programs fall back to TCP.
@@ -354,13 +346,13 @@ impl Stack {
     }
 
     /// Runs the stack and moves data until nothing more can happen right now.
-    fn service(&mut self, tun: &AsyncFd<OwnedFd>) {
+    fn service(&mut self, tun: &Tun) {
         loop {
             self.iface
                 .poll(SmolInstant::now(), &mut self.device, &mut self.sockets);
             while let Some(packet) = self.device.tx.pop_front() {
                 // A full TUN queue drops the packet; TCP retransmits it.
-                let _ = write(tun.get_ref(), &packet);
+                let _ = tun.send(&packet);
             }
             if !self.pump() {
                 break;
@@ -645,42 +637,6 @@ fn udp_packet(
 
 fn rand_seed() -> u64 {
     let mut seed = [0u8; 8];
-    let _ = getrandom(&mut seed);
+    let _ = getrandom::fill(&mut seed);
     u64::from_ne_bytes(seed)
-}
-
-fn getrandom(buf: &mut [u8]) -> io::Result<()> {
-    let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
-    let raw = fd.as_raw_fd();
-    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn read(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<usize> {
-    let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(n as usize)
-    }
-}
-
-fn write(fd: &OwnedFd, buf: &[u8]) -> io::Result<usize> {
-    let n = unsafe { libc::write(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(n as usize)
-    }
 }

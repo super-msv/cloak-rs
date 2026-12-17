@@ -1,5 +1,14 @@
 # cloak
 
+[![cloak: every connection, a different exit](site/hero.png)](https://cloak-rs.com/)
+
+[![Website](https://img.shields.io/badge/website-cloak--rs.com-7c5cff)](https://cloak-rs.com/)
+[![crates.io](https://img.shields.io/crates/v/cloak-cli.svg?label=cloak-cli)](https://crates.io/crates/cloak-cli)
+[![PyPI](https://img.shields.io/pypi/v/cloak-requests.svg?label=cloak-requests)](https://pypi.org/project/cloak-requests/)
+[![CI](https://github.com/super-msv/cloak-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/super-msv/cloak-rs/actions/workflows/ci.yml)
+[![Stable release](https://img.shields.io/github/v/release/super-msv/cloak-rs?label=stable&color=4f7cff)](https://github.com/super-msv/cloak-rs/releases/latest)
+[![Nightly build](https://img.shields.io/github/release-date-pre/super-msv/cloak-rs?label=nightly&color=a855f7)](https://github.com/super-msv/cloak-rs/releases/tag/nightly)
+
 Send your traffic through a pool of VPN servers, a different one for each new
 connection.
 
@@ -32,7 +41,8 @@ Techlore's chart and how to set each one up.
 ## Contents
 
 - [How it works](#how-it-works)
-- [Install](#install)
+- [Download](#download)
+- [Install with Cargo](#install-with-cargo)
 - [Setting up credentials](#setting-up-credentials)
 - [cloak: one command](#cloak-one-command)
 - [cloak-curl](#cloak-curl)
@@ -78,7 +88,36 @@ connection inside it.
   doesn't exist, a refused port) are *not* blamed on the VPN. See
   [When something fails](#when-something-fails).
 
-## Install
+## Download
+
+Ready-to-run `cloak` for each system, in two channels:
+
+- **Stable**: releases cut from time to time, after testing.
+- **Nightly**: built from every change, for the newest features and fixes;
+  it may break.
+
+| | Stable | Nightly |
+|---|---|---|
+| Windows x86_64 | [![Windows x86_64](https://img.shields.io/badge/Windows-x86__64-4f7cff?logo=windows&logoColor=white)](https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-windows-x86_64.zip) | [![Windows x86_64](https://img.shields.io/badge/Windows-x86__64-a855f7?logo=windows&logoColor=white)](https://github.com/super-msv/cloak-rs/releases/download/nightly/cloak-windows-x86_64.zip) |
+| macOS Apple silicon | [![macOS Apple%20silicon](https://img.shields.io/badge/macOS-Apple%20silicon-4f7cff?logo=apple&logoColor=white)](https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-macos-arm64.tar.gz) | [![macOS Apple%20silicon](https://img.shields.io/badge/macOS-Apple%20silicon-a855f7?logo=apple&logoColor=white)](https://github.com/super-msv/cloak-rs/releases/download/nightly/cloak-macos-arm64.tar.gz) |
+| macOS Intel | [![macOS Intel](https://img.shields.io/badge/macOS-Intel-4f7cff?logo=apple&logoColor=white)](https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-macos-x86_64.tar.gz) | [![macOS Intel](https://img.shields.io/badge/macOS-Intel-a855f7?logo=apple&logoColor=white)](https://github.com/super-msv/cloak-rs/releases/download/nightly/cloak-macos-x86_64.tar.gz) |
+| Linux x86_64 | [![Linux x86_64](https://img.shields.io/badge/Linux-x86__64-4f7cff?logo=linux&logoColor=white)](https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-linux-x86_64.tar.gz) | [![Linux x86_64](https://img.shields.io/badge/Linux-x86__64-a855f7?logo=linux&logoColor=white)](https://github.com/super-msv/cloak-rs/releases/download/nightly/cloak-linux-x86_64.tar.gz) |
+| Linux arm64 | [![Linux arm64](https://img.shields.io/badge/Linux-arm64-4f7cff?logo=linux&logoColor=white)](https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-linux-arm64.tar.gz) | [![Linux arm64](https://img.shields.io/badge/Linux-arm64-a855f7?logo=linux&logoColor=white)](https://github.com/super-msv/cloak-rs/releases/download/nightly/cloak-linux-arm64.tar.gz) |
+
+Each archive holds the `cloak` program (plus `wintun.dll`, the WireGuard
+project's signed network driver, on Windows), with a `.sha256` file next to
+it on the release page. Unpack it somewhere on your `PATH`.
+
+- **macOS**: the binaries aren't notarized yet, so remove the download
+  quarantine once: `xattr -d com.apple.quarantine cloak`.
+- **Windows**: keep `wintun.dll` next to `cloak.exe`. SmartScreen may warn
+  about an unknown publisher (More info, then Run anyway). `cloak up` needs
+  an Administrator terminal.
+
+`cloak --version` says which channel a binary is from. Then run
+`cloak setup` (next section).
+
+## Install with Cargo
 
 With a Rust toolchain ([rustup](https://rustup.rs/), Rust 1.88 or newer):
 
@@ -101,9 +140,11 @@ cargo add cloak-reqwest      # Rust
 pip install cloak-requests   # Python (pre-built wheels; no Rust needed)
 ```
 
-The library and `cloak-curl` work anywhere Rust and reqwest do. `cloak-tunnel`
-and `cloak-vpn` are Linux only. `cloak-tunnel run` needs unprivileged user
-namespaces, which most distributions enable.
+The library, `cloak-curl` and `cloak-tunnel socks`/`connect` work anywhere
+Rust and reqwest do. `cloak-vpn` runs on Linux, macOS and Windows.
+`cloak-tunnel run` is Linux only: it needs unprivileged user namespaces,
+which most distributions enable. On macOS and Windows, `cloak up` with a
+`programs` rule does the same job for one program.
 
 To build from source instead:
 
@@ -115,10 +156,23 @@ cargo install --path crates/cloak-cli      # or crates/cloak-curl, …
 
 ## Setting up credentials
 
-Every option can be given as a flag or an environment variable. Each tool also
-reads `~/.config/cloak/*.env` at startup, so credentials stay out of your
-shell history and work in any shell. Values from the environment
-or flags win over the files.
+The easy way:
+
+```sh
+cloak setup          # for cloak curl, run and socks
+sudo cloak setup     # for the system-wide VPN (Windows: an Administrator terminal)
+```
+
+It asks which VPN you have and says where to download its WireGuard file, then
+takes the file when you drag it into the terminal (or the values pasted by
+hand). It saves them in a file only you can read, then tests a request through
+the VPN.
+
+By hand: every option can be given as a flag or an environment variable. Each
+tool also reads `~/.config/cloak/*.env` (`%APPDATA%\cloak` on Windows) at
+startup, so credentials stay out of your shell history and work in any shell.
+The system-wide VPN reads them from `/etc/cloak` (`%ProgramData%\cloak` on
+Windows). Values from the environment or flags win over the files.
 
 ```sh
 mkdir -p ~/.config/cloak
@@ -429,6 +483,11 @@ cloak-vpn monitor        # watch every connection live
 sudo cloak-vpn down      # back to normal
 ```
 
+On Windows, run the same commands without `sudo` from an Administrator
+terminal; settings and credentials live in `%ProgramData%\cloak` instead of
+`/etc/cloak`. On macOS the paths are as on Linux, with logs in
+`/var/run/cloak-vpn/log`.
+
 Out of the box, with no configuration file, everything goes through the VPN
 (with the credentials from `/etc/cloak/*.env`, written as for the other
 tools), and ads, trackers and malware are blocked. A kill switch blocks
@@ -442,14 +501,18 @@ Don't want a VPN, just the blocking and the monitor? Use passthrough:
 sudo cloak-vpn up --default direct     # or default = "direct" in the config
 ```
 
-To start it at boot, install
-[`contrib/cloak-vpn.service`](contrib/cloak-vpn.service):
+To start it at boot:
 
 ```sh
-sudo cargo install --root /usr/local cloak-vpn
-sudo cp contrib/cloak-vpn.service /etc/systemd/system/
-sudo systemctl enable --now cloak-vpn
+sudo cloak service install     # starts it now, and at every boot
+sudo cloak service uninstall   # stops that
 ```
+
+This registers the `cloak` program you run it from (keep it where it is)
+with the system's service manager: a systemd unit on Linux, a launchd daemon
+on macOS, a Windows service on Windows (from an Administrator terminal, no
+`sudo`). On Linux, [`contrib/cloak-vpn.service`](contrib/cloak-vpn.service)
+is a unit to adapt by hand if you prefer.
 
 The settings live in `/etc/cloak/vpn.toml`. `cloak-vpn config-example` prints
 a commented one; `cloak-vpn check` validates yours; `cloak-vpn reload` applies
@@ -742,7 +805,13 @@ for the full API.
 - **`run` can't reach your own machine or LAN.** Inside the namespace,
   `localhost` is the namespace's own, and everything else goes through the
   VPN.
-- **`cloak-tunnel` and `cloak-vpn` are Linux only.**
+- **`cloak run` is Linux only.** On macOS and Windows use `cloak up` with a
+  `programs` rule, or `cloak socks`.
+- **`cloak-vpn` on macOS and Windows is new.** It's tested in CI on real
+  machines, but has seen less use than on Linux. There, `udp = "direct"`
+  and rules by `users` and `units` aren't available yet. On Windows the kill
+  switch lifts if cloak crashes (the network then works as without cloak);
+  on Linux and macOS it holds until `cloak down`.
 - **`cloak-vpn` sees the system's own traffic.** Containers and VMs with their
   own network stacks are routed into it, but their programs can't be told
   apart by `programs`/`users` rules.

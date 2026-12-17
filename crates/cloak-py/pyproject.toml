@@ -27,6 +27,7 @@ classifiers = [
 requests = ["requests>=2.28"]
 
 [project.urls]
+Homepage = "https://cloak-rs.com"
 Repository = "https://github.com/super-msv/cloak-rs"
 Documentation = "https://github.com/super-msv/cloak-rs/tree/main/crates/cloak-py#readme"
 

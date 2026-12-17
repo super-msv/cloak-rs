@@ -142,7 +142,7 @@ impl Tunnel {
     pub async fn start(
         wg: &WireGuard,
         handshake_timeout: Duration,
-        socket_mark: Option<u32>,
+        bypass: Option<&crate::Bypass>,
     ) -> Result<Tunnel, String> {
         let bind: IpAddr = match wg.server {
             std::net::SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
@@ -151,8 +151,12 @@ impl Tunnel {
         let udp = UdpSocket::bind((bind, 0))
             .await
             .map_err(|e| e.to_string())?;
-        if let Some(mark) = socket_mark {
-            set_mark(&udp, mark).map_err(|e| format!("setting SO_MARK: {e}"))?;
+        // Loopback never takes the VPN route (and can't be pinned to a
+        // network card).
+        if let Some(bypass) = bypass.filter(|_| !wg.server.ip().is_loopback()) {
+            bypass
+                .apply(&udp, bind.is_ipv6())
+                .map_err(|e| format!("keeping the tunnel off the VPN route: {e}"))?;
         }
         udp.connect(wg.server).await.map_err(|e| e.to_string())?;
 
@@ -826,33 +830,4 @@ impl Actor {
 
         progress
     }
-}
-
-/// Sets Linux's `SO_MARK` on a socket (needs `CAP_NET_ADMIN`).
-#[cfg(target_os = "linux")]
-pub fn set_mark(socket: &impl std::os::fd::AsRawFd, mark: u32) -> io::Result<()> {
-    let value = mark as libc::c_int;
-    // SAFETY: a valid socket and a pointer to an int of the given size.
-    let r = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_MARK,
-            (&value as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if r == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn set_mark<T>(_socket: &T, _mark: u32) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "SO_MARK is Linux only",
-    ))
 }

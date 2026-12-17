@@ -7,9 +7,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
-pub const SOCKET: &str = "control.sock";
+use crate::ipc::{self, Conn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -141,30 +140,37 @@ pub fn now_ms() -> u64 {
 }
 
 /// Connects to the daemon.
-pub async fn connect(runtime_dir: &Path) -> io::Result<UnixStream> {
-    let path = runtime_dir.join(SOCKET);
-    UnixStream::connect(&path)
-        .await
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => io::Error::new(
-                e.kind(),
-                "cloak-vpn isn't running (start it with `sudo cloak-vpn up`)",
+pub async fn connect(runtime_dir: &Path) -> io::Result<impl Conn> {
+    ipc::connect(runtime_dir).await.map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => io::Error::new(
+            e.kind(),
+            "cloak-vpn isn't running (start it with `cloak up`)",
+        ),
+        io::ErrorKind::PermissionDenied => io::Error::new(
+            e.kind(),
+            format!(
+                "no permission to use {} ({})",
+                ipc::endpoint(runtime_dir),
+                if cfg!(windows) {
+                    "run from an Administrator terminal"
+                } else {
+                    "run with sudo, or set control_group in the config"
+                }
             ),
-            io::ErrorKind::PermissionDenied => io::Error::new(
-                e.kind(),
-                format!(
-                    "no permission to use {} (run with sudo, or set control_group in the config)",
-                    path.display()
-                ),
-            ),
-            _ => e,
-        })
+        ),
+        _ => e,
+    })
+}
+
+/// Whether the daemon answers.
+pub async fn is_up(runtime_dir: &Path) -> bool {
+    request(runtime_dir, &Request::Status).await.is_ok()
 }
 
 /// Sends one request and reads the response.
 pub async fn request(runtime_dir: &Path, request: &Request) -> io::Result<Response> {
     let stream = connect(runtime_dir).await?;
-    let (read, mut write) = stream.into_split();
+    let (read, mut write) = tokio::io::split(stream);
     let mut line = serde_json::to_string(request).expect("serializable");
     line.push('\n');
     write.write_all(line.as_bytes()).await?;

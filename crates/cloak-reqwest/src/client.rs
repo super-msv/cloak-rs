@@ -149,7 +149,7 @@ impl Default for ClientBuilder {
                 connect_timeout: Duration::from_secs(15),
                 max_attempts: 5,
                 cooldown: Duration::from_secs(300),
-                socket_mark: None,
+                bypass: None,
             },
         }
     }
@@ -252,7 +252,15 @@ impl ClientBuilder {
     /// `CAP_NET_ADMIN`), so policy routing can send them around a
     /// system-wide VPN route instead of into it.
     pub fn socket_mark(mut self, mark: u32) -> Self {
-        self.settings.socket_mark = Some(mark);
+        self.settings.bypass = Some(crate::Bypass::Mark(mark));
+        self
+    }
+
+    /// Keeps the tunnels' UDP sockets off a system-wide VPN route, by mark
+    /// (Linux) or by pinning them to the physical interface (macOS,
+    /// Windows).
+    pub fn bypass(mut self, bypass: crate::Bypass) -> Self {
+        self.settings.bypass = Some(bypass);
         self
     }
 

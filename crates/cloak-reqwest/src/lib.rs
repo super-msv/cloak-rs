@@ -28,6 +28,7 @@
 //! See the repository README for the command-line tools (`cloak-curl`,
 //! `cloak-tunnel`) and `docs/providers.md` for every supported VPN.
 
+mod bypass;
 #[cfg(feature = "cli")]
 pub mod cli;
 mod client;
@@ -39,14 +40,17 @@ pub mod envfile;
 mod error;
 mod pool;
 pub mod provider;
+#[cfg(feature = "cli")]
+pub mod setup;
 mod socks;
 pub mod strategy;
 mod tunnel;
 
+pub use bypass::{Bypass, set_mark as set_socket_mark};
 pub use client::{Client, ClientBuilder, Connector};
 pub use endpoint::{Endpoint, Key, WireGuard};
 pub use error::{Error, Result};
 pub use provider::Provider;
 pub use socks::{SocksAuth, SocksServer};
 pub use strategy::Strategy;
-pub use tunnel::{Stream, StreamRx, StreamTx, set_mark as set_socket_mark};
+pub use tunnel::{Stream, StreamRx, StreamTx};

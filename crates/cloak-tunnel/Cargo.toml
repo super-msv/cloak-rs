@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories = ["command-line-utilities", "network-programming"]
@@ -13,8 +14,6 @@ categories = ["command-line-utilities", "network-programming"]
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 cloak-reqwest = { workspace = true, features = ["cli"] }
-libc = "0.2"
-nix = { version = "0.30", features = ["sched", "mount", "socket", "uio", "fs", "user", "signal"] }
 cloak-netstack.workspace = true
 cloak-policy = { workspace = true, features = ["cli"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "io-std", "signal"] }
@@ -26,3 +25,7 @@ smoltcp.workspace = true
 boringtun.workspace = true
 rand.workspace = true
 tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+nix = { version = "0.30", features = ["sched", "mount", "socket", "uio", "fs", "user", "signal"] }

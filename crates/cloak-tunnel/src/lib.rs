@@ -6,6 +6,7 @@
 //! - `connect <host> <port>`: one connection on stdin/stdout, for SSH's
 //!   `ProxyCommand`.
 
+#[cfg(target_os = "linux")]
 mod netns;
 
 use std::ffi::OsString;
@@ -13,7 +14,6 @@ use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -127,6 +127,7 @@ enum Command {
 /// executable (`["tunnel"]` inside `cloak`).
 static REEXEC: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn reexec_args() -> &'static [String] {
     REEXEC.get().map(Vec::as_slice).unwrap_or(&[])
 }
@@ -150,7 +151,13 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
         command,
     } = &cli.command
     {
+        #[cfg(target_os = "linux")]
         let error = netns::child(*fd, resolv, command);
+        #[cfg(not(target_os = "linux"))]
+        let error = {
+            let _ = (fd, resolv, command);
+            io::Error::other("namespaces are Linux only")
+        };
         eprintln!("cloak-tunnel: {error}");
         return ExitCode::from(if error.kind() == io::ErrorKind::NotFound {
             127
@@ -313,6 +320,17 @@ async fn load_filter(connector: &Connector, block: &BlockArgs) -> Result<Filter,
     ))
 }
 
+#[cfg(not(target_os = "linux"))]
+async fn run_program(policy: Policy, command: &[OsString]) -> Result<ExitCode, String> {
+    let _ = (policy, command);
+    Err(
+        "`run` needs Linux network namespaces. On macOS and Windows, use `cloak up` \
+         (the whole system, with rules per program) or `cloak socks`"
+            .into(),
+    )
+}
+
+#[cfg(target_os = "linux")]
 async fn run_program(policy: Policy, command: &[OsString]) -> Result<ExitCode, String> {
     let started = std::time::Instant::now();
     let (mut child, tun, _resolv) = netns::spawn(command).map_err(|e| e.to_string())?;
@@ -339,6 +357,8 @@ async fn run_program(policy: Policy, command: &[OsString]) -> Result<ExitCode, S
         prefix: 24,
         mtu: netns::MTU,
     };
+    let tun =
+        cloak_netstack::Tun::from_fd(tun, netns::TUN_NAME).map_err(|e| format!("tunnel: {e}"))?;
     let stats = cloak_netstack::run(std::sync::Arc::new(policy), config, tun, stop)
         .await
         .map_err(|e| format!("tunnel: {e}"))?;
@@ -353,7 +373,7 @@ async fn run_program(policy: Policy, command: &[OsString]) -> Result<ExitCode, S
     // has probably handed its work to a copy of itself running outside the
     // tunnel (browsers, editors and chat apps do this).
     if status.success()
-        && started.elapsed() < Duration::from_secs(5)
+        && started.elapsed() < std::time::Duration::from_secs(5)
         && stats.connections == 0
         && stats.dns_queries == 0
     {
@@ -372,6 +392,7 @@ async fn run_program(policy: Policy, command: &[OsString]) -> Result<ExitCode, S
     Ok(exit_code(status))
 }
 
+#[cfg(target_os = "linux")]
 fn exit_code(status: std::process::ExitStatus) -> ExitCode {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {

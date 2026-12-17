@@ -24,9 +24,8 @@ pub(crate) struct Settings {
     pub max_attempts: usize,
     /// How long an endpoint whose tunnel failed is skipped.
     pub cooldown: Duration,
-    /// Linux `SO_MARK` for the tunnels' UDP sockets, so policy routing can
-    /// keep them off a system-wide VPN route.
-    pub socket_mark: Option<u32>,
+    /// Keeps the tunnels' UDP sockets off a system-wide VPN route.
+    pub bypass: Option<crate::Bypass>,
 }
 
 pub(crate) struct Pool {
@@ -250,7 +249,7 @@ impl Pool {
         let tunnel = Tunnel::start(
             &endpoint.wireguard,
             self.settings.handshake_timeout,
-            self.settings.socket_mark,
+            self.settings.bypass.as_ref(),
         )
         .await?;
         *slot = Some(tunnel.clone());

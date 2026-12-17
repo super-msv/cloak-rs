@@ -1,4 +1,4 @@
-//! Finding which process opened a connection, from /proc.
+//! Linux: from /proc.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -129,18 +129,6 @@ pub fn owner(local: SocketAddrV4, remote: SocketAddrV4, with_process: bool) -> O
     Some(owner)
 }
 
-/// A user's name, or the uid as text.
-pub fn user_name(uid: u32) -> String {
-    // SAFETY: getpwuid's result is read at once, before any other call.
-    let pw = unsafe { libc::getpwuid(uid) };
-    if pw.is_null() {
-        return uid.to_string();
-    }
-    unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }
-        .to_string_lossy()
-        .into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,21 +174,6 @@ mod tests {
             find_in(&mapped, local, remote),
             Some(Socket { uid: 7, inode: 99 })
         );
-    }
-
-    #[test]
-    fn finds_our_own_sockets() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (std::net::SocketAddr::V4(local), std::net::SocketAddr::V4(remote)) =
-            (client.local_addr().unwrap(), client.peer_addr().unwrap())
-        else {
-            unreachable!()
-        };
-        let owner = owner(local, remote, true).expect("socket found");
-        assert_eq!(owner.uid, unsafe { libc::getuid() });
-        assert_eq!(owner.pid, Some(std::process::id()));
-        assert!(owner.exe.is_some());
     }
 
     #[test]

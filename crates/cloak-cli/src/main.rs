@@ -8,16 +8,20 @@ cloak: every connection through a different VPN tunnel
 
 Usage: cloak <COMMAND> [ARGS]...
 
+Start here
+  setup                Save your VPN provider's credentials, step by step
+
 Requests
   curl URL...          Fetch URLs, curl-style (`cloak curl --help`)
 
 One program
-  run -- PROGRAM...    Run a program with all its traffic through the VPN
+  run -- PROGRAM...    Run a program with all its traffic through the VPN (Linux)
   socks                A local SOCKS5 proxy into the VPN
   connect HOST PORT    One connection on stdin/stdout (SSH ProxyCommand)
 
-The whole system (Linux, root to start)
+The whole system (root or Administrator to start)
   up / down            Start or stop the system-wide VPN
+  service install      Start it at boot (`service uninstall` to stop that)
   status               What it's doing
   monitor [PATTERN]    Watch every connection live
   set --country ch     Change VPN options while running
@@ -51,7 +55,42 @@ const VPN: &[&str] = &[
     "blocklists",
     "check",
     "config-example",
+    "service",
 ];
+
+/// `cloak setup`, then a test through the new credentials.
+fn setup() -> ExitCode {
+    let dir = match cloak_vpn::setup() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("cloak setup: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    eprintln!("\nTesting: fetching your address through the VPN...");
+    // SAFETY: single-threaded; nothing else reads the environment yet.
+    unsafe { std::env::set_var("CLOAK_CONFIG_DIR", &dir) };
+    let code = cloak_curl::main_from(
+        [
+            "cloak curl",
+            "-sS",
+            "--max-time",
+            "30",
+            "https://api.ipify.org",
+        ]
+        .map(OsString::from)
+        .to_vec(),
+    );
+    if code == ExitCode::SUCCESS {
+        eprintln!(
+            "\n\nThat's the address websites see now. Next: `cloak curl URL`, or \
+             `sudo cloak up` for the whole system (Administrator terminal on Windows)."
+        );
+    } else {
+        eprintln!("\nThe test didn't get through; run `cloak setup` again to fix the details.");
+    }
+    code
+}
 
 fn main() -> ExitCode {
     let mut args: Vec<OsString> = std::env::args_os().collect();
@@ -67,12 +106,17 @@ fn main() -> ExitCode {
     };
     match command.as_str() {
         "curl" => cloak_curl::main_from(rest(2, "cloak curl")),
+        "setup" => setup(),
         "tunnel" => cloak_tunnel::main_from(rest(2, "cloak tunnel"), &["tunnel"]),
         "run" | "socks" | "connect" => cloak_tunnel::main_from(rest(1, "cloak"), &["tunnel"]),
         "vpn" => cloak_vpn::main_from(rest(2, "cloak vpn"), &["vpn"]),
         c if VPN.contains(&c) => cloak_vpn::main_from(rest(1, "cloak"), &["vpn"]),
         "-V" | "--version" | "version" => {
-            println!("cloak {}", env!("CARGO_PKG_VERSION"));
+            // Release builds say which channel they're from.
+            match option_env!("CLOAK_BUILD") {
+                Some(build) => println!("cloak {} ({build})", env!("CARGO_PKG_VERSION")),
+                None => println!("cloak {}", env!("CARGO_PKG_VERSION")),
+            }
             ExitCode::SUCCESS
         }
         "" | "-h" | "--help" | "help" => {

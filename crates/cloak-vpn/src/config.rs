@@ -78,6 +78,18 @@ impl Config {
     }
 }
 
+/// What the system routes into cloak.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Routes {
+    /// Everything (the usual).
+    #[default]
+    All,
+    /// Only cloak's own addresses: names resolved through cloak go through
+    /// it, everything else is left alone. macOS and Windows.
+    Cloak,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Udp {
@@ -162,6 +174,9 @@ pub struct Network {
     pub subnet: Ipv4Addr,
     #[serde(default = "default_mtu")]
     pub mtu: usize,
+    /// "all" (default), or "cloak": only names resolved through cloak.
+    #[serde(default)]
+    pub routes: Routes,
     /// Firewall mark on cloak's own traffic, and the routing table number.
     #[serde(default = "default_mark")]
     pub mark: u32,
@@ -197,7 +212,20 @@ impl Network {
     }
 }
 
-pub const DEFAULT_PATH: &str = "/etc/cloak/vpn.toml";
+/// The configuration file's usual place: /etc/cloak/vpn.toml, or
+/// %ProgramData%\cloak\vpn.toml on Windows.
+pub fn default_path() -> PathBuf {
+    default_env_dir().join("vpn.toml")
+}
+
+/// Windows: %ProgramData%\cloak, where everything system-wide lives.
+#[cfg(windows)]
+fn program_data() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| r"C:\ProgramData".into())
+        .join("cloak")
+}
 
 impl Config {
     /// Reads the file; a missing default file means an empty configuration
@@ -205,9 +233,7 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound && path == Path::new(DEFAULT_PATH) =>
-            {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && path == default_path() => {
                 String::new()
             }
             Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -255,6 +281,13 @@ impl Config {
             };
             check(&rule.route, &what)?;
         }
+        if self.network.routes == Routes::Cloak && self.kill_switch {
+            return Err(
+                "network.routes = \"cloak\" leaves other traffic alone, so it needs \
+                 kill_switch = false"
+                    .into(),
+            );
+        }
         if self.network.mark == 0 {
             return Err("network.mark must not be 0".into());
         }
@@ -288,16 +321,31 @@ fn default_refresh() -> u64 {
     24
 }
 fn default_cache_dir() -> PathBuf {
-    "/var/cache/cloak".into()
+    #[cfg(target_os = "linux")]
+    return "/var/cache/cloak".into();
+    #[cfg(target_os = "macos")]
+    return "/Library/Caches/cloak".into();
+    #[cfg(windows)]
+    return program_data().join("cache");
 }
 fn yes() -> bool {
     true
 }
 fn default_env_dir() -> PathBuf {
-    "/etc/cloak".into()
+    #[cfg(unix)]
+    return "/etc/cloak".into();
+    #[cfg(windows)]
+    return program_data();
 }
 fn default_interface() -> String {
-    "cloak0".into()
+    // macOS names utun interfaces itself.
+    if cfg!(target_os = "macos") {
+        "utun".into()
+    } else if cfg!(windows) {
+        "cloak".into()
+    } else {
+        "cloak0".into()
+    }
 }
 fn default_subnet() -> Ipv4Addr {
     Ipv4Addr::new(10, 89, 0, 0)
@@ -312,10 +360,20 @@ fn default_rule_priority() -> u32 {
     31000
 }
 fn default_state_dir() -> PathBuf {
-    "/var/lib/cloak-vpn".into()
+    #[cfg(target_os = "linux")]
+    return "/var/lib/cloak-vpn".into();
+    #[cfg(target_os = "macos")]
+    return "/Library/Application Support/cloak-vpn".into();
+    #[cfg(windows)]
+    return program_data().join("state");
 }
-fn default_runtime_dir() -> PathBuf {
-    "/run/cloak-vpn".into()
+pub fn default_runtime_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    return "/run/cloak-vpn".into();
+    #[cfg(target_os = "macos")]
+    return "/var/run/cloak-vpn".into();
+    #[cfg(windows)]
+    return program_data().join("run");
 }
 
 #[cfg(test)]
@@ -331,7 +389,7 @@ mod tests {
         assert_eq!(c.used_profiles(), ["vpn"]);
         assert!(c.block.enabled);
         assert_eq!(c.block.lists, ["ads", "threats"]);
-        assert_eq!(c.network.interface, "cloak0");
+        assert_eq!(c.network.interface, default_interface());
         assert_eq!(c.network.gateway(), Ipv4Addr::new(10, 89, 0, 1));
     }
 

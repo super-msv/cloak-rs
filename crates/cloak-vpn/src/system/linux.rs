@@ -1,15 +1,13 @@
-//! Putting the system's traffic through cloak, and back: the TUN device's
-//! address, policy routing (like wg-quick), an nftables kill switch and DNS.
-//!
-//! Everything done is recorded in a state file first, so `down` can undo it
-//! even after a crash.
+//! Linux: the TUN device's address, policy routing (like wg-quick), an
+//! nftables kill switch, and DNS through systemd-resolved or resolv.conf.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use super::{run, run_stdin, state_path};
 use crate::config::{Config, DnsMode};
 
 pub const NFT_TABLE: &str = "cloak_vpn";
@@ -31,50 +29,6 @@ pub struct State {
     pub resolv_target: Option<String>,
 }
 
-pub fn state_path(runtime_dir: &Path) -> PathBuf {
-    runtime_dir.join("state.json")
-}
-
-fn run(program: &str, args: &[&str]) -> io::Result<()> {
-    let out = Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|e| io::Error::new(e.kind(), format!("running {program}: {e}")))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "{program} {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )))
-    }
-}
-
-fn run_stdin(program: &str, args: &[&str], input: &str) -> io::Result<()> {
-    use std::io::Write;
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| io::Error::new(e.kind(), format!("running {program}: {e}")))?;
-    child
-        .stdin
-        .take()
-        .expect("piped")
-        .write_all(input.as_bytes())?;
-    let out = child.wait_with_output()?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "{program}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )))
-    }
-}
-
 /// Whether systemd-resolved is running (so DNS goes through `resolvectl`).
 fn resolved_running() -> bool {
     Path::new("/run/systemd/resolve/io.systemd.Resolve").exists()
@@ -86,27 +40,12 @@ fn resolved_running() -> bool {
             .is_ok_and(|s| s.success())
 }
 
-/// Nameservers from a resolv.conf, minus loopback ones (local stubs).
-pub fn nameservers(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|l| l.trim().strip_prefix("nameserver"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| {
-            s.parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| !ip.is_loopback() && ip.is_ipv4())
-        })
-        .collect()
-}
-
 /// The servers direct connections' names are resolved with: the
 /// configured ones, else the system's real upstream servers, else public ones.
-pub fn direct_dns_servers(config: &Config) -> Vec<String> {
-    if !config.dns.direct_servers.is_empty() {
-        return config.dns.direct_servers.clone();
-    }
+pub fn system_dns_servers(config: &Config) -> Vec<String> {
     for file in ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"] {
         let found = std::fs::read_to_string(file)
-            .map(|t| nameservers(&t))
+            .map(|t| super::nameservers(&t))
             .unwrap_or_default();
         // Our own server from a previous run must not count.
         let ours = config.network.gateway().to_string();
@@ -115,7 +54,25 @@ pub fn direct_dns_servers(config: &Config) -> Vec<String> {
             return found;
         }
     }
-    vec!["9.9.9.9".into(), "1.1.1.1".into()]
+    Vec::new()
+}
+
+/// cloak's own sockets carry the mark that policy routing skips.
+pub fn bypass(config: &Config) -> io::Result<cloak_reqwest::Bypass> {
+    Ok(cloak_reqwest::Bypass::Mark(config.network.mark))
+}
+
+/// Nothing to follow: the mark works whatever the network.
+pub async fn watch(_bypass: cloak_reqwest::Bypass, _tun: String) {}
+
+/// The kill switch lets marked packets through whatever their address.
+pub fn allow(_addrs: &[std::net::IpAddr]) {}
+
+pub fn check(config: &Config) -> Result<(), String> {
+    if config.network.routes == crate::config::Routes::Cloak {
+        return Err("network.routes = \"cloak\" is only supported on macOS and Windows".into());
+    }
+    Ok(())
 }
 
 /// The kill switch and IPv6 block, as an nftables script.
@@ -166,7 +123,7 @@ pub fn nft_script(config: &Config) -> String {
 
 /// Routes the system's traffic into the TUN device. On failure, whatever
 /// was done is undone.
-pub fn up(config: &Config) -> io::Result<State> {
+pub fn up(config: &Config, _tun: &cloak_netstack::Tun) -> io::Result<State> {
     let net = &config.network;
     let dns = match config.dns.mode {
         DnsMode::Auto if resolved_running() => "resolved",
@@ -199,11 +156,7 @@ pub fn up(config: &Config) -> io::Result<State> {
             None
         },
     };
-    std::fs::create_dir_all(&net.runtime_dir)?;
-    std::fs::write(
-        state_path(&net.runtime_dir),
-        serde_json::to_vec_pretty(&state).expect("serializable"),
-    )?;
+    super::save(&net.runtime_dir, &state)?;
     if let Err(e) = apply(config, &state) {
         down(&state, &net.runtime_dir);
         return Err(e);
@@ -333,21 +286,9 @@ fn is_mounted(path: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The state left by a previous `up`, if any.
-pub fn leftover(runtime_dir: &Path) -> Option<State> {
-    let text = std::fs::read(state_path(runtime_dir)).ok()?;
-    serde_json::from_slice(&text).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nameservers_skip_loopback() {
-        let t = "# x\nnameserver 127.0.0.53\nnameserver 192.168.1.1\nnameserver ::1\nnameserver 9.9.9.9\nsearch lan\n";
-        assert_eq!(nameservers(t), ["192.168.1.1", "9.9.9.9"]);
-    }
 
     #[test]
     fn kill_switch_script() {

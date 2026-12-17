@@ -110,12 +110,15 @@ pub fn parse(options: &Options) -> Result<VpnArgs, String> {
 }
 
 /// Fetches the profile's servers and makes its connector. Its tunnels'
-/// packets carry `mark`, so they go around cloak-vpn's own routing.
-pub async fn build(options: &Options, mark: Option<u32>) -> Result<Connector, String> {
+/// packets get `bypass`, so they go around cloak-vpn's own routing.
+pub async fn build(
+    options: &Options,
+    bypass: Option<cloak_reqwest::Bypass>,
+) -> Result<Connector, String> {
     let args = parse(options)?;
     let mut builder = args.builder()?;
-    if let Some(mark) = mark {
-        builder = builder.socket_mark(mark);
+    if let Some(bypass) = bypass {
+        builder = builder.bypass(bypass);
     }
     builder.build_connector().await.map_err(|e| e.to_string())
 }

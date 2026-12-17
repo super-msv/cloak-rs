@@ -1,20 +1,20 @@
 //! `cloak-vpn`: the whole system's traffic through rotating VPN tunnels,
 //! with per-host, per-program and per-user rules, DNS blocking (ads,
-//! trackers, GAFAM, …) and a live monitor. Linux only.
+//! trackers, GAFAM, …) and a live monitor. Linux, macOS and Windows.
 
 pub mod config;
 pub mod control;
 pub mod daemon;
+pub mod ipc;
 pub mod monitor;
 pub mod procinfo;
 pub mod profiles;
+pub mod service;
 pub mod system;
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -31,7 +31,7 @@ pub fn config_path() -> PathBuf {
     CONFIG_PATH
         .get()
         .cloned()
-        .unwrap_or_else(|| config::DEFAULT_PATH.into())
+        .unwrap_or_else(config::default_path)
 }
 
 #[derive(Parser)]
@@ -42,8 +42,10 @@ pub fn config_path() -> PathBuf {
     long_about = "Send your whole system's traffic through rotating VPN tunnels, \
                   with rules per host, program and user, ad and tracker blocking, \
                   and a live monitor.\n\n\
-                  Start it with `sudo cloak-vpn up`; everything else talks to the running daemon.\n\
-                  Settings: /etc/cloak/vpn.toml (see `cloak-vpn config-example`). Linux only.",
+                  Start it with `sudo cloak-vpn up` (from an Administrator terminal on Windows); \
+                  everything else talks to the running daemon.\n\
+                  Settings: /etc/cloak/vpn.toml, or %ProgramData%\\cloak\\vpn.toml on Windows \
+                  (see `cloak-vpn config-example`).",
     after_help = "Examples:\n  \
         sudo cloak-vpn up                     everything through the VPN, ads blocked\n  \
         sudo cloak-vpn up --default direct    no VPN: just watch and block\n  \
@@ -165,6 +167,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Start cloak-vpn at boot (a systemd unit, launchd daemon or Windows
+    /// service running this program), or stop doing so.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// Save your VPN provider's credentials, step by step.
+    Setup,
     /// Re-read the configuration file.
     Reload,
     /// List the blocklist presets.
@@ -193,6 +203,19 @@ enum BlockAction {
     },
     /// Download every list again now.
     Refresh,
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Install and start the service (needs root or Administrator).
+    Install,
+    /// Stop and remove the service.
+    Uninstall,
+    /// Whether the service is installed.
+    Status,
+    /// Internal: what the Windows service manager runs.
+    #[command(hide = true)]
+    Run,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy)]
@@ -225,10 +248,16 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
     }
     // Credentials for the profiles, as for the other tools. Done before any
     // threads start: it sets environment variables.
-    if let Command::Up {
-        foreground: true, ..
-    } = &cli.command
-    {
+    let daemon_here = matches!(
+        &cli.command,
+        Command::Up {
+            foreground: true,
+            ..
+        } | Command::Service {
+            action: ServiceAction::Run
+        }
+    );
+    if daemon_here {
         if std::env::var_os("CLOAK_CONFIG_DIR").is_none()
             && let Ok(config) = Config::load(&config_path())
         {
@@ -238,6 +267,18 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
         for w in cloak_reqwest::envfile::load_default() {
             eprintln!("cloak-vpn: warning: {w}");
         }
+    }
+    if let Command::Service {
+        action: ServiceAction::Run,
+    } = &cli.command
+    {
+        return match run_as_service() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("cloak-vpn: {e}");
+                ExitCode::from(1)
+            }
+        };
     }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
@@ -255,10 +296,39 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
     }
 }
 
+/// The daemon, started by the Windows service manager: logs to a file in
+/// the runtime directory, stops when the service is stopped.
+#[cfg(windows)]
+fn run_as_service() -> Result<(), String> {
+    service::run_service(|| {
+        let dir = runtime_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(file) = std::fs::File::create(dir.join("log")) {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter("cloak_vpn=info,cloak_reqwest=warn")
+                .with_writer(std::sync::Mutex::new(file))
+                .with_ansi(false)
+                .with_target(false)
+                .try_init();
+        }
+        tokio::runtime::Runtime::new()
+            .map_err(|e| e.to_string())?
+            .block_on(up(None, false))
+    })
+}
+
+#[cfg(not(windows))]
+fn run_as_service() -> Result<(), String> {
+    Err(
+        "`service run` is for the Windows service manager; here, use `cloak up --foreground`"
+            .into(),
+    )
+}
+
 fn runtime_dir() -> PathBuf {
     Config::load(&config_path())
         .map(|c| c.network.runtime_dir)
-        .unwrap_or_else(|_| "/run/cloak-vpn".into())
+        .unwrap_or_else(|_| config::default_runtime_dir())
 }
 
 async fn ask(request: Request) -> Result<(), String> {
@@ -365,6 +435,37 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
         }
         Command::Monitor { patterns, json } => monitor::run(&runtime_dir(), patterns, json).await,
         Command::Reload => ask(Request::Reload).await,
+        Command::Setup => setup().map(|_| ()),
+        Command::Service { action } => {
+            let text = match action {
+                ServiceAction::Install => {
+                    need_root()?;
+                    let path = config_path();
+                    Config::load(&path)?;
+                    if control::is_up(&runtime_dir()).await && !service::installed() {
+                        return Err(
+                            "cloak-vpn is already running: stop it with `cloak down` first, \
+                             and the service will start it"
+                                .into(),
+                        );
+                    }
+                    service::install(reexec, &path)?
+                }
+                ServiceAction::Uninstall => {
+                    need_root()?;
+                    service::uninstall()?
+                }
+                ServiceAction::Status => if service::installed() {
+                    "cloak-vpn is installed as a service and starts at boot"
+                } else {
+                    "cloak-vpn isn't installed as a service (`cloak service install`)"
+                }
+                .into(),
+                ServiceAction::Run => unreachable!("handled before the runtime starts"),
+            };
+            println!("{text}");
+            Ok(())
+        }
         Command::Blocklists => {
             print!("{}", cloak_policy::blocklist::describe());
             println!("\nOn by default: {}.", config::default_lists().join(", "));
@@ -394,11 +495,112 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
 }
 
 fn need_root() -> Result<(), String> {
-    // SAFETY: no arguments, no failure.
-    if unsafe { libc::geteuid() } != 0 {
-        return Err("this needs root: sudo cloak-vpn up".into());
+    if is_admin() {
+        Ok(())
+    } else if cfg!(windows) {
+        Err("this needs Administrator rights: run it from an Administrator terminal".into())
+    } else {
+        Err("this needs root: run it with sudo".into())
     }
-    Ok(())
+}
+
+/// Running as root, or elevated on Windows.
+#[cfg(unix)]
+pub fn is_admin() -> bool {
+    // SAFETY: no arguments, no failure.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(windows)]
+pub fn is_admin() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = std::ptr::null_mut();
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut len = 0u32;
+    // SAFETY: plain calls with valid out-pointers; the token is closed.
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0 && {
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            ) != 0;
+            CloseHandle(token);
+            ok && elevation.TokenIsElevated != 0
+        }
+    }
+}
+
+/// `cloak setup`: asks for VPN credentials and saves them. As root (or
+/// Administrator) they go where the system-wide VPN reads them; otherwise
+/// to your own settings folder, for the other tools. Returns the folder.
+pub fn setup() -> Result<PathBuf, String> {
+    let (dir, whom) = if is_admin() {
+        let dir = Config::load(&config_path())?.env_dir;
+        (dir, "the system-wide VPN (`cloak up`)")
+    } else {
+        let dir = cloak_reqwest::envfile::config_dir()
+            .ok_or("can't tell where your settings go: set CLOAK_CONFIG_DIR")?;
+        (dir, "you (cloak curl, run, socks); use sudo for `cloak up`")
+    };
+    eprintln!("Saving VPN credentials for {whom}, in {}.\n", dir.display());
+    let file = cloak_reqwest::setup::run(&mut cloak_reqwest::setup::Prompt::terminal(), &dir)?;
+    eprintln!("\nSaved {}.", file.display());
+    Ok(dir)
+}
+
+/// Detaches the background daemon from this terminal.
+fn detach(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+/// Resolves when the system asks the daemon to stop.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("signal");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let mut close = windows::ctrl_close().expect("signal");
+        let mut shutdown = windows::ctrl_shutdown().expect("signal");
+        let mut logoff = windows::ctrl_logoff().expect("signal");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = close.recv() => {}
+            _ = shutdown.recv() => {}
+            _ = logoff.recv() => {}
+        }
+    }
 }
 
 async fn start_background(
@@ -431,13 +633,7 @@ async fn start_background(
     cmd.stdin(std::process::Stdio::null())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log);
-    // SAFETY: setsid is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    detach(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     eprint!("starting cloak-vpn…");
     for _ in 0..600 {
@@ -502,57 +698,53 @@ async fn up(default: Option<String>, verbose: bool) -> Result<(), String> {
         }
     }
 
-    // Servers are fetched now, while the network is still untouched.
-    let mark = config.network.mark;
-    let daemon = daemon::Daemon::new(config, Some(mark)).await?;
+    system::check(&config)?;
+    // Found while the network is still untouched: how cloak's own sockets
+    // get around the VPN route.
+    let bypass = system::bypass(&config).map_err(|e| format!("finding the network: {e}"))?;
+    // Servers are fetched now too.
+    let daemon = daemon::Daemon::new(config, Some(bypass.clone())).await?;
     let config = daemon.config.read().unwrap().clone();
 
-    let tun = cloak_netstack::tun::open(&config.network.interface)
+    let tun = cloak_netstack::Tun::create(&config.network.interface)
         .map_err(|e| format!("creating {}: {e}", config.network.interface))?;
-    let state = system::up(&config).map_err(|e| format!("setting up the network: {e}"))?;
+    let state = system::up(&config, &tun).map_err(|e| format!("setting up the network: {e}"))?;
+    daemon.allow_servers();
+    let watcher = tokio::spawn(system::watch(bypass, tun.name().to_string()));
 
     let result = serve(daemon.clone(), &config, tun).await;
 
     tracing::info!("stopping");
+    watcher.abort();
     for w in system::down(&state, &dir) {
         tracing::warn!("{w}");
     }
-    let _ = std::fs::remove_file(dir.join(control::SOCKET));
+    ipc::remove(&dir);
     result
 }
 
 async fn serve(
     daemon: Arc<daemon::Daemon>,
     config: &Config,
-    tun: std::os::fd::OwnedFd,
+    tun: cloak_netstack::Tun,
 ) -> Result<(), String> {
     let dir = &config.network.runtime_dir;
-    let sock = dir.join(control::SOCKET);
-    let _ = std::fs::remove_file(&sock);
-    let listener =
-        tokio::net::UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
-    restrict(&sock, config.control_group.as_deref())?;
+    let listener = ipc::Listener::bind(dir, config.control_group.as_deref())?;
     tokio::spawn(daemon.clone().serve(listener));
     tokio::spawn(daemon.clone().refresh_blocklists());
 
     let stop = {
         let daemon = daemon.clone();
         async move {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("signal");
             tokio::select! {
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
+                _ = stop_signal() => {}
                 _ = daemon.shutdown.notified() => {}
+                _ = service::stop_requested().notified() => {}
             }
         }
     };
     let net = config.network.gateway();
-    tracing::info!(
-        "up: traffic goes through {} ({net})",
-        config.network.interface
-    );
+    tracing::info!("up: traffic goes through {} ({net})", tun.name());
     cloak_netstack::run(
         Arc::new(daemon::Net(daemon)),
         cloak_netstack::Config {
@@ -568,34 +760,12 @@ async fn serve(
     .map_err(|e| e.to_string())
 }
 
-/// Only root, or root and `group`, may use the control socket.
-fn restrict(path: &Path, group: Option<&str>) -> Result<(), String> {
-    let mode = if group.is_some() { 0o660 } else { 0o600 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .map_err(|e| e.to_string())?;
-    if let Some(group) = group {
-        let c = std::ffi::CString::new(group).map_err(|_| "bad control_group".to_string())?;
-        // SAFETY: getgrnam with a valid C string; read at once.
-        let gr = unsafe { libc::getgrnam(c.as_ptr()) };
-        if gr.is_null() {
-            return Err(format!("control_group: no group named `{group}`"));
-        }
-        let gid = unsafe { (*gr).gr_gid };
-        std::os::unix::fs::chown(path, Some(0), Some(gid)).map_err(|e| e.to_string())?;
-        // The directory must be reachable too.
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
-        }
-    }
-    Ok(())
-}
-
 async fn down() -> Result<(), String> {
     let dir = runtime_dir();
     match control::request(&dir, &Request::Shutdown).await {
         Ok(_) => {
             for _ in 0..150 {
-                if !dir.join(control::SOCKET).exists() {
+                if !control::is_up(&dir).await {
                     println!("cloak-vpn stopped; the network is back to normal");
                     return Ok(());
                 }

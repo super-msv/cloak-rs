@@ -9,7 +9,16 @@
 <meta property="og:title" content="cloak: every connection, a different exit">
 <meta property="og:description" content="Rotating VPN tunnels for curl, any program, or your whole machine. Ad blocking, per-app rules, a live monitor. Open source.">
 <meta property="og:type" content="website">
-<meta name="theme-color" content="#000000">
+<meta property="og:url" content="https://cloak-rs.com/">
+<meta property="og:image" content="https://cloak-rs.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="cloak: every connection through a different VPN server. Windows, macOS, Linux.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="cloak: every connection, a different exit">
+<meta name="twitter:description" content="Rotating VPN tunnels for curl, any program, or your whole machine. Ad blocking, per-app rules, a live monitor. Open source.">
+<meta name="twitter:image" content="https://cloak-rs.com/og.png">
+<meta name="theme-color" content="#05040c">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
@@ -18,6 +27,7 @@
 </head>
 <body>
 <div class="progress" aria-hidden="true"></div>
+<div class="fx" aria-hidden="true"></div>
 
 <header class="site-header">
   <div class="wrap">
@@ -39,23 +49,26 @@
 <main id="top">
 <section class="hero">
   <canvas id="exits" aria-hidden="true"></canvas>
+  <div class="floor-sky" aria-hidden="true"></div>
+  <div class="floor" aria-hidden="true"></div>
+  <div class="hud" aria-hidden="true"><span class="tl">// cloak&nbsp;&nbsp;round-robin</span><span class="tr" data-clock>T+00.00&nbsp;&nbsp;SIG ||||</span><span class="bl" data-hex>CLOAK // 000000000000</span><span class="br" data-exits>EXITS 2,114 · COUNTRIES 61</span></div>
   <div class="wrap">
-    <div class="eyebrow" data-reveal="blur"><b>NEW</b> cloak-vpn: your whole machine, ads blocked, live monitor</div>
-    <h1 class="words" data-reveal-words>Every connection, a <span class="grad">different exit.</span></h1>
+    <div class="eyebrow" data-reveal="blur"><b>NEW</b> windows · macos · linux &nbsp;//&nbsp; cloak setup in one step</div>
+    <h1 data-decode><span class="neon-c">Every connection</span> <span class="neon-m">a different exit.</span></h1>
     <p class="lede" data-reveal="up" style="--d:.35s">cloak sends each new connection through a different VPN server, picked from every provider you use. One request, one program, or your whole machine. With ad blocking, per-app rules, and a live view of everything leaving your computer.</p>
     <div class="cta" data-reveal="up" style="--d:.5s">
       <div class="install"><span class="p">$</span><code id="cmd">cargo install cloak-cli</code><button class="copy" data-copy="cargo install cloak-cli">Copy</button></div>
-      <a class="btn btn-primary" href="#install">Get started</a>
+      <a class="btn btn-primary" href="#install">Download</a>
       <a class="btn btn-quiet" href="https://github.com/super-msv/cloak-rs">Read the source</a>
     </div>
-    <div class="hero-foot" data-reveal="up" style="--d:.65s"><span>Open source, MIT</span><span>Userspace WireGuard</span><span>10 providers built in, plus any WireGuard config</span><span>No telemetry, ever</span></div>
+    <div class="hero-foot" data-reveal="up" style="--d:.65s"><span>Open source, MIT</span><span>Userspace WireGuard</span><span>10 providers built in</span><span>No telemetry</span></div>
   </div>
 </section>
 
 <div class="ticker" aria-label="Works with">
   <div class="row">
-    <span class="hl">IVPN</span><span>Proton VPN</span><span class="hl">Mullvad</span><span>NordVPN</span><span class="hl">Surfshark</span><span>Windscribe</span><span class="hl">AirVPN</span><span>OVPN</span><span class="hl">AzireVPN</span><span>Private Internet Access</span><span class="hl">any WireGuard config</span>
-    <span class="hl">IVPN</span><span>Proton VPN</span><span class="hl">Mullvad</span><span>NordVPN</span><span class="hl">Surfshark</span><span>Windscribe</span><span class="hl">AirVPN</span><span>OVPN</span><span class="hl">AzireVPN</span><span>Private Internet Access</span><span class="hl">any WireGuard config</span>
+    <span class="hl"><i>[OK]</i> IVPN</span><span><i>[OK]</i> Proton VPN</span><span class="hl"><i>[OK]</i> Mullvad</span><span><i>[OK]</i> NordVPN</span><span class="hl"><i>[OK]</i> Surfshark</span><span><i>[OK]</i> Windscribe</span><span class="hl"><i>[OK]</i> AirVPN</span><span><i>[OK]</i> OVPN</span><span class="hl"><i>[OK]</i> AzireVPN</span><span><i>[OK]</i> Private Internet Access</span><span class="hl"><i>[OK]</i> any WireGuard config</span>
+    <span class="hl"><i>[OK]</i> IVPN</span><span><i>[OK]</i> Proton VPN</span><span class="hl"><i>[OK]</i> Mullvad</span><span><i>[OK]</i> NordVPN</span><span class="hl"><i>[OK]</i> Surfshark</span><span><i>[OK]</i> Windscribe</span><span class="hl"><i>[OK]</i> AirVPN</span><span><i>[OK]</i> OVPN</span><span class="hl"><i>[OK]</i> AzireVPN</span><span><i>[OK]</i> Private Internet Access</span><span class="hl"><i>[OK]</i> any WireGuard config</span>
   </div>
 </div>
 
@@ -63,17 +76,20 @@
   <div class="wrap rotate">
     <div>
       <span class="kicker">How it works</span>
-      <h2 data-reveal="up">One VPN server is a pattern. Thousands aren't.</h2>
+      <h2 data-decode>One VPN server is a pattern. <em>Thousands aren't.</em></h2>
       <p class="muted" style="margin-top:1.2rem;font-size:var(--t-md);line-height:1.5;--d:.1s" data-reveal="up">A normal VPN puts all of your traffic behind one address, so everything you do is still tied together. cloak loads every server your VPN subscriptions offer and gives each new connection its own, round robin, random, weighted, or sticky per site when a login needs it.</p>
       <p class="muted" data-reveal="up">If a server stops answering, it's benched and the connection moves on. If none work, the connection fails. Nothing ever falls back to your real address.</p>
     </div>
     <div class="flow panel" data-flow aria-label="Requests going out through different servers">
+      <div class="bar" aria-hidden="true"><span>cloak@night: ~</span><span>round-robin</span></div>
+      <div class="list-body">
       <div class="req"><i class="dot"></i><span class="host">api.github.com:443</span><span class="exit">Zurich <b>CH</b></span></div>
       <div class="req"><i class="dot"></i><span class="host">news.ycombinator.com:443</span><span class="exit">Reykjavík <b>IS</b></span></div>
       <div class="req"><i class="dot"></i><span class="host">registry.npmjs.org:443</span><span class="exit">Stockholm <b>SE</b></span></div>
       <div class="req"><i class="dot"></i><span class="host">wikipedia.org:443</span><span class="exit">Amsterdam <b>NL</b></span></div>
       <div class="req"><i class="dot"></i><span class="host">crates.io:443</span><span class="exit">Helsinki <b>FI</b></span></div>
       <div class="req"><i class="dot"></i><span class="host">example.com:443</span><span class="exit">Singapore <b>SG</b></span></div>
+      </div>
     </div>
   </div>
   <div class="wrap" style="margin-top:4rem">
@@ -89,7 +105,7 @@
   <div class="wrap">
     <div class="head center">
       <span class="kicker">One command</span>
-      <h2 data-reveal="up">From one request to the whole machine.</h2>
+      <h2 data-decode>One request. One program. <em>The whole machine.</em></h2>
       <p class="lede" data-reveal="up">Everything sits behind <code>cloak</code>. Use as much or as little as you need.</p>
     </div>
     <div class="bento">
@@ -128,11 +144,11 @@ Host github.com
   <div class="wrap">
     <div class="head">
       <span class="kicker">cloak monitor</span>
-      <h2 data-reveal="up">See everything leaving your machine.</h2>
+      <h2 data-decode>See everything <em>leaving your machine.</em></h2>
       <p class="lede" data-reveal="up">Every connection and every blocked lookup, live: which program made it, where it went, which server and country carried it, or which rule or list stopped it. Filter like grep. It works without a VPN too, if you only want to watch.</p>
     </div>
     <div class="monitor" data-reveal="up" data-monitor>
-      <div class="top"><span class="dots"><i></i><i></i><i></i></span><span class="title">cloak monitor</span></div>
+      <div class="top"><span class="dots"><i></i><i></i><i></i></span><span class="title">cloak@night: ~ &nbsp;·&nbsp; cloak monitor</span></div>
       <div class="screen" aria-label="A demo of cloak monitor">
         <div class="hdr">
           <div class="status">
@@ -160,11 +176,11 @@ Host github.com
   </div>
 </section>
 
-<section class="band band-raise" id="blocking">
+<section class="band band-raise" id="blocking" data-rain="rose">
   <div class="wrap blocking">
     <div>
       <span class="kicker">Blocking</span>
-      <h2 data-reveal="up">Ads, trackers and whole companies, gone at the network.</h2>
+      <h2 data-decode>Ads, trackers, whole companies. <em>Gone.</em></h2>
       <p class="muted" style="margin-top:1.2rem;font-size:var(--t-md);line-height:1.5" data-reveal="up">Like Pi-hole or NextDNS, built in. Ads, trackers and malware are blocked out of the box. Add device makers' telemetry, every Google, Meta, Amazon, Microsoft and Apple service, gambling, adult or social sites, or any list you like.</p>
       <p class="muted" data-reveal="up">Lists download through the VPN, so nobody learns what you block. A site broken? <code>cloak allow example.com --for 1h</code>, or <code>cloak pause blocking 10m</code>.</p>
     </div>
@@ -186,7 +202,7 @@ Host github.com
   <div class="wrap">
     <div class="head">
       <span class="kicker">Rules</span>
-      <h2 data-reveal="up">Your bank sees you. Everyone else sees Zurich.</h2>
+      <h2 data-decode>Your bank sees you. <em>Everyone else sees Zurich.</em></h2>
       <p class="lede" data-reveal="up">Route by host, program, user, systemd unit, address or port. To any VPN profile, straight out, or nowhere. The catch-all is yours to choose too: VPN, open, or blocked.</p>
     </div>
     <div class="rules">
@@ -226,7 +242,7 @@ Host github.com
   <div class="wrap">
     <div class="head center">
       <span class="kicker">While it runs</span>
-      <h2 data-reveal="up">Change course without a restart.</h2>
+      <h2 data-decode>Change course <em>without a restart.</em></h2>
     </div>
     <div class="controls">
       <div class="panel" data-reveal="up"><code><span class="p">$</span> cloak set --country ch</code><p>Exit in Switzerland from now on. Any VPN option works, and it sticks across restarts until <code>cloak reset</code>.</p></div>
@@ -237,34 +253,73 @@ Host github.com
   </div>
 </section>
 
+<section class="band manifesto" aria-label="Promises" data-rain="violet">
+  <div class="wrap">
+    <div class="claims">
+      <div class="claim" data-reveal="up"><small>// dns</small><b class="neon-c">No leaks.</b><p>Names resolve inside the tunnel. Nothing falls back to your real address.</p></div>
+      <div class="claim" data-reveal="up" style="--d:.08s"><small>// system</small><b class="neon-r">Kill switch.</b><p>The system-wide mode blocks anything that would leave outside the VPN.</p></div>
+      <div class="claim" data-reveal="up" style="--d:.16s"><small>// privacy</small><b class="neon-v">No telemetry.</b><p>cloak never phones home. This page has no analytics or cookies either.</p></div>
+      <div class="claim" data-reveal="up" style="--d:.24s"><small>// license</small><b class="neon-m">Open source.</b><p>MIT. Read every line, build it yourself, or grab a release.</p></div>
+    </div>
+    <ol class="spec" data-reveal="up">
+      <li>Userspace WireGuard</li>
+      <li>A new exit per connection</li>
+      <li>10 providers built in</li>
+      <li>Ads &amp; trackers blocked</li>
+      <li>Rules per host, app &amp; user</li>
+      <li>Kill switch. No DNS leaks</li>
+      <li>Live monitor</li>
+      <li>Rust &amp; Python libraries</li>
+      <li>Windows · macOS · Linux</li>
+    </ol>
+  </div>
+</section>
+
 <section class="band" id="install">
   <div class="wrap">
     <div class="head center">
       <span class="kicker">Install</span>
-      <h2 data-reveal="up">Bring your own VPN. Keep your own keys.</h2>
+      <h2 data-decode>Bring your own VPN. <em>Keep your own keys.</em></h2>
       <p class="lede" data-reveal="up">cloak isn't a VPN provider. It uses the WireGuard keys from subscriptions you already have, kept in files only you can read.</p>
     </div>
     <div class="tabs" data-tabs>
       <div class="tablist" role="tablist">
-        <button role="tab" aria-selected="true" data-tab="cli">Command line</button>
+        <button role="tab" aria-selected="true" data-tab="dl">Download</button>
+        <button role="tab" aria-selected="false" data-tab="cli">Command line</button>
         <button role="tab" aria-selected="false" data-tab="system">Whole system</button>
         <button role="tab" aria-selected="false" data-tab="py">Python</button>
         <button role="tab" aria-selected="false" data-tab="rs">Rust</button>
       </div>
-      <div class="tabpanel" data-panel="cli">
+      <div class="tabpanel" data-panel="dl">
+        <div class="channel" role="radiogroup" aria-label="Release channel">
+          <button role="radio" aria-checked="true" data-channel="stable">Stable</button>
+          <button role="radio" aria-checked="false" data-channel="nightly">Nightly</button>
+        </div>
+        <div class="downloads" data-base-stable="https://github.com/super-msv/cloak-rs/releases/latest/download/" data-base-nightly="https://github.com/super-msv/cloak-rs/releases/download/nightly/">
+          <a class="dl" data-os="windows" data-file="cloak-windows-x86_64.zip" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-windows-x86_64.zip"><b>Windows</b><small>x86_64 · zip</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+          <a class="dl" data-os="mac" data-file="cloak-macos-arm64.tar.gz" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-macos-arm64.tar.gz"><b>macOS</b><small>Apple silicon</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+          <a class="dl" data-os="mac" data-file="cloak-macos-x86_64.tar.gz" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-macos-x86_64.tar.gz"><b>macOS</b><small>Intel</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+          <a class="dl" data-os="linux" data-file="cloak-linux-x86_64.tar.gz" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-linux-x86_64.tar.gz"><b>Linux</b><small>x86_64</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+          <a class="dl" data-os="linux" data-file="cloak-linux-arm64.tar.gz" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-linux-arm64.tar.gz"><b>Linux</b><small>arm64</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+        </div>
+        <p data-note="stable">Stable releases, cut after testing. One program, <code>cloak</code>; unpack it, run <code>cloak setup</code> to add your VPN, then <code>cloak up</code> as root (Administrator on Windows).</p>
+        <p data-note="nightly" hidden>Built from every change: the newest features and fixes, and sometimes new bugs. <a href="https://github.com/super-msv/cloak-rs/releases/tag/nightly">All nightly files</a>.</p>
+      </div>
+      <div class="tabpanel" data-panel="cli" hidden>
 <pre class="snippet panel"><span class="p">$</span> cargo install cloak-cli
-<span class="c"># your keys, e.g. ~/.config/cloak/mullvad.env (chmod 600)</span>
-<span class="b">MULLVAD_PRIVATE_KEY</span>=...
+<span class="p">$</span> cloak setup   <span class="c"># pick your VPN, drag in its WireGuard file</span>
 <span class="p">$</span> cloak curl https://example.com
 <span class="p">$</span> cloak run -- firefox --no-remote -P cloak</pre>
-        <p>Needs a <a href="https://rustup.rs">Rust toolchain</a>. <code>cloak run</code> and <code>cloak up</code> are Linux only.</p>
+        <p>Needs a <a href="https://rustup.rs">Rust toolchain</a>. <code>cloak run</code> is Linux only; elsewhere, <code>cloak up</code> with a program rule does the same.</p>
       </div>
       <div class="tabpanel" data-panel="system" hidden>
 <pre class="snippet panel"><span class="p">$</span> sudo cargo install --root /usr/local cloak-cli
 <span class="c"># keys in /etc/cloak/*.env, settings in /etc/cloak/vpn.toml (optional)</span>
+<span class="p">$</span> sudo cloak setup   <span class="c"># your VPN's WireGuard file</span>
 <span class="p">$</span> sudo cloak up
 <span class="p">$</span> cloak monitor
-<span class="c"># at boot: contrib/cloak-vpn.service</span></pre>
+<span class="p">$</span> sudo cloak service install   <span class="c"># and at every boot</span>
+<span class="c"># Windows: an Administrator terminal, settings in %ProgramData%\cloak</span></pre>
         <p>With no settings file at all, everything goes through the VPN and ads are blocked.</p>
       </div>
       <div class="tabpanel" data-panel="py" hidden>
@@ -290,25 +345,29 @@ print(s.get(<span class="s">"https://ifconfig.co/json"</span>).json())</pre>
 
 <section class="band band-raise" id="faq">
   <div class="wrap">
-    <div class="head center"><span class="kicker">Questions</span><h2 data-reveal="up">Fair questions.</h2></div>
+    <div class="head center"><span class="kicker">Questions</span><h2 data-decode>Fair <em>questions.</em></h2></div>
     <div class="faq">
       <details><summary>Is cloak a VPN service?</summary><p>No. It's open-source software that uses the VPN subscriptions you already have (IVPN, Proton VPN, Mullvad, NordVPN, Surfshark, Windscribe, AirVPN, OVPN, AzireVPN, PIA, or any service that gives you WireGuard configs) and spreads your connections across all of their servers.</p></details>
       <details><summary>Does rotating servers make me anonymous?</summary><p>It makes your traffic much harder to tie together by IP address. It doesn't hide who you are: logins, cookies and browser fingerprints still identify you. Use separate browser profiles and accounts where it matters. <code>cloak run</code> pairs well with a fresh Firefox profile.</p></details>
-      <details><summary>Do I need root?</summary><p>Not for <code>cloak curl</code>, <code>cloak run</code>, the proxies or the libraries: they run entirely in userspace. Only the system-wide <code>cloak up</code> needs root, because it changes the system's routing. Members of a group you choose can then use <code>monitor</code>, <code>pause</code> and <code>set</code> without sudo.</p></details>
+      <details><summary>Do I need root?</summary><p>Not for <code>cloak curl</code>, <code>cloak run</code>, the proxies or the libraries: they run entirely in userspace. Only the system-wide <code>cloak up</code> needs root (Administrator on Windows), because it changes the system's routing. Members of a group you choose can then use <code>monitor</code>, <code>pause</code> and <code>set</code> without sudo.</p></details>
       <details><summary>What doesn't work?</summary><p>cloak's tunnels carry TCP, plus DNS. QUIC falls back to TCP on its own. Games and voice or video calls need UDP: with the system-wide VPN you can let UDP out directly (<code>udp = "direct"</code>), around the VPN. <code>ping</code> doesn't work through it.</p></details>
-      <details><summary>Which systems?</summary><p>The libraries and <code>cloak curl</code> run anywhere Rust does: Linux, macOS, Windows. <code>cloak run</code> and the system-wide VPN are Linux only for now.</p></details>
+      <details><summary>Which systems?</summary><p>The libraries and <code>cloak curl</code> run anywhere Rust does: Linux, macOS, Windows. The system-wide VPN (<code>cloak up</code>) runs on Linux, macOS and Windows. <code>cloak run</code>, which seals one program in its own network, is Linux only.</p></details>
       <details><summary>Does this site track me?</summary><p>No. This page is static files on GitHub Pages: no analytics, no cookies, no fonts or scripts from anyone else.</p></details>
     </div>
   </div>
 </section>
 
 <section class="band finale">
+  <div class="floor-sky" aria-hidden="true"></div>
+  <div class="floor" aria-hidden="true"></div>
   <div class="wrap">
-    <h2 class="words" data-reveal-words>Leave no <span class="grad">single trail.</span></h2>
+    <h2 data-decode><span class="neon-c">Thousands of exits.</span> <span class="neon-m">Use them all.</span></h2>
     <div class="cta">
       <div class="install"><span class="p">$</span><code>cargo install cloak-cli</code><button class="copy" data-copy="cargo install cloak-cli">Copy</button></div>
-      <a class="btn btn-primary" href="https://github.com/super-msv/cloak-rs">Star on GitHub</a>
+      <a class="btn btn-primary" href="#install">Download</a>
+      <a class="btn btn-quiet" href="https://github.com/super-msv/cloak-rs">Star on GitHub</a>
     </div>
+    <p class="endline">pip install cloak-requests &nbsp;·&nbsp; Linux · macOS · Windows &nbsp;·&nbsp; <a href="https://cloak-rs.com/">cloak-rs.com</a></p>
   </div>
 </section>
 </main>

@@ -434,8 +434,15 @@ pub struct VpnArgs {
 
     /// Any WireGuard (wg-quick) .conf file, or a directory of them. Repeatable.
     /// Prefix with a provider name to label the endpoints, e.g.
-    /// `warp=./wgcf-profile.conf` (default label: `wireguard`).
-    #[arg(long = "wg-config", value_name = "[NAME=]PATH", help_heading = "VPN")]
+    /// `warp=./wgcf-profile.conf` (default label: `wireguard`). In the
+    /// environment, separate several with `;`.
+    #[arg(
+        long = "wg-config",
+        env = "CLOAK_WG_CONFIG",
+        value_name = "[NAME=]PATH",
+        value_delimiter = ';',
+        help_heading = "VPN"
+    )]
     pub wg_config: Vec<PathBuf>,
 
     /// Only use servers whose traffic exits in these countries, across all

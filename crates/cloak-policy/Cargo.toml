@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories = ["network-programming"]
@@ -14,7 +15,6 @@ cli = ["dep:clap"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"], optional = true }
-libc = "0.2"
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 tokio = { workspace = true, features = ["fs"] }
@@ -23,3 +23,6 @@ tracing.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
 toml = "1.2.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

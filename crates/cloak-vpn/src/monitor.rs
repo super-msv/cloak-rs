@@ -85,6 +85,30 @@ impl Patterns {
     }
 }
 
+#[cfg(windows)]
+fn local_time(ms: u64) -> String {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // FILETIME counts 100 ns steps since 1601.
+    let ticks = (ms + 11_644_473_600_000) * 10_000;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    // SAFETY: zeroed SYSTEMTIMEs are valid; the calls fill them.
+    let (mut utc, mut local): (SYSTEMTIME, SYSTEMTIME) =
+        unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc);
+        SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local);
+    }
+    format!(
+        "{:02}:{:02}:{:02}",
+        local.wHour, local.wMinute, local.wSecond
+    )
+}
+
+#[cfg(unix)]
 fn local_time(ms: u64) -> String {
     let t = (ms / 1000) as libc::time_t;
     // SAFETY: localtime_r fills the struct we pass.
@@ -169,7 +193,7 @@ fn color(e: &Event) -> Color {
 
 async fn stream(runtime_dir: &Path, history: usize, tx: mpsc::Sender<Event>) -> io::Result<()> {
     let s = control::connect(runtime_dir).await?;
-    let (r, mut w) = s.into_split();
+    let (r, mut w) = tokio::io::split(s);
     let mut req = serde_json::to_string(&Request::Monitor { history }).expect("serializable");
     req.push('\n');
     w.write_all(req.as_bytes()).await?;

@@ -1,5 +1,6 @@
 //! Matching connections against the configured rules.
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::net::Ipv4Addr;
 
@@ -82,7 +83,35 @@ impl Owner {
     pub fn program(&self) -> Option<&str> {
         self.exe
             .as_deref()
-            .map(|e| e.rsplit('/').next().unwrap_or(e))
+            .map(|e| e.rsplit(['/', '\\']).next().unwrap_or(e))
+    }
+
+    /// Whether a rule's program (a file name or a full path) is this one.
+    /// Windows and macOS file names are compared ignoring case, and on
+    /// Windows `firefox` also means `firefox.exe`.
+    pub fn is_program(&self, pattern: &str) -> bool {
+        let fold = cfg!(any(windows, target_os = "macos"));
+        let same = |a: &str, b: &str| {
+            if fold {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        };
+        let strip = |s: &'_ str| -> String {
+            let s = s.to_string();
+            if cfg!(windows) && s.len() > 4 && s[s.len() - 4..].eq_ignore_ascii_case(".exe") {
+                s[..s.len() - 4].to_string()
+            } else {
+                s
+            }
+        };
+        if pattern.contains(['/', '\\']) {
+            self.exe.as_deref().is_some_and(|e| same(e, pattern))
+        } else {
+            self.program()
+                .is_some_and(|p| same(&strip(p), &strip(pattern)))
+        }
     }
 }
 
@@ -193,13 +222,7 @@ impl Rule {
                 return false;
             }
             if !self.programs.is_empty() {
-                let matched = self.programs.iter().any(|p| {
-                    if p.contains('/') {
-                        owner.exe.as_deref() == Some(p)
-                    } else {
-                        owner.program() == Some(p)
-                    }
-                });
+                let matched = self.programs.iter().any(|p| owner.is_program(p));
                 if !matched {
                     return false;
                 }
@@ -270,16 +293,28 @@ fn uid(user: &UserRef) -> Result<u32, String> {
             if let Ok(uid) = name.parse() {
                 return Ok(uid);
             }
-            let c = CString::new(name.as_str()).map_err(|_| format!("bad user name `{name}`"))?;
-            // SAFETY: getpwnam with a valid C string; the result is read at once.
-            let pw = unsafe { libc::getpwnam(c.as_ptr()) };
-            if pw.is_null() {
-                Err(format!("no such user `{name}`"))
-            } else {
-                Ok(unsafe { (*pw).pw_uid })
-            }
+            uid_of(name)
         }
     }
+}
+
+#[cfg(unix)]
+fn uid_of(name: &str) -> Result<u32, String> {
+    let c = CString::new(name).map_err(|_| format!("bad user name `{name}`"))?;
+    // SAFETY: getpwnam with a valid C string; the result is read at once.
+    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
+    if pw.is_null() {
+        Err(format!("no such user `{name}`"))
+    } else {
+        Ok(unsafe { (*pw).pw_uid })
+    }
+}
+
+#[cfg(not(unix))]
+fn uid_of(name: &str) -> Result<u32, String> {
+    Err(format!(
+        "user `{name}`: rules by user aren't supported on this system yet"
+    ))
 }
 
 fn cidr(s: &str) -> Result<(u32, u32), String> {
@@ -460,7 +495,11 @@ mod tests {
         assert!(
             Rule::compile(0, &c[0])
                 .unwrap_err()
-                .contains("no such user")
+                .contains(if cfg!(unix) {
+                    "no such user"
+                } else {
+                    "aren't supported"
+                })
         );
     }
 }

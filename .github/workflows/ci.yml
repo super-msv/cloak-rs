@@ -41,7 +41,99 @@ jobs:
           set -o pipefail
           if ! cargo test --workspace 2>&1 | tee test.log; then
             # Failures as an annotation, readable without signing in.
-            msg=$(grep -E -A25 "panicked|^failures:|FAILED|error(\[|:)" test.log | head -150 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+            msg=$(grep -E -A25 "panicked|^failures:|FAILED|error(\[|:)" test.log | head -150 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error title=cargo test::${msg}"
             exit 1
+          fi
+
+  # Builds, lints and unit tests on Windows and macOS (the system-wide VPN's
+  # own end-to-end test needs Linux namespaces; real-system runs it there).
+  # macOS on Intel runners: the Apple-silicon pool is often out of capacity.
+  other-systems:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        run: eval "$CLONE"
+      - name: Lint
+        run: |
+          rustup component add clippy
+          cargo clippy --workspace --exclude cloak-py --all-targets --all-features -- -D warnings
+      - name: Test
+        run: |
+          set -o pipefail
+          if ! cargo test --workspace --exclude cloak-py --no-fail-fast 2>&1 | tee test.log; then
+            msg=$(grep -E -A25 "panicked|^failures:|FAILED|error(\[|:)" test.log | head -150 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=cargo test (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
+
+  # cloak-vpn for real on throwaway Windows and macOS runners: the adapter,
+  # routes, DNS and kill switch of the runner itself, with a fake VPN server.
+  real-system:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        run: eval "$CLONE"
+      - name: Wintun
+        if: runner.os == 'Windows'
+        run: |
+          curl -sSfLo wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+          echo "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51  wintun.zip" | sha256sum -c
+          7z x -y wintun.zip >/dev/null
+          mkdir -p target/debug
+          cp wintun/bin/amd64/wintun.dll target/debug/
+      - name: Build
+        run: cargo test -p cloak-vpn --test real_system --no-run
+      - name: Test
+        timeout-minutes: 15
+        env:
+          CLOAK_VPN_REAL_SYSTEM: "1"
+        run: |
+          set -o pipefail
+          if ! cargo test -p cloak-vpn --test real_system -- --nocapture 2>&1 | tee test.log; then
+            msg=$( (grep -E "^\[ *[0-9.]+s\]" test.log; grep -E -B5 -A60 "panicked|WATCHDOG|daemon log" test.log) | head -220 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=real system (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
+      # Runs even after a timeout: gives the runner its network back, then
+      # reports what happened.
+      - name: Clean up and report
+        if: always()
+        timeout-minutes: 5
+        run: |
+          # Diagnostics only: nothing here may fail the job.
+          set +e +o pipefail
+          d=target/tmp/cloak-vpn-real
+          [ -f "$d/vpn.toml" ] || d=$(dirname "$(find target -name vpn.toml -path '*cloak-vpn-real*' | head -1)")
+          bin=target/debug/cloak-vpn
+          if [ "$RUNNER_OS" = macOS ]; then sudo -n "$bin" --config "$d/vpn.toml" down || true; sudo -n pkill -f "cloak-vpn --config" || true
+          else "$bin" --config "$d/vpn.toml" down || true; taskkill //F //IM cloak-vpn.exe || true; fi
+          {
+            echo "---- steps ----"; grep -E "^\[ *[0-9.]+s\]|direct to github|ready after|panicked|WATCHDOG|before:" test.log 2>/dev/null
+            echo "---- step file ----"; cat target/tmp/real-system-steps.txt 2>/dev/null || echo "(none)"
+            echo "---- test output (head) ----"; head -30 test.log 2>/dev/null || echo "(no test.log)"
+            for f in "$d"/daemon-*.log; do echo "---- $(basename "$f") (tail) ----"; tail -40 "$f"; done 2>/dev/null
+            echo "---- cloak processes ----"; ps aux 2>/dev/null | grep -i "cloak\|real_system" | grep -v grep | cut -c1-200
+            if [ "$RUNNER_OS" = macOS ]; then echo "---- pf ----"; sudo -n pfctl -s info 2>&1 | head -5; sudo -n pfctl -a com.apple/cloak-vpn -s rules 2>&1 | head; echo "---- routes ----"; netstat -rn -f inet | head -15; fi
+          } > report.txt
+          cat report.txt
+          if ! grep -q "ALL CHECKS PASSED" test.log 2>/dev/null; then
+            msg=$(head -200 report.txt | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::warning title=real system report (${{ matrix.os }})::${msg}"
           fi

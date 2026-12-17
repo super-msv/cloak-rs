@@ -132,7 +132,7 @@ pub fn resolve(names: &[String]) -> Result<Vec<List>, String> {
                 label: name.to_string(),
                 source: Source::Url(name.to_string()),
             });
-        } else if name.contains('/') {
+        } else if name.contains(['/', '\\']) || std::path::Path::new(name).is_absolute() {
             push(List {
                 label: name.to_string(),
                 source: Source::File(name.into()),

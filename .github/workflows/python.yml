@@ -50,7 +50,7 @@ jobs:
   # doesn't hold up the tests; releases still wait for it.
   wheel-macos:
     name: wheel macos-universal2
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Check out
         run: eval "$CLONE"

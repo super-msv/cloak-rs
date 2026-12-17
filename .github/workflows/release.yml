@@ -1,0 +1,116 @@
+name: Release binaries
+
+# Two channels of ready-to-run `cloak` binaries on GitHub Releases:
+#
+# - nightly: every push to main rebuilds the rolling `nightly` pre-release.
+#   Links: https://github.com/OWNER/REPO/releases/download/nightly/<file>
+# - stable: pushing a version tag (v0.3.0) makes a normal release.
+#   Links: https://github.com/OWNER/REPO/releases/latest/download/<file>
+#
+# File names carry no version, so both kinds of link never change. Each
+# build uploads its own file, so one slow or failed platform doesn't hold
+# the others back.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.channel.outputs.tag }}
+      build: ${{ steps.channel.outputs.build }}
+    steps:
+      - name: Channel
+        id: channel
+        run: |
+          short=${GITHUB_SHA:0:7}
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "build=stable, $short" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=nightly" >> "$GITHUB_OUTPUT"
+            echo "build=nightly $(date -u +%Y-%m-%d), $short" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Release
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+              gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+                --title "cloak ${GITHUB_REF_NAME#v}"
+          else
+            # Move the nightly tag to this commit, and keep one release for it.
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true ||
+              gh api -X POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/nightly -f sha="$GITHUB_SHA"
+            notes="Built from every change to main (${GITHUB_SHA:0:7}, $(date -u +%Y-%m-%d)). For the newest features and fixes; may break. Stable releases: https://github.com/$GH_REPO/releases/latest"
+            if gh release view nightly >/dev/null 2>&1; then
+              gh release edit nightly --prerelease --notes "$notes"
+            else
+              gh release create nightly --prerelease --title "Nightly" --notes "$notes"
+            fi
+          fi
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, file: cloak-linux-x86_64.tar.gz }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, file: cloak-linux-arm64.tar.gz }
+          - { os: macos-15-intel, target: aarch64-apple-darwin, file: cloak-macos-arm64.tar.gz }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, file: cloak-macos-x86_64.tar.gz }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, file: cloak-windows-x86_64.zip, wintun: amd64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CLOAK_BUILD: ${{ needs.prepare.outputs.build }}
+    steps:
+      - name: Check out
+        # A plain clone (the repository uses SHA-256 objects, which
+        # actions/checkout can't fetch): the tag, or main for nightly.
+        run: git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" .
+      - name: Build
+        run: |
+          rustup target add ${{ matrix.target }}
+          cargo build --release --locked -p cloak-cli --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          mkdir -p dist/cloak
+          cp README.md LICENSE* dist/cloak/ 2>/dev/null || true
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp target/${{ matrix.target }}/release/cloak.exe dist/cloak/
+            # Wintun, the signed network adapter driver from the WireGuard
+            # project, unmodified (its license allows this).
+            curl -sSfLo wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+            echo "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51  wintun.zip" | sha256sum -c
+            7z x -y wintun.zip >/dev/null
+            cp wintun/bin/${{ matrix.wintun }}/wintun.dll dist/cloak/
+            cp wintun/LICENSE.txt dist/cloak/WINTUN-LICENSE.txt
+            (cd dist && 7z a -tzip ../${{ matrix.file }} cloak >/dev/null)
+          else
+            cp target/${{ matrix.target }}/release/cloak dist/cloak/
+            tar -C dist -czf ${{ matrix.file }} cloak
+          fi
+          sha256sum ${{ matrix.file }} 2>/dev/null > ${{ matrix.file }}.sha256 ||
+            shasum -a 256 ${{ matrix.file }} > ${{ matrix.file }}.sha256
+      - name: Upload
+        run: gh release upload "${{ needs.prepare.outputs.tag }}" ${{ matrix.file }} ${{ matrix.file }}.sha256 --clobber

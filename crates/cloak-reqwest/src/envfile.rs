@@ -4,10 +4,15 @@
 use std::path::{Path, PathBuf};
 
 /// The settings directory: `$CLOAK_CONFIG_DIR`, else
-/// `$XDG_CONFIG_HOME/cloak`, else `~/.config/cloak`.
+/// `$XDG_CONFIG_HOME/cloak`, else `~/.config/cloak` (on Windows,
+/// `%APPDATA%\cloak`).
 pub fn config_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("CLOAK_CONFIG_DIR") {
+    if let Some(dir) = std::env::var_os("CLOAK_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return Some(dir.into());
+    }
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("APPDATA").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir).join("cloak"));
     }
     if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir).join("cloak"));
@@ -46,6 +51,7 @@ pub fn load_default() -> Vec<String> {
 
 fn load_file(path: &Path) -> std::io::Result<Vec<String>> {
     let text = std::fs::read_to_string(path)?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut warnings = Vec::new();
     #[cfg(unix)]
     {
