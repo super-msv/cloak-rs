@@ -276,6 +276,7 @@ pub fn up(config: &Config, tun: &cloak_netstack::Tun) -> io::Result<State> {
                 .find_map(|l| l.trim().strip_prefix("Token :"))
                 .map(|t| t.trim().to_string());
             super::save(&net.runtime_dir, &state)?;
+            *ALLOWED.lock().unwrap() = None;
             *PF_ACTIVE.lock().unwrap() = config.kill_switch;
         }
         for (service, _) in &state.dns {
@@ -291,36 +292,33 @@ pub fn up(config: &Config, tun: &cloak_netstack::Tun) -> io::Result<State> {
     Ok(state)
 }
 
+/// Addresses the kill switch already lets through.
+static ALLOWED: Mutex<Option<std::collections::HashSet<IpAddr>>> = Mutex::new(None);
+
 /// Lets the kill switch pass these addresses (VPN servers, direct DNS
-/// servers and direct connections).
+/// servers and direct connections). Returns once pf has them, so the
+/// connection that follows isn't blocked.
 pub fn allow(addrs: &[IpAddr]) {
-    if !*PF_ACTIVE.lock().unwrap() || addrs.is_empty() {
+    if !*PF_ACTIVE.lock().unwrap() {
         return;
     }
-    let list: String = addrs
+    // Held until pfctl is done: a second connection to the same address
+    // waits for the first one's pfctl instead of racing ahead of it.
+    let mut allowed = ALLOWED.lock().unwrap();
+    let allowed = allowed.get_or_insert_with(Default::default);
+    let new: Vec<String> = addrs
         .iter()
-        .filter(|a| a.is_ipv4())
-        .map(|a| format!("{a}\n"))
+        .filter(|a| a.is_ipv4() && !allowed.contains(a))
+        .map(IpAddr::to_string)
         .collect();
-    let file = std::env::temp_dir().join(format!("cloak-vpn-allow-{}", std::process::id()));
-    let result = std::fs::write(&file, list).and_then(|()| {
-        run(
-            "pfctl",
-            &[
-                "-a",
-                ANCHOR,
-                "-t",
-                TABLE,
-                "-T",
-                "add",
-                "-f",
-                &file.to_string_lossy(),
-            ],
-        )
-    });
-    let _ = std::fs::remove_file(&file);
-    if let Err(e) = result {
-        tracing::warn!("kill switch: couldn't allow cloak's servers: {e}");
+    if new.is_empty() {
+        return;
+    }
+    let mut args = vec!["-a", ANCHOR, "-t", TABLE, "-T", "add"];
+    args.extend(new.iter().map(String::as_str));
+    match run("pfctl", &args) {
+        Ok(()) => allowed.extend(addrs.iter().filter(|a| a.is_ipv4())),
+        Err(e) => tracing::warn!("kill switch: couldn't allow cloak's servers: {e}"),
     }
 }
 
@@ -341,6 +339,7 @@ pub fn down(state: &State, runtime_dir: &Path) -> Vec<String> {
     }
     if state.pf {
         *PF_ACTIVE.lock().unwrap() = false;
+        *ALLOWED.lock().unwrap() = None;
         attempt(run("pfctl", &["-a", ANCHOR, "-F", "all"]));
         if let Some(token) = &state.pf_token {
             let _ = run("pfctl", &["-X", token]);

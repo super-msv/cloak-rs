@@ -385,7 +385,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cloak-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "boringtun",
  "cloak-curl",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-curl"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "boringtun",
  "clap",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-netstack"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "cloak-reqwest",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-policy"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "libc",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-py"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "cloak-reqwest",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-reqwest"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "boringtun",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-tunnel"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "boringtun",
  "bytes",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-vpn"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "boringtun",
  "clap",
