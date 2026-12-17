@@ -3,6 +3,8 @@ name = "cloak-curl"
 description = "curl, but every connection goes out through a rotating VPN tunnel"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }

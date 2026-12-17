@@ -3,6 +3,8 @@ name = "cloak-reqwest"
 description = "A reqwest client that sends each new connection through a VPN tunnel picked by a pluggable strategy"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [features]
 # Shared command-line VPN options (clap) for the cloak tools.

@@ -495,3 +495,13 @@ on localhost, built from the same boringtun and smoltcp. These fake servers
 include a DNS resolver and failure modes: a name that doesn't exist, a failing
 resolver, a refused port, a tunnel that goes silent. The `cloak-tunnel` tests
 create real network namespaces, so they need unprivileged user namespaces.
+
+## License
+
+[MIT](LICENSE): use it for anything, including commercially. Just keep the
+license notice with copies of the code.
+
+The one exception is `crates/cloak-reqwest/src/provider/pia_ca.rsa.4096.crt`,
+Private Internet Access's public CA certificate, which is included so PIA's
+key registration can be checked. It's PIA's, also published under the MIT license, in
+[pia-foss/manual-connections](https://github.com/pia-foss/manual-connections).

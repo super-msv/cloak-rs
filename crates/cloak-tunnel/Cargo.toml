@@ -3,6 +3,8 @@ name = "cloak-tunnel"
 description = "Run any program with all its connections going through rotating VPN tunnels; also a SOCKS5 proxy and an SSH ProxyCommand"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 bytes = "1"

@@ -5,6 +5,8 @@ members = ["crates/cloak-reqwest", "crates/cloak-curl", "crates/cloak-tunnel"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/super-msv/cloak-rs"
 
 [workspace.dependencies]
 cloak-reqwest = { path = "crates/cloak-reqwest" }
