@@ -1,0 +1,339 @@
+//! The compiled core of the `cloak` Python package (`cloak._cloak`). The
+//! Python layer in `python/cloak` adds the friendly API on top.
+
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clap::Parser;
+use cloak_reqwest::cli::VpnArgs;
+use cloak_reqwest::{Client, SocksAuth, SocksServer};
+use pyo3::create_exception;
+use pyo3::exceptions::PyException;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
+use tokio::runtime::Runtime;
+
+create_exception!(
+    _cloak,
+    CloakError,
+    PyException,
+    "Base class of every cloak error."
+);
+create_exception!(
+    _cloak,
+    ConfigError,
+    CloakError,
+    "The VPN options are invalid or missing."
+);
+create_exception!(
+    _cloak,
+    VpnError,
+    CloakError,
+    "No working VPN tunnel could be established: the VPN side failed."
+);
+create_exception!(
+    _cloak,
+    DestinationError,
+    CloakError,
+    "The VPN worked but the destination failed."
+);
+create_exception!(
+    _cloak,
+    NameNotFound,
+    DestinationError,
+    "The host name doesn't exist."
+);
+create_exception!(
+    _cloak,
+    ConnectionRefused,
+    DestinationError,
+    "The destination refused the connection."
+);
+create_exception!(
+    _cloak,
+    DestinationTimeout,
+    DestinationError,
+    "The destination didn't respond, over a working tunnel."
+);
+create_exception!(
+    _cloak,
+    Timeout,
+    CloakError,
+    "The request took longer than its timeout."
+);
+create_exception!(
+    _cloak,
+    RequestError,
+    CloakError,
+    "Any other failure of a request."
+);
+
+/// The VPN options, parsed exactly like the command-line tools' options.
+#[derive(Parser)]
+#[command(name = "cloak", no_binary_name = true)]
+struct Options {
+    #[command(flatten)]
+    vpn: VpnArgs,
+}
+
+/// A pool of VPN endpoints with an HTTP client and a Tokio runtime.
+#[pyclass(frozen, module = "cloak._cloak")]
+struct Pool {
+    runtime: Arc<Runtime>,
+    client: Client,
+}
+
+#[pymethods]
+impl Pool {
+    /// `args` are command-line style options (`--country=ch`). Returns
+    /// warnings about the env files as `(pool, warnings)` via `create`.
+    #[new]
+    #[pyo3(signature = (args, reuse_connections = false, user_agent = None))]
+    fn new(
+        py: Python<'_>,
+        args: Vec<String>,
+        reuse_connections: bool,
+        user_agent: Option<String>,
+    ) -> PyResult<Self> {
+        let options =
+            Options::try_parse_from(&args).map_err(|e| ConfigError::new_err(clean_clap(&e)))?;
+        let builder = options.vpn.builder().map_err(ConfigError::new_err)?;
+        let user_agent =
+            user_agent.unwrap_or_else(|| format!("cloak-rs/{}", env!("CARGO_PKG_VERSION")));
+        let builder = builder.reqwest(move |mut b| {
+            if !reuse_connections {
+                // A fresh connection, and so the next VPN endpoint, per request.
+                b = b.pool_max_idle_per_host(0);
+            }
+            b.user_agent(user_agent)
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| CloakError::new_err(e.to_string()))?;
+        let client = py
+            .detach(|| runtime.block_on(builder.build()))
+            .map_err(|e| ConfigError::new_err(e.to_string()))?;
+        Ok(Pool {
+            runtime: Arc::new(runtime),
+            client,
+        })
+    }
+
+    /// Sends one request; the GIL is released while it runs.
+    #[pyo3(signature = (method, url, headers, body, timeout))]
+    fn request(
+        &self,
+        py: Python<'_>,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Response> {
+        let method = reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+            .map_err(|_| ConfigError::new_err(format!("invalid HTTP method `{method}`")))?;
+        let mut request = self.client.request(method, url);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        if let Some(t) = timeout {
+            let t = Duration::try_from_secs_f64(t)
+                .map_err(|_| ConfigError::new_err("timeout must be a positive number"))?;
+            request = request.timeout(t);
+        }
+
+        let result = py.detach(|| {
+            self.runtime.block_on(async {
+                let response = request.send().await?;
+                let status = response.status().as_u16();
+                let reason = response
+                    .status()
+                    .canonical_reason()
+                    .unwrap_or("")
+                    .to_string();
+                let url = response.url().to_string();
+                let headers = response
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into()))
+                    .collect();
+                let content = response.bytes().await?.to_vec();
+                Ok::<_, reqwest::Error>(Response {
+                    status,
+                    reason,
+                    url,
+                    headers,
+                    content,
+                })
+            })
+        });
+        result.map_err(request_error)
+    }
+
+    /// Every endpoint in the pool, as dicts.
+    fn endpoints<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        self.client
+            .endpoints()
+            .iter()
+            .map(|e| {
+                let d = PyDict::new(py);
+                d.set_item("provider", &e.provider)?;
+                d.set_item("name", &e.name)?;
+                d.set_item("country", &e.country)?;
+                d.set_item("city", &e.city)?;
+                d.set_item("server", e.wireguard.server.to_string())?;
+                Ok(d)
+            })
+            .collect()
+    }
+
+    /// Starts a SOCKS5 proxy on localhost into the pool. `port` 0 picks a
+    /// free one. Random credentials keep other local programs out.
+    #[pyo3(signature = (port = 0))]
+    fn proxy(&self, py: Python<'_>, port: u16) -> PyResult<Proxy> {
+        let auth = SocksAuth::random();
+        let connector = self.client.connector().clone();
+        let server = py
+            .detach(|| {
+                self.runtime.block_on(
+                    connector.serve_socks((Ipv4Addr::LOCALHOST, port).into(), Some(auth.clone())),
+                )
+            })
+            .map_err(|e| CloakError::new_err(e.to_string()))?;
+        let url = format!(
+            "socks5h://{}:{}@{}",
+            auth.username,
+            auth.password,
+            server.addr()
+        );
+        Ok(Proxy {
+            url,
+            server: Mutex::new(Some(server)),
+            _runtime: self.runtime.clone(),
+        })
+    }
+}
+
+/// A running local SOCKS5 proxy into the pool.
+#[pyclass(frozen, module = "cloak._cloak")]
+struct Proxy {
+    url: String,
+    server: Mutex<Option<SocksServer>>,
+    /// Keeps the runtime serving the proxy alive.
+    _runtime: Arc<Runtime>,
+}
+
+#[pymethods]
+impl Proxy {
+    /// `socks5h://user:pass@127.0.0.1:port`: remote DNS, with credentials.
+    #[getter]
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Stops the proxy. Connections already open keep running.
+    fn close(&self) {
+        self.server.lock().unwrap().take();
+    }
+
+    #[getter]
+    fn closed(&self) -> bool {
+        self.server.lock().unwrap().is_none()
+    }
+}
+
+/// A complete HTTP response.
+#[pyclass(frozen, module = "cloak._cloak")]
+struct Response {
+    #[pyo3(get)]
+    status: u16,
+    #[pyo3(get)]
+    reason: String,
+    #[pyo3(get)]
+    url: String,
+    #[pyo3(get)]
+    headers: Vec<(String, String)>,
+    content: Vec<u8>,
+}
+
+#[pymethods]
+impl Response {
+    #[getter]
+    fn content<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.content)
+    }
+}
+
+/// Turns a reqwest failure into the matching Python exception. The local
+/// SOCKS proxy's reply code says which side failed (see cloak-reqwest's socks
+/// module).
+fn request_error(e: reqwest::Error) -> PyErr {
+    let mut message = e.to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(s) = source {
+        message = format!("{message}: {s}");
+        source = s.source();
+    }
+    if message.contains("SOCKS error: network unreachable") {
+        VpnError::new_err(format!(
+            "no working VPN tunnel could be established ({message})"
+        ))
+    } else if message.contains("SOCKS error: host unreachable") {
+        NameNotFound::new_err(format!("the host name doesn't exist ({message})"))
+    } else if message.contains("SOCKS error: connection refused") {
+        ConnectionRefused::new_err(format!(
+            "the destination refused the connection ({message})"
+        ))
+    } else if message.contains("SOCKS error: ttl expired") {
+        DestinationTimeout::new_err(format!("the destination did not respond ({message})"))
+    } else if e.is_timeout() {
+        Timeout::new_err(message)
+    } else {
+        RequestError::new_err(message)
+    }
+}
+
+/// clap's message without its usage footer.
+fn clean_clap(e: &clap::Error) -> String {
+    let text = e.to_string();
+    let first = text.lines().next().unwrap_or("").trim();
+    first.strip_prefix("error: ").unwrap_or(first).to_string()
+}
+
+/// Reads `~/.config/cloak/*.env` (variables already set win). Returns
+/// warnings, e.g. about file permissions.
+#[pyfunction]
+fn load_env_files() -> Vec<String> {
+    cloak_reqwest::envfile::load_default()
+}
+
+#[pymodule]
+fn _cloak(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    m.add_class::<Pool>()?;
+    m.add_class::<Proxy>()?;
+    m.add_class::<Response>()?;
+    m.add_function(wrap_pyfunction!(load_env_files, m)?)?;
+    for (name, error) in [
+        ("CloakError", py.get_type::<CloakError>()),
+        ("ConfigError", py.get_type::<ConfigError>()),
+        ("VpnError", py.get_type::<VpnError>()),
+        ("DestinationError", py.get_type::<DestinationError>()),
+        ("NameNotFound", py.get_type::<NameNotFound>()),
+        ("ConnectionRefused", py.get_type::<ConnectionRefused>()),
+        ("DestinationTimeout", py.get_type::<DestinationTimeout>()),
+        ("Timeout", py.get_type::<Timeout>()),
+        ("RequestError", py.get_type::<RequestError>()),
+    ] {
+        m.add(name, error)?;
+    }
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    Ok(())
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cloak-reqwest", "crates/cloak-curl", "crates/cloak-tunnel"]
+members = ["crates/cloak-reqwest", "crates/cloak-curl", "crates/cloak-tunnel", "crates/cloak-py"]
 
 [workspace.package]
 version = "0.1.0"

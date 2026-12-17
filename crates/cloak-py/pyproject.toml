@@ -1,0 +1,32 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "cloak-rs"
+description = "Send Python's HTTP traffic through rotating VPN tunnels (userspace WireGuard, no root)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dynamic = ["version"]
+keywords = ["vpn", "wireguard", "proxy", "privacy", "http"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Internet :: Proxy Servers",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Security",
+]
+
+[project.urls]
+Repository = "https://github.com/super-msv/cloak-rs"
+Documentation = "https://github.com/super-msv/cloak-rs/tree/main/crates/cloak-py#readme"
+
+[tool.maturin]
+python-source = "python"
+module-name = "cloak._cloak"

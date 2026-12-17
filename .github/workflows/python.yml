@@ -1,0 +1,95 @@
+name: Python package
+
+# Builds wheels for every platform on each push to main (as a check), and
+# publishes them to PyPI, with trusted publishing, when a version tag is pushed.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  # A plain clone rather than actions/checkout: it detects the repository's
+  # SHA-256 object format by itself.
+  CLONE: git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" .
+
+jobs:
+  wheels:
+    name: wheel ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64, manylinux: "2_28" }
+          - { os: ubuntu-latest, target: aarch64, manylinux: "2_28" }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    steps:
+      - name: Check out
+        shell: bash
+        run: eval "$CLONE"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --out dist --manifest-path crates/cloak-py/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        run: eval "$CLONE"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist --manifest-path crates/cloak-py/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+  test:
+    needs: wheels
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        run: eval "$CLONE"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-x86_64
+          path: dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Offline tests (no VPN account)
+        run: |
+          python -m pip install dist/*.whl pytest
+          python -m pytest -q crates/cloak-py/tests
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [wheels, sdist, test]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # for PyPI trusted publishing
+    steps:
+      - name: Check that the tag matches the version
+        run: |
+          eval "$CLONE"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1

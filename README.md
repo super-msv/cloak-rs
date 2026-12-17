@@ -16,6 +16,7 @@ The workspace has three parts:
 | [`cloak-reqwest`](crates/cloak-reqwest) | Rust library: a [`reqwest`](https://docs.rs/reqwest) client whose connections go through the VPN pool |
 | [`cloak-curl`](crates/cloak-curl) | A `curl`-like command line tool built on it |
 | [`cloak-tunnel`](crates/cloak-tunnel) | Runs *any* program through the pool (Firefox, `git`, `ssh`, …), or serves it as a SOCKS5 proxy |
+| [`cloak-rs` on PyPI](crates/cloak-py) | Python bindings: `import cloak` |
 
 Built-in providers: **IVPN** (including every multi-hop route), **Proton VPN**
 (including Secure Core), **Mullvad**, **NordVPN**, **Surfshark**,
@@ -39,6 +40,7 @@ Techlore's chart and how to set each one up.
 - [Choosing servers](#choosing-servers)
 - [When something fails](#when-something-fails)
 - [Using the library](#using-the-library)
+- [Python](#python)
 - [Limitations](#limitations)
 - [Development](#development)
 
@@ -78,7 +80,8 @@ to your `PATH`. Run the same command again to upgrade.
 To use the library in your own project:
 
 ```sh
-cargo add cloak-reqwest
+cargo add cloak-reqwest      # Rust
+pip install cloak-rs         # Python (pre-built wheels; no Rust needed)
 ```
 
 The library and `cloak-curl` work anywhere Rust and reqwest do. `cloak-tunnel`
@@ -483,6 +486,28 @@ type that returns a list of `Endpoint`s, so you can add your own.
 Builder settings: `handshake_timeout` (5 s), `connect_timeout` (15 s),
 `max_attempts` (5) and `cooldown` (5 min).
 
+## Python
+
+```sh
+pip install cloak-rs
+```
+
+```python
+import cloak
+
+vpn = cloak.Pool(country="ch")                 # same options and .env files as the CLI tools
+print(vpn.get("https://ipinfo.io/ip").text)    # a new VPN endpoint per request
+await vpn.aget("https://example.com")           # asyncio
+
+with vpn.proxy() as url:                        # a local SOCKS5 proxy for requests, httpx, …
+    httpx.get("https://example.com", proxy=url)
+```
+
+The Rust core is compiled in, so the VPN errors are the same classified ones:
+`cloak.VpnError`, `cloak.NameNotFound`, `cloak.ConnectionRefused`,
+`cloak.DestinationTimeout`. See the [Python README](crates/cloak-py/README.md)
+for the full API.
+
 ## Limitations
 
 - **TCP only.** UDP, apart from DNS, isn't carried: no QUIC/HTTP3, WebRTC,
@@ -500,7 +525,7 @@ Builder settings: `handshake_timeout` (5 s), `connect_timeout` (15 s),
 ## Development
 
 ```sh
-cargo test --workspace
+cargo test --workspace --exclude cloak-py
 cargo clippy --workspace --all-targets --all-features
 cargo test -p cloak-reqwest -- --ignored   # checks every provider's live server list
 ```
@@ -513,16 +538,19 @@ create real network namespaces, so they need unprivileged user namespaces.
 
 ### Releasing
 
-Releases are published to crates.io by GitHub Actions
-([`.github/workflows/publish.yml`](.github/workflows/publish.yml)) using
-crates.io trusted publishing, so no API token is stored anywhere. To release:
+Releases are published by GitHub Actions with trusted publishing, so no API
+token is stored anywhere: to crates.io by
+[`publish.yml`](.github/workflows/publish.yml), and to PyPI by
+[`python.yml`](.github/workflows/python.yml), which builds wheels for Linux,
+macOS and Windows. `python.yml` also builds and tests the wheels on every push
+to `main`. To release:
 
 1. Bump `version` in the root `Cargo.toml` (both `[workspace.package]` and the
    `cloak-reqwest` dependency), and commit.
 2. Tag the commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
 
-The workflow checks that the tag matches the version, then publishes all
-three crates in dependency order.
+Both workflows check that the tag matches the version. Then the crates are
+published in dependency order, and the wheels go to PyPI.
 
 ## License
 
