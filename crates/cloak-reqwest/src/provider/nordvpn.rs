@@ -103,7 +103,7 @@ impl NordVpn {
         self
     }
 
-    pub(crate) fn from_list(&self, private_key: &Key, list: Vec<Server>) -> Vec<Endpoint> {
+    pub(crate) fn endpoints_from(&self, private_key: &Key, list: Vec<Server>) -> Vec<Endpoint> {
         let mut endpoints = Vec::new();
         for server in list {
             if server.status != "online"
@@ -168,7 +168,7 @@ impl Provider for NordVpn {
                     creds.nordlynx_private_key.parse()?
                 }
             };
-            Ok(self.from_list(&private_key, get_json(http, SERVERS_URL).await?))
+            Ok(self.endpoints_from(&private_key, get_json(http, SERVERS_URL).await?))
         })
     }
 }
@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn standard_online_servers() {
-        let endpoints = NordVpn::new(KEY).unwrap().from_list(&key(), list());
+        let endpoints = NordVpn::new(KEY).unwrap().endpoints_from(&key(), list());
         assert_eq!(endpoints.len(), 1);
         let e = &endpoints[0];
         assert_eq!(e.name, "uk765.nordvpn.com");
@@ -290,16 +290,16 @@ mod tests {
     #[test]
     fn filters() {
         let nord = NordVpn::new(KEY).unwrap();
-        assert_eq!(nord.clone().p2p().from_list(&key(), list()).len(), 2);
+        assert_eq!(nord.clone().p2p().endpoints_from(&key(), list()).len(), 2);
         assert_eq!(
             nord.clone()
                 .country("de")
                 .p2p()
-                .from_list(&key(), list())
+                .endpoints_from(&key(), list())
                 .len(),
             1
         );
-        assert!(nord.country("FR").from_list(&key(), list()).is_empty());
+        assert!(nord.country("FR").endpoints_from(&key(), list()).is_empty());
     }
 
     #[test]
@@ -315,7 +315,7 @@ mod tests {
             .await
             .unwrap();
         let nord = NordVpn::new(KEY).unwrap();
-        let endpoints = nord.from_list(&key(), list);
+        let endpoints = nord.endpoints_from(&key(), list);
         assert!(endpoints.len() > 1000, "{}", endpoints.len());
         assert!(endpoints.iter().all(|e| e.country.is_some()));
     }

@@ -28,6 +28,13 @@ pub struct Config {
     #[serde(default = "yes")]
     pub block_ipv6: bool,
 
+    /// UDP other than DNS (games, voice and video calls, QUIC): "block"
+    /// (programs fall back to TCP where they can) or "direct" (it works,
+    /// but goes out from your own address, around the VPN). cloak's tunnels
+    /// carry TCP only.
+    #[serde(default)]
+    pub udp: Udp,
+
     /// A group whose members may use `cloak-vpn` without root (monitor,
     /// pause, set, …). By default only root may.
     pub control_group: Option<String>,
@@ -69,6 +76,14 @@ impl Config {
         used.dedup();
         used
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Udp {
+    #[default]
+    Block,
+    Direct,
 }
 
 /// DNS blocking, like Pi-hole or NextDNS.

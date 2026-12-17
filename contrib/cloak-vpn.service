@@ -1,0 +1,25 @@
+# Install the binary where root finds it:
+#   cargo install --root /usr/local cloak-vpn
+# then copy this file to /etc/systemd/system/ and: systemctl enable --now cloak-vpn
+# If the daemon crashes, the kill switch stays until it restarts (or until
+# `cloak-vpn down`), so nothing leaks around the VPN.
+# Settings: /etc/cloak/vpn.toml (`cloak-vpn config-example`), credentials:
+# /etc/cloak/*.env (mode 600).
+[Unit]
+Description=cloak-vpn: the whole system through rotating VPN tunnels
+Documentation=https://github.com/super-msv/cloak-rs
+Wants=network-online.target
+After=network-online.target
+Before=nss-lookup.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cloak-vpn up --foreground
+ExecReload=/usr/local/bin/cloak-vpn reload
+Restart=on-failure
+RestartSec=3
+CacheDirectory=cloak
+StateDirectory=cloak-vpn
+
+[Install]
+WantedBy=multi-user.target

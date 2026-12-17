@@ -141,6 +141,7 @@ impl Vpn {
             std::thread::sleep(Duration::from_millis(100));
         }
         let _ = child.kill();
+        let _ = child.wait();
         panic!("cloak-vpn didn't start");
     }
 }
@@ -225,6 +226,7 @@ fn inside() {
     let config = format!(
         r#"
 default = "vpn"
+udp = "direct"
 env_dir = "{d}/env"
 [network]
 runtime_dir = "{d}/run"
@@ -285,6 +287,14 @@ route = "block"
             .contains("nameserver 10.89.0.1")
     );
 
+    // udp = "direct": UDP goes around the TUN device, by the main table,
+    // which has no route out of this namespace.
+    let udp = sh("bash -c 'echo x > /dev/udp/203.0.113.9/9' 2>&1");
+    assert!(
+        !udp.status.success() && out(&udp).contains("unreachable"),
+        "{udp:?}"
+    );
+
     // Through the VPN, directly, and blocked.
     assert_eq!(curl("http://anything.test/").unwrap(), "alpha");
     assert_eq!(
@@ -336,6 +346,7 @@ route = "block"
         .read_line(&mut line)
         .unwrap();
     let _ = monitor.kill();
+    let _ = monitor.wait();
     assert!(line.contains("\"host\":\"monitored.test\""), "{line}");
     assert!(line.contains("\"program\":\"curl\""), "{line}");
     assert!(line.contains("\"via\":\"alpha\""), "{line}");

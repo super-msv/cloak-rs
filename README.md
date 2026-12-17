@@ -6,17 +6,21 @@ connection.
 cloak takes WireGuard credentials for one or more VPN providers, loads every
 server they offer, and picks one for each new TCP connection with a strategy
 you choose: round robin, sequential, random, weighted by provider, or your own.
-Everything runs in userspace. There's no root, no system VPN, no network
-interface to set up, and the rest of your machine is untouched.
-
-The workspace has three parts:
+The libraries, `cloak-curl` and `cloak-tunnel` run entirely in userspace: no
+root, no network interface to set up, and the rest of your machine is
+untouched. When you want the whole machine covered, `cloak-vpn` does it
+system-wide, with rules per host, program and user, ad and tracker blocking,
+a kill switch and a live monitor.
 
 | Crate | What it is |
 |---|---|
+| [`cloak-cli`](crates/cloak-cli) | `cloak`: every tool below behind one command |
+| [`cloak-curl`](crates/cloak-curl) | A `curl`-like command line tool |
+| [`cloak-tunnel`](crates/cloak-tunnel) | Runs *any* program through the pool (Firefox, `git`, `ssh`, …), or serves it as a SOCKS5 proxy, optionally blocking ads |
+| [`cloak-vpn`](crates/cloak-vpn) | The whole system through the pool: per-host/program/user rules, ad, tracker and malware blocking, pause and switch countries on the fly, a live monitor |
 | [`cloak-reqwest`](crates/cloak-reqwest) | Rust library: a [`reqwest`](https://docs.rs/reqwest) client whose connections go through the VPN pool |
-| [`cloak-curl`](crates/cloak-curl) | A `curl`-like command line tool built on it |
-| [`cloak-tunnel`](crates/cloak-tunnel) | Runs *any* program through the pool (Firefox, `git`, `ssh`, …), or serves it as a SOCKS5 proxy |
 | [`cloak-requests` on PyPI](crates/cloak-py) | Python bindings: `import cloak`, like `requests` |
+| [`cloak-policy`](crates/cloak-policy), [`cloak-netstack`](crates/cloak-netstack) | Building blocks: rules and blocklists; the userspace TCP/IP stack behind `run` and `cloak-vpn` |
 
 Built-in providers: **IVPN** (including every multi-hop route), **Proton VPN**
 (including Secure Core), **Mullvad**, **NordVPN**, **Surfshark**,
@@ -30,6 +34,7 @@ Techlore's chart and how to set each one up.
 - [How it works](#how-it-works)
 - [Install](#install)
 - [Setting up credentials](#setting-up-credentials)
+- [cloak: one command](#cloak-one-command)
 - [cloak-curl](#cloak-curl)
 - [cloak-tunnel](#cloak-tunnel)
   - [run: any program through the VPN](#run-any-program-through-the-vpn)
@@ -37,6 +42,13 @@ Techlore's chart and how to set each one up.
   - [git and ssh](#git-and-ssh)
   - [socks: a local proxy](#socks-a-local-proxy)
   - [connect: one connection on stdin/stdout](#connect-one-connection-on-stdinstdout)
+  - [Blocking ads and trackers](#blocking-ads-and-trackers)
+- [cloak-vpn: the whole system](#cloak-vpn-the-whole-system)
+  - [Rules](#rules)
+  - [Blocking](#blocking)
+  - [Changing things while it runs](#changing-things-while-it-runs)
+  - [monitor](#monitor)
+  - [How cloak-vpn works](#how-cloak-vpn-works)
 - [Choosing servers](#choosing-servers)
 - [When something fails](#when-something-fails)
 - [Using the library](#using-the-library)
@@ -71,11 +83,16 @@ connection inside it.
 With a Rust toolchain ([rustup](https://rustup.rs/), Rust 1.88 or newer):
 
 ```sh
-cargo install cloak-curl cloak-tunnel
+cargo install cloak-cli
 ```
 
-This puts `cloak-curl` and `cloak-tunnel` in `~/.cargo/bin`, which rustup adds
-to your `PATH`. Run the same command again to upgrade.
+This puts `cloak` in `~/.cargo/bin`, which rustup adds to your `PATH`. Run the
+same command again to upgrade. Each tool is also its own crate and command, if
+you'd rather have just one: `cargo install cloak-curl` (or `cloak-tunnel`,
+`cloak-vpn`).
+
+`cloak-vpn` starts as root, so install it where root finds it:
+`sudo cargo install --root /usr/local cloak-cli` (or `cloak-vpn`).
 
 To use the library in your own project:
 
@@ -85,16 +102,15 @@ pip install cloak-requests   # Python (pre-built wheels; no Rust needed)
 ```
 
 The library and `cloak-curl` work anywhere Rust and reqwest do. `cloak-tunnel`
-is Linux only. Its `run` command needs unprivileged user namespaces, which most
-distributions enable.
+and `cloak-vpn` are Linux only. `cloak-tunnel run` needs unprivileged user
+namespaces, which most distributions enable.
 
 To build from source instead:
 
 ```sh
 git clone https://github.com/super-msv/cloak-rs
 cd cloak-rs
-cargo install --path crates/cloak-curl
-cargo install --path crates/cloak-tunnel
+cargo install --path crates/cloak-cli      # or crates/cloak-curl, …
 ```
 
 ## Setting up credentials
@@ -204,6 +220,20 @@ names inside the tunnel.
 cloak-curl --list-endpoints | head        # provider, country, name, server
 cloak-curl https://ipinfo.io/json         # should show a VPN address
 ```
+
+## cloak: one command
+
+`cloak` puts every tool behind one command, so there's only one to remember:
+
+| `cloak …` | is |
+|---|---|
+| `cloak curl https://example.com` | `cloak-curl https://example.com` |
+| `cloak run -- firefox`, `cloak socks`, `cloak connect HOST PORT` | `cloak-tunnel run …`, `socks`, `connect` |
+| `cloak up`, `status`, `monitor`, `set --country ch`, `pause`, `block`, … | `cloak-vpn up`, … |
+| `cloak tunnel …`, `cloak vpn …` | the full `cloak-tunnel` / `cloak-vpn` command lines |
+
+The rest of this README uses the individual names; `cloak` takes the same
+options.
 
 ## cloak-curl
 
@@ -361,6 +391,197 @@ cloak-tunnel connect example.com 80
 Opens a single connection through the VPN and relays it over stdin and stdout,
 like `nc`. This is what the ssh `ProxyCommand` above uses.
 
+### Blocking ads and trackers
+
+`run` can block lookups of ad, tracker and malware domains, and anything else
+on a blocklist, the way Pi-hole and NextDNS do. A blocked name looks like it
+doesn't exist:
+
+```sh
+cloak-tunnel run --block default -- firefox --no-remote -P cloak
+cloak-tunnel run --block ads,gafam --allow-host youtube.com -- some-app
+cloak-tunnel run --block-host '*.tiktok.com' --direct-host my-nas.lan -- app
+```
+
+| Option | Env var | Effect |
+|---|---|---|
+| `--block LISTS` | `CLOAK_BLOCK` | Blocklists: `default` (ads, trackers, malware), any preset below, a URL or a file |
+| `--block-host HOSTS` | `CLOAK_BLOCK_HOST` | Also block these hosts |
+| `--allow-host HOSTS` | `CLOAK_ALLOW_HOST` | Never block these, whatever the lists say |
+| `--direct-host HOSTS` | `CLOAK_DIRECT_HOST` | Connect to these directly, not through the VPN (they see your real address) |
+| `--list-blocklists` | | Show the presets |
+
+Lists are downloaded *through the VPN* and cached for a day in
+`~/.cache/cloak/blocklists`. Host patterns: `example.com` covers it and its
+subdomains, `=example.com` only that name, and `*` is a wildcard
+(`telemetry.*`). The presets are in [Blocking](#blocking).
+
+## cloak-vpn: the whole system
+
+`cloak-vpn` puts the whole machine behind the pool: every program, every user,
+every new connection through a different VPN server, with no setup in each
+program. It's a daemon you start once:
+
+```sh
+sudo cloak-vpn up        # runs in the background; logs in /run/cloak-vpn/log
+cloak-vpn status
+cloak-vpn monitor        # watch every connection live
+sudo cloak-vpn down      # back to normal
+```
+
+Out of the box, with no configuration file, everything goes through the VPN
+(with the credentials from `/etc/cloak/*.env`, written as for the other
+tools), and ads, trackers and malware are blocked. A kill switch blocks
+anything that would leave around the VPN, even if the daemon crashes. DNS is
+answered by cloak, so lookups don't leak either. Your local network
+(printers, NAS, the router) stays reachable.
+
+Don't want a VPN, just the blocking and the monitor? Use passthrough:
+
+```sh
+sudo cloak-vpn up --default direct     # or default = "direct" in the config
+```
+
+To start it at boot, install
+[`contrib/cloak-vpn.service`](contrib/cloak-vpn.service):
+
+```sh
+sudo cargo install --root /usr/local cloak-vpn
+sudo cp contrib/cloak-vpn.service /etc/systemd/system/
+sudo systemctl enable --now cloak-vpn
+```
+
+The settings live in `/etc/cloak/vpn.toml`. `cloak-vpn config-example` prints
+a commented one; `cloak-vpn check` validates yours; `cloak-vpn reload` applies
+changes. A taste:
+
+```toml
+default = "vpn"            # where unmatched connections go: a profile, "direct" or "block"
+kill_switch = true
+control_group = "wheel"    # these users may run monitor, pause, set… without sudo
+
+[block]
+lists = ["ads", "threats", "gafam"]
+allow = ["youtube.com"]
+
+[profiles.vpn]             # profiles take the tools' options, minus the dashes
+strategy = "random"
+
+[profiles.swiss]
+country = ["ch"]
+sticky = 600
+
+[[rule]]
+programs = ["firefox"]
+route = "swiss"
+
+[[rule]]
+name = "games"
+programs = ["steam"]
+route = "direct"
+
+[[rule]]
+hosts = ["mybank.example", "*.lan"]
+route = "direct"
+```
+
+### Rules
+
+Rules are tried in order; the first one that matches decides where a
+connection goes: to a **profile** (a VPN pool with its own options), **direct**
+(your own connection) or **block** (refused). Whatever no rule matches goes to
+`default`, which is itself a profile, `"direct"` or `"block"`, so you choose
+whether the catch-all is VPN, open or closed.
+
+Every condition a rule gives must match; within one, any value may:
+
+| Condition | Matches |
+|---|---|
+| `hosts` | The name the program looked up: `github.com` (and its subdomains), `=github.com` (only that), `*.github.com`, `telemetry.*` |
+| `programs` | The executable: a file name (`firefox`) or a full path (`/opt/app/bin/app`) |
+| `users` | User names or uids |
+| `units` | The program's systemd unit, wildcards allowed: `docker.service`, `app-firefox-*.scope` |
+| `ips` | The destination address, for connections made to an IP rather than a name: `203.0.113.7`, `192.0.2.0/24` |
+| `ports` | Destination ports: `22`, `"8000-8100"` |
+
+Rules are checked as the connection is attempted, so a blocked one is refused
+outright. `cloak-vpn explain HOST [PORT] [--program NAME] [--uid UID]` says
+where a connection would go, and which rule or list sent it there.
+
+### Blocking
+
+Blocking works on lookups: a blocked name looks like it doesn't exist, and so
+does every subdomain of it. It's on by default with `ads` and `threats`.
+
+| Preset | Blocks |
+|---|---|
+| `ads` | Ads, trackers, telemetry, malware ([HaGeZi Pro](https://github.com/hagezi/dns-blocklists)). The recommended start |
+| `ads-light`, `ads-strict`, `ads-ultimate` | Smaller and more aggressive versions of it |
+| `oisd` | Ads and trackers, tuned for no false positives ([OISD](https://oisd.nl)) |
+| `threats` | Malware, phishing, scams, cryptojacking |
+| `fake`, `popups` | Fake shops and scams; pop-up ad networks |
+| `doh` | Encrypted DNS servers, so apps can't get around the blocking |
+| `gambling`, `porn`, `social` | Those kinds of sites |
+| `native-apple`, `native-amazon`, `native-windows`, `native-samsung`, `native-xiaomi`, `native-huawei`, `native-tiktok`, `native-lg`, `native-roku` | Each device maker's built-in tracking (`native`: all of them) |
+| `google`, `facebook`, `amazon`, `microsoft`, `apple` | That whole company, every service of it ([jmdugan/blocklists](https://github.com/jmdugan/blocklists)). `gafam`: all five |
+
+Any URL of a domain list or hosts file, or a local file, works too. Lists are
+downloaded through the VPN, refreshed daily and kept in `/var/cache/cloak`.
+
+### Changing things while it runs
+
+| Command | Does |
+|---|---|
+| `cloak-vpn set --country ch` | Exit in Switzerland from now on. Any VPN option works: `--provider mullvad`, `--strategy sticky`, `--ivpn-multihop`; `--profile NAME` changes just one profile |
+| `cloak-vpn set --route direct` | Change where unmatched connections go |
+| `cloak-vpn reset` | Back to the configured settings |
+| `cloak-vpn pause [vpn\|blocking\|all] [10m]` | Pause the VPN (connections go out directly) or blocking, for a while or until `resume` |
+| `cloak-vpn resume [vpn\|blocking\|all]` | End a pause |
+| `cloak-vpn allow example.com [--for 1h]` | A site is broken? Unblock it, for good or for a while |
+| `cloak-vpn deny example.com` / `unlist example.com` | Your own denylist |
+| `cloak-vpn block on\|off` | Turn blocking on or off |
+| `cloak-vpn block add gafam` / `remove gafam` / `refresh` | Change the lists, or fetch them again |
+| `cloak-vpn status [--json]` | Profiles, countries, blocking, counters |
+
+Changes made with `set`, `block`, `allow` and `deny` last across restarts
+(in `/var/lib/cloak-vpn`); pauses and `allow --for` don't.
+
+### monitor
+
+```sh
+cloak-vpn monitor                  # everything
+cloak-vpn monitor github ssh       # lines mentioning github or ssh
+cloak-vpn monitor 'BLOCKED'        # just what's being blocked
+cloak-vpn monitor '!firefox'       # all but firefox
+cloak-vpn monitor --json | jq .    # for scripts
+```
+
+A live, scrolling list of every connection and blocked lookup: the time, the
+program that made it, where it went, which VPN server and country carried it,
+or which rule or list blocked it, with the daemon's status and an ASCII cloak
+in the corner. Filters work like grep: words match anywhere, `*` is a wildcard,
+`!word` hides lines. Press `/` to change the filter live, space to freeze the
+view, `c` to clear, `q` to quit. Piped, it prints plain lines instead.
+
+### How cloak-vpn works
+
+- A TUN device (`cloak0`) gets the system's default route through policy
+  routing, the way `wg-quick` does it: a routing table of its own, and rules
+  that send everything without cloak's firewall mark there. cloak's own
+  WireGuard and direct sockets carry the mark, so they go out normally.
+- The same userspace TCP/IP stack as `cloak-tunnel run` turns the packets
+  into connections. DNS is answered with placeholder addresses, so cloak knows
+  the name behind every connection and the VPN's DNS resolves it.
+- The program behind each connection comes from `/proc` (only looked up when
+  a rule or the monitor needs it).
+- An nftables table (`inet cloak_vpn`) is the kill switch: only cloak, the
+  local network and loopback get out. IPv6 is refused (cloak carries IPv4), so
+  programs fall back to IPv4 instead of leaking.
+- DNS goes to cloak through systemd-resolved when it runs, otherwise by
+  mounting a new `/etc/resolv.conf` over the old one.
+- Everything is recorded in `/run/cloak-vpn/state.json` first, so
+  `cloak-vpn down` can undo it even after a crash.
+
 ## Choosing servers
 
 These options work the same for `cloak-curl` and every `cloak-tunnel`
@@ -515,11 +736,16 @@ for the full API.
 ## Limitations
 
 - **TCP only.** UDP, apart from DNS, isn't carried: no QUIC/HTTP3, WebRTC,
-  games or VoIP. Neither is ICMP, so `ping` doesn't work.
+  games or VoIP. Neither is ICMP, so `ping` doesn't work. Under `cloak-vpn`,
+  `udp = "direct"` lets UDP out around the VPN (from your real address) so
+  games and calls work; by default it's blocked.
 - **`run` can't reach your own machine or LAN.** Inside the namespace,
   `localhost` is the namespace's own, and everything else goes through the
   VPN.
-- **`cloak-tunnel` is Linux only.**
+- **`cloak-tunnel` and `cloak-vpn` are Linux only.**
+- **`cloak-vpn` sees the system's own traffic.** Containers and VMs with their
+  own network stacks are routed into it, but their programs can't be told
+  apart by `programs`/`users` rules.
 - **IPv4 or IPv6 per tunnel** follows the address your provider assigned. Most
   hand out IPv4 only, so IPv6-only sites won't work through them.
 - **A VPN hides your IP, not your identity.** Cookies, logins, browser
@@ -529,7 +755,7 @@ for the full API.
 ## Development
 
 ```sh
-cargo test --workspace --exclude cloak-py
+cargo test --workspace
 cargo clippy --workspace --all-targets --all-features
 cargo test -p cloak-reqwest -- --ignored   # checks every provider's live server list
 ```
@@ -539,6 +765,9 @@ on localhost, built from the same boringtun and smoltcp. These fake servers
 include a DNS resolver and failure modes: a name that doesn't exist, a failing
 resolver, a refused port, a tunnel that goes silent. The `cloak-tunnel` tests
 create real network namespaces, so they need unprivileged user namespaces.
+The `cloak-vpn` test brings the whole daemon up (TUN device, policy routing,
+nftables, DNS takeover) inside a throwaway user, network and mount namespace,
+so it needs `ip`, `nft` and `curl` but no root, and touches nothing real.
 
 ### Releasing
 
@@ -552,6 +781,11 @@ to `main`. To release:
 1. Bump `version` in the root `Cargo.toml` (both `[workspace.package]` and the
    `cloak-reqwest` dependency), and commit.
 2. Tag the commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+
+A crate's *first* release can't use trusted publishing (crates.io only
+allows it for crates that exist): publish a new crate once by hand with a
+token, `cargo publish -p NAME`, then add the trusted publisher in its
+settings on crates.io.
 
 Both workflows check that the tag matches the version. Then the crates are
 published in dependency order, and the wheels go to PyPI.

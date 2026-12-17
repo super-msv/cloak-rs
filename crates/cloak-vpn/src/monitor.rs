@@ -325,7 +325,7 @@ impl Ui {
                             KeyCode::Char(c) => self.filter_text.push(c),
                             _ => {}
                         }
-                        self.patterns = Patterns::new(&[self.filter_text.clone()]);
+                        self.patterns = Patterns::new(std::slice::from_ref(&self.filter_text));
                     } else {
                         match k.code {
                             KeyCode::Char('q') | KeyCode::Esc => return Ok(()),

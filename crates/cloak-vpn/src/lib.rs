@@ -229,11 +229,11 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
         foreground: true, ..
     } = &cli.command
     {
-        if let Ok(config) = Config::load(&config_path()) {
-            if std::env::var_os("CLOAK_CONFIG_DIR").is_none() {
-                // SAFETY: still single-threaded.
-                unsafe { std::env::set_var("CLOAK_CONFIG_DIR", &config.env_dir) };
-            }
+        if std::env::var_os("CLOAK_CONFIG_DIR").is_none()
+            && let Ok(config) = Config::load(&config_path())
+        {
+            // SAFETY: still single-threaded.
+            unsafe { std::env::set_var("CLOAK_CONFIG_DIR", &config.env_dir) };
         }
         for w in cloak_reqwest::envfile::load_default() {
             eprintln!("cloak-vpn: warning: {w}");

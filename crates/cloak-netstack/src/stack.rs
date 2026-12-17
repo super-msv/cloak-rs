@@ -123,7 +123,9 @@ pub async fn run(
     stop: impl Future<Output = ()>,
 ) -> io::Result<Stats> {
     set_nonblocking(&tun)?;
-    let tun = AsyncFd::new(tun)?;
+    // SAFETY: we own the descriptor, and it stays open and unreplaced for as
+    // long as the AsyncFd holding it.
+    let tun = unsafe { AsyncFd::register(tun)? };
     let mut stack = Stack::new(handler, config);
     let wake = stack.wake.clone();
     let mut packet = vec![0u8; 65536];

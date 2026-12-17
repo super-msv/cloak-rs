@@ -59,7 +59,7 @@ impl AzireVpn {
             .collect()
     }
 
-    pub(crate) fn from_list(
+    pub(crate) fn endpoints_from(
         &self,
         list: Vec<Location>,
         ips: &HashMap<String, IpAddr>,
@@ -97,7 +97,7 @@ impl Provider for AzireVpn {
         Box::pin(async move {
             let list = self.select(get_json(http, SERVERS_URL).await?);
             let ips = resolve_hosts(list.iter().map(|l| l.pool.clone())).await;
-            Ok(self.from_list(list, &ips))
+            Ok(self.endpoints_from(list, &ips))
         })
     }
 }
@@ -142,7 +142,7 @@ mod tests {
             "se-sto.azirevpn.net".to_string(),
             "192.0.2.1".parse().unwrap(),
         )]);
-        let endpoints = azire().from_list(list, &ips);
+        let endpoints = azire().endpoints_from(list, &ips);
         assert_eq!(endpoints.len(), 1);
         let e = &endpoints[0];
         assert_eq!(e.country.as_deref(), Some("SE"));

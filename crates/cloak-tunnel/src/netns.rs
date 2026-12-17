@@ -54,6 +54,7 @@ pub fn spawn(command: &[OsString]) -> io::Result<(Child, OwnedFd, TempFile)> {
         format!("# written by cloak-tunnel\nnameserver {GATEWAY}\n").as_bytes(),
     )?;
     let child = Command::new(std::env::current_exe()?)
+        .args(crate::reexec_args())
         .arg("__child")
         .arg("--fd")
         .arg(theirs.as_raw_fd().to_string())

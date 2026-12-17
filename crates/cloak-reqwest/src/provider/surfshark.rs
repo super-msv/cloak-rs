@@ -63,7 +63,7 @@ impl Surfshark {
             .collect()
     }
 
-    pub(crate) fn from_list(
+    pub(crate) fn endpoints_from(
         &self,
         list: Vec<Server>,
         ips: &HashMap<String, IpAddr>,
@@ -102,7 +102,7 @@ impl Provider for Surfshark {
         Box::pin(async move {
             let list = self.select(get_json(http, SERVERS_URL).await?);
             let ips = resolve_hosts(list.iter().map(|s| s.connection_name.clone())).await;
-            Ok(self.from_list(list, &ips))
+            Ok(self.endpoints_from(list, &ips))
         })
     }
 }
@@ -140,7 +140,7 @@ mod tests {
             "al-tia.prod.surfshark.com".to_string(),
             "192.0.2.1".parse().unwrap(),
         )]);
-        let endpoints = s.from_list(list, &ips);
+        let endpoints = s.endpoints_from(list, &ips);
         // The unresolved server is dropped.
         assert_eq!(endpoints.len(), 1);
         let e = &endpoints[0];

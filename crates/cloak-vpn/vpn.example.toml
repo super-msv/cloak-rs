@@ -15,6 +15,11 @@ kill_switch = true
 # Refuse IPv6 (cloak carries IPv4 only), so nothing leaks around the VPN.
 block_ipv6 = true
 
+# UDP other than DNS (games, calls, QUIC): cloak's tunnels carry TCP only.
+# "block" (apps fall back to TCP where they can) or "direct" (works, but
+# from your own address, around the VPN).
+udp = "block"
+
 # Members of this group may use cloak-vpn without sudo (monitor, pause, set…).
 # control_group = "wheel"
 

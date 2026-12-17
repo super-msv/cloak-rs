@@ -364,6 +364,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "cloak-cli"
+version = "0.1.0"
+dependencies = [
+ "boringtun",
+ "cloak-curl",
+ "cloak-reqwest",
+ "cloak-tunnel",
+ "cloak-vpn",
+ "rand 0.9.5",
+ "smoltcp",
+ "tokio",
+]
+
+[[package]]
 name = "cloak-curl"
 version = "0.1.0"
 dependencies = [

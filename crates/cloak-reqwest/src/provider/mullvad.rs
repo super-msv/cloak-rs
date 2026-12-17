@@ -88,7 +88,7 @@ impl Mullvad {
         self
     }
 
-    pub(crate) fn from_list(&self, list: Vec<Relay>) -> Result<Vec<Endpoint>> {
+    pub(crate) fn endpoints_from(&self, list: Vec<Relay>) -> Result<Vec<Endpoint>> {
         let relays: Vec<(Relay, IpAddr, Key)> = list
             .into_iter()
             .filter(|r| r.active && r.kind == "wireguard" && (!self.owned_only || r.owned))
@@ -167,7 +167,7 @@ impl Mullvad {
 
 impl Provider for Mullvad {
     fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
-        Box::pin(async move { self.from_list(get_json(http, SERVERS_URL).await?) })
+        Box::pin(async move { self.endpoints_from(get_json(http, SERVERS_URL).await?) })
     }
 }
 
@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn single_hop_skips_inactive() {
-        let endpoints = mullvad().from_list(list()).unwrap();
+        let endpoints = mullvad().endpoints_from(list()).unwrap();
         assert_eq!(endpoints.len(), 3);
         let e = &endpoints[0];
         assert_eq!(e.country.as_deref(), Some("AL"));
@@ -230,9 +230,19 @@ mod tests {
 
     #[test]
     fn filters() {
-        assert_eq!(mullvad().country("SE").from_list(list()).unwrap().len(), 1);
-        assert_eq!(mullvad().owned_only().from_list(list()).unwrap().len(), 2);
-        let e = &mullvad().port(53).from_list(list()).unwrap()[0];
+        assert_eq!(
+            mullvad()
+                .country("SE")
+                .endpoints_from(list())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            mullvad().owned_only().endpoints_from(list()).unwrap().len(),
+            2
+        );
+        let e = &mullvad().port(53).endpoints_from(list()).unwrap()[0];
         assert_eq!(e.wireguard.server.port(), 53);
     }
 
@@ -243,7 +253,7 @@ mod tests {
             .multihop()
             .entry_country("se")
             .country("nl")
-            .from_list(list())
+            .endpoints_from(list())
             .unwrap();
         assert_eq!(endpoints.len(), 1);
         let e = &endpoints[0];
@@ -260,7 +270,7 @@ mod tests {
 
     #[test]
     fn multihop_needs_entry_country() {
-        assert!(mullvad().multihop().from_list(list()).is_err());
+        assert!(mullvad().multihop().endpoints_from(list()).is_err());
     }
 
     #[tokio::test]

@@ -72,7 +72,7 @@ impl Windscribe {
         self
     }
 
-    pub(crate) fn from_list(&self, list: ServerList) -> Vec<Endpoint> {
+    pub(crate) fn endpoints_from(&self, list: ServerList) -> Vec<Endpoint> {
         let mut endpoints = Vec::new();
         for region in list.data {
             let country = iso_country(&region.country_code);
@@ -129,7 +129,7 @@ impl Provider for Windscribe {
                 SERVERS_URL
             };
             let list = get_json(http, &format!("{base}{now}")).await?;
-            Ok(self.from_list(list))
+            Ok(self.endpoints_from(list))
         })
     }
 }
@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn wireguard_nodes_use_ip3() {
-        let endpoints = windscribe().from_list(list());
+        let endpoints = windscribe().endpoints_from(list());
         // The node without ip3 has no WireGuard endpoint.
         assert_eq!(endpoints.len(), 3);
         let e = &endpoints[0];
@@ -207,11 +207,11 @@ mod tests {
 
     #[test]
     fn filters() {
-        let free = windscribe().free_only().from_list(list());
+        let free = windscribe().free_only().endpoints_from(list());
         assert_eq!(free.len(), 1);
         assert_eq!(free[0].name, "us-central-200.whiskergalaxy.com");
-        assert_eq!(windscribe().country("ca").from_list(list()).len(), 1);
-        let e = &windscribe().port(1194).from_list(list())[0];
+        assert_eq!(windscribe().country("ca").endpoints_from(list()).len(), 1);
+        let e = &windscribe().port(1194).endpoints_from(list())[0];
         assert_eq!(e.wireguard.server.port(), 1194);
     }
 

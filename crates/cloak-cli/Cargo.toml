@@ -1,0 +1,26 @@
+[package]
+name = "cloak-cli"
+description = "cloak: one command for rotating-VPN curl, per-program tunnels, a system-wide VPN with ad blocking, and a live monitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "cloak"
+path = "src/main.rs"
+
+[dependencies]
+cloak-curl = { path = "../cloak-curl", version = "0.1.0" }
+cloak-tunnel = { path = "../cloak-tunnel", version = "0.1.0" }
+cloak-vpn = { path = "../cloak-vpn", version = "0.1.0" }
+
+[dev-dependencies]
+boringtun.workspace = true
+cloak-reqwest.workspace = true
+rand.workspace = true
+smoltcp.workspace = true
+tokio = { workspace = true, features = ["full"] }

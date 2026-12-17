@@ -44,7 +44,7 @@ impl Ovpn {
         self
     }
 
-    pub(crate) fn from_list(&self, list: ServerList) -> Vec<Endpoint> {
+    pub(crate) fn endpoints_from(&self, list: ServerList) -> Vec<Endpoint> {
         let mut endpoints = Vec::new();
         for datacenter in list.datacenters {
             let country = iso_country(&datacenter.country);
@@ -84,7 +84,7 @@ impl Ovpn {
 
 impl Provider for Ovpn {
     fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
-        Box::pin(async move { Ok(self.from_list(get_json(http, SERVERS_URL).await?)) })
+        Box::pin(async move { Ok(self.endpoints_from(get_json(http, SERVERS_URL).await?)) })
     }
 }
 
@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn online_servers() {
-        let endpoints = ovpn().from_list(serde_json::from_str(JSON).unwrap());
+        let endpoints = ovpn().endpoints_from(serde_json::from_str(JSON).unwrap());
         assert_eq!(endpoints.len(), 2);
         let e = &endpoints[0];
         assert_eq!(e.name, "vpn44.prd.vienna.ovpn.com");
@@ -152,7 +152,7 @@ mod tests {
     fn country_filter() {
         let endpoints = ovpn()
             .country("se")
-            .from_list(serde_json::from_str(JSON).unwrap());
+            .endpoints_from(serde_json::from_str(JSON).unwrap());
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].country.as_deref(), Some("SE"));
     }

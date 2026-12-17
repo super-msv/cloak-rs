@@ -172,16 +172,16 @@ async fn serve(
                 })
                 .unwrap();
             }
-            if c.response.is_none() {
-                if let Some((status, body)) = respond(name, &c.request) {
-                    let mut r = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .into_bytes();
-                    r.extend(body);
-                    c.response = Some((r, 0));
-                }
+            if c.response.is_none()
+                && let Some((status, body)) = respond(name, &c.request)
+            {
+                let mut r = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                r.extend(body);
+                c.response = Some((r, 0));
             }
             if let Some((r, sent)) = &mut c.response {
                 if *sent < r.len() && s.can_send() {
@@ -215,10 +215,8 @@ async fn serve(
                     udp.send_to(d, from).await.unwrap();
                 }
             }
-            TunnResult::WriteToTunnelV4(p, _) | TunnResult::WriteToTunnelV6(p, _) => {
-                if !blackhole {
-                    dev.0.push_back(p.to_vec());
-                }
+            TunnResult::WriteToTunnelV4(p, _) | TunnResult::WriteToTunnelV6(p, _) if !blackhole => {
+                dev.0.push_back(p.to_vec());
             }
             _ => {}
         }

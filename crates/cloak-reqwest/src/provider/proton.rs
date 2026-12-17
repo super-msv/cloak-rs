@@ -133,7 +133,7 @@ impl Proton {
         }
     }
 
-    pub(crate) fn from_list(&self, list: ServerList) -> Vec<Endpoint> {
+    pub(crate) fn endpoints_from(&self, list: ServerList) -> Vec<Endpoint> {
         let Some((private_key, address)) = &self.key else {
             return Vec::new();
         };
@@ -216,7 +216,7 @@ impl Provider for Proton {
                             .await?
                     }
                 };
-                endpoints.extend(self.from_list(list));
+                endpoints.extend(self.endpoints_from(list));
             }
             Ok(endpoints)
         })
@@ -268,7 +268,7 @@ mod tests {
     }
 
     fn names(p: Proton) -> Vec<(String, Option<String>)> {
-        p.from_list(serde_json::from_str(&list()).unwrap())
+        p.endpoints_from(serde_json::from_str(&list()).unwrap())
             .into_iter()
             .map(|e| (e.name, e.country))
             .collect()
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn endpoint_settings() {
-        let e = &proton().from_list(serde_json::from_str(&list()).unwrap())[0];
+        let e = &proton().endpoints_from(serde_json::from_str(&list()).unwrap())[0];
         assert_eq!(e.wireguard.server, "192.0.2.1:51820".parse().unwrap());
         assert_eq!(
             e.wireguard.addresses,

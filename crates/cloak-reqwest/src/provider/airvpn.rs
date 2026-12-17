@@ -60,7 +60,7 @@ impl AirVpn {
         self
     }
 
-    pub(crate) fn from_list(&self, list: ServerList) -> Vec<Endpoint> {
+    pub(crate) fn endpoints_from(&self, list: ServerList) -> Vec<Endpoint> {
         let peer_public_key: Key = SERVER_PUBLIC_KEY.parse().unwrap();
         let mut endpoints = Vec::new();
         for server in list.servers {
@@ -95,7 +95,7 @@ impl AirVpn {
 
 impl Provider for AirVpn {
     fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
-        Box::pin(async move { Ok(self.from_list(get_json(http, SERVERS_URL).await?)) })
+        Box::pin(async move { Ok(self.endpoints_from(get_json(http, SERVERS_URL).await?)) })
     }
 }
 
@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn servers_on_first_entry_ip() {
-        let endpoints = airvpn().from_list(serde_json::from_str(JSON).unwrap());
+        let endpoints = airvpn().endpoints_from(serde_json::from_str(JSON).unwrap());
         assert_eq!(endpoints.len(), 2);
         let e = &endpoints[0];
         assert_eq!(e.country.as_deref(), Some("CH"));
@@ -145,7 +145,7 @@ mod tests {
         let endpoints = airvpn()
             .country("GB")
             .port(47107)
-            .from_list(serde_json::from_str(JSON).unwrap());
+            .endpoints_from(serde_json::from_str(JSON).unwrap());
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].wireguard.server.port(), 47107);
     }

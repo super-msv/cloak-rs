@@ -83,7 +83,7 @@ impl Ivpn {
         self
     }
 
-    pub(crate) fn from_list(&self, list: ServerList) -> Vec<Endpoint> {
+    pub(crate) fn endpoints_from(&self, list: ServerList) -> Vec<Endpoint> {
         if self.multihop {
             return self.multihop_endpoints(list);
         }
@@ -178,7 +178,7 @@ impl Provider for Ivpn {
                 .error_for_status()?
                 .json()
                 .await?;
-            Ok(self.from_list(list))
+            Ok(self.endpoints_from(list))
         })
     }
 }
@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn single_hop() {
         let ivpn = Ivpn::new(KEY, "172.27.1.2/32").unwrap().country("ch");
-        let endpoints = ivpn.from_list(list());
+        let endpoints = ivpn.endpoints_from(list());
         assert_eq!(endpoints.len(), 1);
         let wg = &endpoints[0].wireguard;
         assert_eq!(wg.server, "185.212.170.141:2049".parse().unwrap());
@@ -236,7 +236,11 @@ mod tests {
     #[test]
     fn multihop_pairs_across_countries() {
         let ivpn = Ivpn::new(KEY, "172.27.1.2").unwrap().multihop();
-        let names: Vec<_> = ivpn.from_list(list()).into_iter().map(|e| e.name).collect();
+        let names: Vec<_> = ivpn
+            .endpoints_from(list())
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
         // US servers never pair with each other, and no server with itself.
         assert_eq!(
             names,
@@ -256,7 +260,7 @@ mod tests {
             .multihop()
             .entry_country("CH")
             .country("US");
-        let endpoints = ivpn.from_list(list());
+        let endpoints = ivpn.endpoints_from(list());
         assert_eq!(endpoints.len(), 2);
         let e = &endpoints[1];
         assert_eq!(e.name, "ch1.wg.ivpn.net -> us2.wg.ivpn.net");

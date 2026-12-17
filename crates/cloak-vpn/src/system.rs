@@ -139,8 +139,19 @@ pub fn nft_script(config: &Config) -> String {
         rules.push("udp dport { 67, 68 } accept".into());
         rules.push("meta nfproto ipv4 reject with icmpx admin-prohibited".into());
     }
+    // With udp = "direct", non-DNS UDP gets cloak's mark, so routing sends
+    // it around the TUN device (which only carries TCP).
+    let route = if config.udp == crate::config::Udp::Direct {
+        format!(
+            "  chain route {{\n    type route hook output priority mangle; policy accept;\n    \
+             meta nfproto ipv4 meta l4proto udp udp dport != 53 ip daddr != {}/24 meta mark set {:#x}\n  }}\n",
+            net.subnet, net.mark
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "table inet {NFT_TABLE} {{\n  chain output {{\n    type filter hook output priority 0; policy accept;\n{}\n  }}\n}}\n",
+        "table inet {NFT_TABLE} {{\n{route}  chain output {{\n    type filter hook output priority 0; policy accept;\n{}\n  }}\n}}\n",
         rules
             .iter()
             .map(|r| format!("    {r}"))
@@ -163,7 +174,7 @@ pub fn up(config: &Config) -> io::Result<State> {
         interface: net.interface.clone(),
         mark: net.mark,
         rule_priority: net.rule_priority,
-        nft: config.kill_switch || config.block_ipv6,
+        nft: config.kill_switch || config.block_ipv6 || config.udp == crate::config::Udp::Direct,
         dns: dns.into(),
         src_valid_mark: std::fs::read_to_string("/proc/sys/net/ipv4/conf/all/src_valid_mark")
             .ok()
@@ -328,6 +339,12 @@ mod tests {
         assert!(s.contains("oifname \"cloak0\" accept"));
         assert!(s.contains("meta nfproto ipv4 reject"));
         assert!(s.contains("meta nfproto ipv6 reject"));
+        assert!(!s.contains("chain route"));
+        let c = Config::parse("udp = \"direct\"").unwrap();
+        assert!(
+            nft_script(&c)
+                .contains("udp dport != 53 ip daddr != 10.89.0.0/24 meta mark set 0xc10a")
+        );
         let c = Config::parse("kill_switch = false").unwrap();
         let s = nft_script(&c);
         assert!(!s.contains("ipv4 reject"));
