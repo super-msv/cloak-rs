@@ -1,12 +1,16 @@
-"""Send Python's HTTP traffic through rotating VPN tunnels.
+"""Send Python's HTTP traffic through rotating VPN tunnels, requests-style.
 
     import cloak
 
-    vpn = cloak.Pool(country="ch")
-    print(vpn.get("https://ipinfo.io/ip").text)   # a new VPN endpoint per request
+    cloak.get("https://ipinfo.io/ip").text         # like requests.get, via the VPN
+
+    vpn = cloak.Session(country="ch")              # options; a new endpoint per request
+    vpn.post("https://httpbin.org/post", json={"a": 1})
+
+    session = cloak.mount(requests.Session())      # existing requests code, via the VPN
 
     with vpn.proxy() as url:                       # a SOCKS5 proxy for other libraries
-        requests.get("https://example.com", proxies={"https": url})
+        httpx.get("https://example.com", proxy=url)
 
 VPN credentials come from ~/.config/cloak/*.env, environment variables, or
 keyword arguments, exactly as for the cloak-curl and cloak-tunnel tools.
@@ -16,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json as _json
+import threading
 import warnings
 from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -36,7 +41,17 @@ from ._cloak import (
 __version__: str = _cloak.__version__
 
 __all__ = [
+    "request",
+    "get",
+    "head",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "options",
+    "mount",
     "Pool",
+    "Session",
     "Response",
     "Proxy",
     "HTTPError",
@@ -216,13 +231,18 @@ class Pool:
     see them all. Anything not given falls back to the environment variables
     and ``~/.config/cloak/*.env`` files.
 
-    ``reuse_connections=True`` keeps connections open between requests (faster,
-    but consecutive requests to a host then share an endpoint).
+    Like a ``requests.Session``, a pool keeps cookies the server sets and
+    sends them back on later requests (``cookies=False`` turns that off). Keep
+    in mind that cookies link your requests together, whichever VPN endpoint
+    they leave from. ``reuse_connections=True`` keeps connections open between
+    requests (faster, but consecutive requests to a host then share an
+    endpoint).
     """
 
     def __init__(
         self,
         *,
+        cookies: bool = True,
         reuse_connections: bool = False,
         user_agent: Optional[str] = None,
         load_env_files: bool = True,
@@ -231,7 +251,7 @@ class Pool:
         if load_env_files:
             for warning in _cloak.load_env_files():
                 warnings.warn(warning, stacklevel=2)
-        self._inner = _cloak.Pool(_flags(options), reuse_connections, user_agent)
+        self._inner = _cloak.Pool(_flags(options), reuse_connections, user_agent, cookies)
 
     @property
     def endpoints(self) -> list:
@@ -294,6 +314,14 @@ class Pool:
     def delete(self, url: str, **kwargs: Any) -> Response:
         return self.request("DELETE", url, **kwargs)
 
+    def options(self, url: str, **kwargs: Any) -> Response:
+        return self.request("OPTIONS", url, **kwargs)
+
+    def mount(self, session: Any, prefixes: Sequence[str] = ("http://", "https://")) -> Any:
+        """Sends a ``requests.Session``'s traffic through this pool. See
+        :func:`cloak.mount`."""
+        return mount(session, pool=self, prefixes=prefixes)
+
     # asyncio versions. The network work runs in Rust without holding the
     # GIL, so many of these can be in flight at once.
 
@@ -308,3 +336,171 @@ class Pool:
 
     def __repr__(self) -> str:
         return f"<cloak.Pool {len(self.endpoints)} endpoints>"
+
+
+#: ``cloak.Session`` reads like ``requests.Session``: it's a :class:`Pool`.
+Session = Pool
+
+
+# Module-level shortcuts, like requests.get(). They share one default pool,
+# built on first use from the environment and ~/.config/cloak/*.env.
+
+_default: Optional[Pool] = None
+_default_lock = threading.Lock()
+
+
+def _default_pool() -> Pool:
+    global _default
+    with _default_lock:
+        if _default is None:
+            # Like requests.get(): no cookies carried from one call to the next.
+            _default = Pool(cookies=False)
+        return _default
+
+
+def request(method: str, url: str, **kwargs: Any) -> Response:
+    """Like ``requests.request``, through the default pool."""
+    return _default_pool().request(method, url, **kwargs)
+
+
+def get(url: str, **kwargs: Any) -> Response:
+    return request("GET", url, **kwargs)
+
+
+def head(url: str, **kwargs: Any) -> Response:
+    return request("HEAD", url, **kwargs)
+
+
+def post(url: str, **kwargs: Any) -> Response:
+    return request("POST", url, **kwargs)
+
+
+def put(url: str, **kwargs: Any) -> Response:
+    return request("PUT", url, **kwargs)
+
+
+def patch(url: str, **kwargs: Any) -> Response:
+    return request("PATCH", url, **kwargs)
+
+
+def delete(url: str, **kwargs: Any) -> Response:
+    return request("DELETE", url, **kwargs)
+
+
+def options(url: str, **kwargs: Any) -> Response:
+    return request("OPTIONS", url, **kwargs)
+
+
+def mount(
+    session: Any,
+    pool: Optional[Pool] = None,
+    prefixes: Sequence[str] = ("http://", "https://"),
+) -> Any:
+    """Makes a ``requests.Session`` send its HTTP and HTTPS traffic through
+    the VPN pool (the default one unless ``pool`` is given), and returns it::
+
+        session = cloak.mount(requests.Session())
+        session.get("https://example.com")
+
+    Everything else about the session works as usual: cookies, auth,
+    headers, hooks, redirects and ``allow_redirects``. Responses are read
+    whole, so ``stream=True`` has no effect. VPN errors
+    arrive as ``requests.ConnectionError`` / ``requests.Timeout``, with the
+    cloak exception (e.g. ``cloak.VpnError``) as their ``__cause__``.
+    """
+    adapter = _requests_adapter()(pool)
+    for prefix in prefixes:
+        session.mount(prefix, adapter)
+    return session
+
+
+_adapter_class: Any = None
+
+
+def _requests_adapter() -> Any:
+    """The transport adapter class, built on first use so that requests is
+    only needed by those who use it."""
+    global _adapter_class
+    if _adapter_class is not None:
+        return _adapter_class
+    try:
+        import requests
+        from requests.adapters import BaseAdapter
+        from requests.structures import CaseInsensitiveDict
+        from requests.utils import get_encoding_from_headers
+    except ImportError as e:  # pragma: no cover
+        raise ImportError("cloak.mount needs requests: pip install requests") from e
+    from email.message import Message
+
+    class _Original:
+        """Enough of http.client's response for requests' cookie handling."""
+
+        def __init__(self, headers: list):
+            self.msg = Message()
+            for name, value in headers:
+                self.msg[name] = value
+
+    class _Raw:
+        def __init__(self, headers: list):
+            self._original_response = _Original(headers)
+
+        def release_conn(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class CloakAdapter(BaseAdapter):
+        def __init__(self, pool: Optional[Pool] = None):
+            super().__init__()
+            self._pool = pool
+
+        @property
+        def pool(self) -> Pool:
+            return self._pool or _default_pool()
+
+        def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+            if isinstance(timeout, tuple):
+                timeout = sum(t for t in timeout if t is not None) or None
+            body = request.body
+            if hasattr(body, "read"):
+                body = body.read()
+            elif body is not None and not isinstance(body, (bytes, str)):
+                body = b"".join(c.encode() if isinstance(c, str) else c for c in body)
+            try:
+                inner = self.pool._inner.request(
+                    request.method,
+                    request.url,
+                    list(request.headers.items()),
+                    body.encode() if isinstance(body, str) else body,
+                    timeout,
+                    False,  # requests follows redirects itself, cookies and all
+                )
+            except Timeout as e:
+                raise requests.exceptions.Timeout(str(e), request=request) from e
+            except DestinationTimeout as e:
+                raise requests.exceptions.ConnectTimeout(str(e), request=request) from e
+            except CloakError as e:
+                raise requests.exceptions.ConnectionError(str(e), request=request) from e
+
+            response = requests.Response()
+            response.status_code = inner.status
+            response.reason = inner.reason
+            response.url = inner.url
+            headers = CaseInsensitiveDict()
+            for name, value in inner.headers:
+                headers[name] = f"{headers[name]}, {value}" if name in headers else value
+            response.headers = headers
+            response.encoding = get_encoding_from_headers(headers)
+            response._content = inner.content
+            response._content_consumed = True
+            response.raw = _Raw(inner.headers)
+            response.request = request
+            response.connection = self
+            return response
+
+        def close(self) -> None:
+            pass
+
+    _adapter_class = CloakAdapter
+    return CloakAdapter

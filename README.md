@@ -16,7 +16,7 @@ The workspace has three parts:
 | [`cloak-reqwest`](crates/cloak-reqwest) | Rust library: a [`reqwest`](https://docs.rs/reqwest) client whose connections go through the VPN pool |
 | [`cloak-curl`](crates/cloak-curl) | A `curl`-like command line tool built on it |
 | [`cloak-tunnel`](crates/cloak-tunnel) | Runs *any* program through the pool (Firefox, `git`, `ssh`, …), or serves it as a SOCKS5 proxy |
-| [`cloak-rs` on PyPI](crates/cloak-py) | Python bindings: `import cloak` |
+| [`cloak-requests` on PyPI](crates/cloak-py) | Python bindings: `import cloak`, like `requests` |
 
 Built-in providers: **IVPN** (including every multi-hop route), **Proton VPN**
 (including Secure Core), **Mullvad**, **NordVPN**, **Surfshark**,
@@ -81,7 +81,7 @@ To use the library in your own project:
 
 ```sh
 cargo add cloak-reqwest      # Rust
-pip install cloak-rs         # Python (pre-built wheels; no Rust needed)
+pip install cloak-requests   # Python (pre-built wheels; no Rust needed)
 ```
 
 The library and `cloak-curl` work anywhere Rust and reqwest do. `cloak-tunnel`
@@ -489,17 +489,21 @@ Builder settings: `handshake_timeout` (5 s), `connect_timeout` (15 s),
 ## Python
 
 ```sh
-pip install cloak-rs
+pip install cloak-requests
 ```
 
 ```python
 import cloak
 
-vpn = cloak.Pool(country="ch")                 # same options and .env files as the CLI tools
-print(vpn.get("https://ipinfo.io/ip").text)    # a new VPN endpoint per request
-await vpn.aget("https://example.com")           # asyncio
+cloak.get("https://ipinfo.io/ip").text          # like requests.get, through the VPN
 
-with vpn.proxy() as url:                        # a local SOCKS5 proxy for requests, httpx, …
+vpn = cloak.Session(country="ch", sticky=600)    # same options and .env files as the CLI tools
+vpn.post("https://httpbin.org/post", json={"a": 1})
+await vpn.aget("https://example.com")            # asyncio
+
+session = cloak.mount(requests.Session())        # existing requests code, through the VPN
+
+with vpn.proxy() as url:                         # a local SOCKS5 proxy for httpx, aiohttp, …
     httpx.get("https://example.com", proxy=url)
 ```
 

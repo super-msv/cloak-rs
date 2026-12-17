@@ -29,7 +29,11 @@ class Proxy:
 
 class Pool:
     def __init__(
-        self, args: list[str], reuse_connections: bool = False, user_agent: Optional[str] = None
+        self,
+        args: list[str],
+        reuse_connections: bool = False,
+        user_agent: Optional[str] = None,
+        cookies: bool = False,
     ) -> None: ...
     def request(
         self,
@@ -38,6 +42,7 @@ class Pool:
         headers: list[tuple[str, str]],
         body: Optional[bytes],
         timeout: Optional[float],
+        follow_redirects: bool = True,
     ) -> Response: ...
     def endpoints(self) -> list[dict[str, Optional[str]]]: ...
     def proxy(self, port: int = 0) -> Proxy: ...

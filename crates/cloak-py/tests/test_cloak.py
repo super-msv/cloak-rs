@@ -115,3 +115,42 @@ def test_live_proxy_for_other_libraries():
         httpx = pytest.importorskip("httpx")
 
         assert httpx.get("https://ipinfo.io/country", proxy=url).text.strip() == "CH"
+
+
+def test_shortcuts_exist():
+    for name in ("get", "head", "post", "put", "patch", "delete", "options", "request", "mount"):
+        assert callable(getattr(cloak, name))
+    assert cloak.Session is cloak.Pool
+
+
+@live
+def test_live_module_shortcuts():
+    assert cloak.get("https://ipinfo.io/ip").ok
+    r = cloak.post("https://httpbin.org/post", json={"a": 1}, params={"q": "x"})
+    assert r.json()["json"] == {"a": 1} and r.json()["args"] == {"q": "x"}
+
+
+@live
+def test_live_requests_adapter():
+    requests = pytest.importorskip("requests")
+    session = cloak.mount(requests.Session(), pool=cloak.Pool(country="ch"))
+    assert session.get("https://ipinfo.io/country").text.strip() == "CH"
+    # Cookies set by the server stay in the session, as with plain requests.
+    session.get("https://httpbin.org/cookies/set?flavour=oat")
+    assert session.cookies.get("flavour") == "oat"
+    r = session.post("https://httpbin.org/post", data={"k": "v"}, headers={"X-Test": "1"})
+    assert r.json()["form"] == {"k": "v"} and r.json()["headers"]["X-Test"] == "1"
+    r = session.get("https://httpbin.org/redirect/1", allow_redirects=False)
+    assert r.status_code == 302 and r.is_redirect
+    with pytest.raises(requests.ConnectionError) as info:
+        session.get("https://no-such-host-zzq.example.invalid/")
+    assert isinstance(info.value.__cause__, cloak.NameNotFound)
+
+
+@live
+def test_live_session_keeps_cookies_and_shortcuts_do_not():
+    session = cloak.Session()
+    session.get("https://httpbin.org/cookies/set?flavour=oat")
+    assert session.get("https://httpbin.org/cookies").json()["cookies"] == {"flavour": "oat"}
+    cloak.get("https://httpbin.org/cookies/set?flavour=oat")
+    assert cloak.get("https://httpbin.org/cookies").json()["cookies"] == {}

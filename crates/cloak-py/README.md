@@ -1,4 +1,4 @@
-# cloak-rs
+# cloak-requests
 
 Send Python's HTTP traffic through rotating VPN tunnels.
 
@@ -13,7 +13,7 @@ Core), Mullvad, NordVPN, Surfshark, Windscribe, AirVPN, OVPN, AzireVPN and
 Private Internet Access, plus any WireGuard config file.
 
 ```sh
-pip install cloak-rs
+pip install cloak-requests
 ```
 
 Pre-built wheels cover Linux, macOS and Windows on Python 3.9 and newer.
@@ -32,22 +32,53 @@ See the [main README](https://github.com/super-msv/cloak-rs#setting-up-credentia
 for each provider's setup. Environment variables and keyword arguments work
 too.
 
-## Requests
+## Like requests, through a VPN
 
 ```python
 import cloak
 
-vpn = cloak.Pool()                       # every configured provider
-r = vpn.get("https://ipinfo.io/json")    # each request: a new VPN endpoint
+r = cloak.get("https://ipinfo.io/json")       # each request: a new VPN endpoint
 r.raise_for_status()
 print(r.json()["country"])
 
-vpn.post("https://httpbin.org/post", json={"hello": "world"})
-vpn.get("https://example.com/search", params={"q": "vpn"}, headers={"Accept": "text/html"}, timeout=30)
+cloak.post("https://httpbin.org/post", json={"hello": "world"})
+cloak.get("https://example.com/search", params={"q": "vpn"}, headers={"Accept": "text/html"}, timeout=30)
 ```
 
-Responses have `status_code`, `ok`, `reason`, `url`, `headers`, `content`,
-`text`, `json()` and `raise_for_status()`. Redirects are followed.
+`cloak.get`, `post`, `put`, `patch`, `delete`, `head`, `options` and
+`request` work like their `requests` namesakes. Responses have `status_code`,
+`ok`, `reason`, `url`, `headers`, `content`, `text`, `json()` and
+`raise_for_status()`, and redirects are followed.
+
+### Sessions
+
+```python
+vpn = cloak.Session(country="ch", sticky=600)    # options: see below
+vpn.post("https://example.com/login", data={"user": "me", "password": "…"})
+vpn.get("https://example.com/account")           # the login cookie is sent back
+```
+
+A `cloak.Session` keeps cookies between requests, like `requests.Session`
+(`cookies=False` turns that off). The module-level functions don't, like
+`requests.get`. Cookies link requests together whatever VPN endpoint they
+leave from. Pair a logged-in session with `sticky=` so the site also sees one
+IP address.
+
+### Existing requests code
+
+```python
+import requests, cloak
+
+session = cloak.mount(requests.Session())         # or vpn.mount(session) for a configured pool
+session.get("https://example.com")
+```
+
+`cloak.mount` routes a `requests.Session`'s HTTP and HTTPS traffic through
+the VPN. Everything else stays `requests`: cookies, auth, hooks, redirects,
+`allow_redirects`, and your exception handling. VPN failures arrive as
+`requests.ConnectionError` or `requests.Timeout`, with the cloak exception as
+`__cause__`. Responses are read whole, so `stream=True` has no effect.
+`pip install "cloak-requests[requests]"` installs `requests` alongside.
 
 ### asyncio
 
@@ -55,7 +86,7 @@ Responses have `status_code`, `ok`, `reason`, `url`, `headers`, `content`,
 responses = await asyncio.gather(*(vpn.aget(url) for url in urls))
 ```
 
-`arequest`, `aget` and `apost` run the request in Rust without holding the
+`arequest`, `aget` and `apost` on a session run the request in Rust without holding the
 GIL, so many can be in flight at once.
 
 ## Any other library: a local proxy
@@ -71,11 +102,11 @@ resolved inside the VPN.
 
 ## Options
 
-`Pool()` takes the same options as the command line tools, with `-` written as
+`cloak.Session()` (also called `cloak.Pool`) takes the same options as the command line tools, with `-` written as
 `_`:
 
 ```python
-cloak.Pool(
+cloak.Session(
     country=["ch", "se"],          # only servers exiting in these countries
     strategy="random",             # round-robin (default), sequential, random, provider-weighted
     provider_weight={"ivpn": 2, "proton": 1},   # with strategy="provider-weighted"
@@ -87,8 +118,8 @@ cloak.Pool(
 
 Also: `reuse_connections=True` keeps connections open between requests
 (faster, but consecutive requests to a host then share an endpoint),
-`user_agent=...`, and `load_env_files=False`. `pool.endpoints` lists the
-servers in the pool.
+`user_agent=...`, `cookies=False` and `load_env_files=False`.
+`session.endpoints` lists the servers in the pool.
 
 ## Errors
 

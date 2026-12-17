@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use cloak_reqwest::cli::VpnArgs;
-use cloak_reqwest::{Client, SocksAuth, SocksServer};
+use cloak_reqwest::{Connector, SocksAuth, SocksServer};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
@@ -77,11 +77,16 @@ struct Options {
     vpn: VpnArgs,
 }
 
-/// A pool of VPN endpoints with an HTTP client and a Tokio runtime.
+/// A pool of VPN endpoints, the local SOCKS proxy into it, and two HTTP
+/// clients that use the proxy: one follows redirects (and, if asked, keeps
+/// cookies), the other leaves both to its caller (the requests adapter).
 #[pyclass(frozen, module = "cloak._cloak")]
 struct Pool {
     runtime: Arc<Runtime>,
-    client: Client,
+    connector: Connector,
+    following: reqwest::Client,
+    manual: reqwest::Client,
+    _server: SocksServer,
 }
 
 #[pymethods]
@@ -89,42 +94,72 @@ impl Pool {
     /// `args` are command-line style options (`--country=ch`). Returns
     /// warnings about the env files as `(pool, warnings)` via `create`.
     #[new]
-    #[pyo3(signature = (args, reuse_connections = false, user_agent = None))]
+    #[pyo3(signature = (args, reuse_connections = false, user_agent = None, cookies = false))]
     fn new(
         py: Python<'_>,
         args: Vec<String>,
         reuse_connections: bool,
         user_agent: Option<String>,
+        cookies: bool,
     ) -> PyResult<Self> {
         let options =
             Options::try_parse_from(&args).map_err(|e| ConfigError::new_err(clean_clap(&e)))?;
         let builder = options.vpn.builder().map_err(ConfigError::new_err)?;
         let user_agent =
-            user_agent.unwrap_or_else(|| format!("cloak-rs/{}", env!("CARGO_PKG_VERSION")));
-        let builder = builder.reqwest(move |mut b| {
-            if !reuse_connections {
-                // A fresh connection, and so the next VPN endpoint, per request.
-                b = b.pool_max_idle_per_host(0);
-            }
-            b.user_agent(user_agent)
-        });
-
+            user_agent.unwrap_or_else(|| format!("cloak-requests/{}", env!("CARGO_PKG_VERSION")));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .map_err(|e| CloakError::new_err(e.to_string()))?;
-        let client = py
-            .detach(|| runtime.block_on(builder.build()))
+
+        // Random credentials, so other local programs can't use the proxy.
+        let auth = SocksAuth::random();
+        let (connector, server) = py
+            .detach(|| {
+                runtime.block_on(async {
+                    let connector = builder.build_connector().await?;
+                    let server = connector
+                        .serve_socks((Ipv4Addr::LOCALHOST, 0).into(), Some(auth.clone()))
+                        .await?;
+                    Ok::<_, cloak_reqwest::Error>((connector, server))
+                })
+            })
             .map_err(|e| ConfigError::new_err(e.to_string()))?;
+
+        let client = |follow: bool, cookies: bool| -> PyResult<reqwest::Client> {
+            let proxy = reqwest::Proxy::all(format!("socks5h://{}", server.addr()))
+                .map_err(|e| CloakError::new_err(e.to_string()))?
+                .basic_auth(&auth.username, &auth.password);
+            let mut b = reqwest::Client::builder()
+                // `no_proxy` drops system proxies, so nothing bypasses the VPN.
+                .no_proxy()
+                .proxy(proxy)
+                .user_agent(user_agent.clone())
+                .cookie_store(cookies)
+                .redirect(if follow {
+                    reqwest::redirect::Policy::default()
+                } else {
+                    reqwest::redirect::Policy::none()
+                });
+            if !reuse_connections {
+                // A fresh connection, and so the next VPN endpoint, per request.
+                b = b.pool_max_idle_per_host(0);
+            }
+            b.build().map_err(|e| CloakError::new_err(e.to_string()))
+        };
         Ok(Pool {
+            following: client(true, cookies)?,
+            manual: client(false, false)?,
             runtime: Arc::new(runtime),
-            client,
+            connector,
+            _server: server,
         })
     }
 
     /// Sends one request; the GIL is released while it runs.
-    #[pyo3(signature = (method, url, headers, body, timeout))]
+    #[pyo3(signature = (method, url, headers, body, timeout, follow_redirects = true))]
+    #[allow(clippy::too_many_arguments)]
     fn request(
         &self,
         py: Python<'_>,
@@ -133,10 +168,16 @@ impl Pool {
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
         timeout: Option<f64>,
+        follow_redirects: bool,
     ) -> PyResult<Response> {
         let method = reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
             .map_err(|_| ConfigError::new_err(format!("invalid HTTP method `{method}`")))?;
-        let mut request = self.client.request(method, url);
+        let client = if follow_redirects {
+            &self.following
+        } else {
+            &self.manual
+        };
+        let mut request = client.request(method, url);
         for (name, value) in headers {
             request = request.header(name, value);
         }
@@ -179,7 +220,7 @@ impl Pool {
 
     /// Every endpoint in the pool, as dicts.
     fn endpoints<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        self.client
+        self.connector
             .endpoints()
             .iter()
             .map(|e| {
@@ -199,7 +240,7 @@ impl Pool {
     #[pyo3(signature = (port = 0))]
     fn proxy(&self, py: Python<'_>, port: u16) -> PyResult<Proxy> {
         let auth = SocksAuth::random();
-        let connector = self.client.connector().clone();
+        let connector = self.connector.clone();
         let server = py
             .detach(|| {
                 self.runtime.block_on(
