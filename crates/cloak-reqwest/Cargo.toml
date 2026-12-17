@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["network-programming", "web-programming::http-client"]
 
 [features]
 # Shared command-line VPN options (clap) for the cloak tools.

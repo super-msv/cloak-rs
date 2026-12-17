@@ -66,7 +66,26 @@ connection inside it.
 
 ## Install
 
-You need a Rust toolchain (1.88 or newer).
+With a Rust toolchain ([rustup](https://rustup.rs/), Rust 1.88 or newer):
+
+```sh
+cargo install cloak-curl cloak-tunnel
+```
+
+This puts `cloak-curl` and `cloak-tunnel` in `~/.cargo/bin`, which rustup adds
+to your `PATH`. Run the same command again to upgrade.
+
+To use the library in your own project:
+
+```sh
+cargo add cloak-reqwest
+```
+
+The library and `cloak-curl` work anywhere Rust and reqwest do. `cloak-tunnel`
+is Linux only. Its `run` command needs unprivileged user namespaces, which most
+distributions enable.
+
+To build from source instead:
 
 ```sh
 git clone https://github.com/super-msv/cloak-rs
@@ -74,10 +93,6 @@ cd cloak-rs
 cargo install --path crates/cloak-curl
 cargo install --path crates/cloak-tunnel
 ```
-
-The library and `cloak-curl` work anywhere Rust and reqwest do. `cloak-tunnel
-run` is Linux only and needs unprivileged user namespaces, which most
-distributions enable. `cloak-tunnel socks` and `connect` work everywhere.
 
 ## Setting up credentials
 
@@ -229,7 +244,7 @@ cloak-tunnel run --country ch -- git push
 cloak-tunnel run -- bash        # a shell where everything is on the VPN
 ```
 
-The program runs in its own network namespace, where the only route out is
+Linux only. The program runs in its own network namespace, where the only route out is
 cloak. Every TCP connection it makes, from it or any child process, goes
 through the pool, and each connection gets an endpoint from the strategy as
 usual.
@@ -402,9 +417,9 @@ the endpoint involved. Some handshake errors are specific:
 
 ## Using the library
 
-```toml
-[dependencies]
-cloak-reqwest = { git = "https://github.com/super-msv/cloak-rs" }
+```sh
+cargo add cloak-reqwest
+cargo add tokio --features full
 ```
 
 ```rust
@@ -475,7 +490,7 @@ Builder settings: `handshake_timeout` (5 s), `connect_timeout` (15 s),
 - **`run` can't reach your own machine or LAN.** Inside the namespace,
   `localhost` is the namespace's own, and everything else goes through the
   VPN.
-- **`run` is Linux only.**
+- **`cloak-tunnel` is Linux only.**
 - **IPv4 or IPv6 per tunnel** follows the address your provider assigned. Most
   hand out IPv4 only, so IPv6-only sites won't work through them.
 - **A VPN hides your IP, not your identity.** Cookies, logins, browser
@@ -495,6 +510,19 @@ on localhost, built from the same boringtun and smoltcp. These fake servers
 include a DNS resolver and failure modes: a name that doesn't exist, a failing
 resolver, a refused port, a tunnel that goes silent. The `cloak-tunnel` tests
 create real network namespaces, so they need unprivileged user namespaces.
+
+### Releasing
+
+Releases are published to crates.io by GitHub Actions
+([`.github/workflows/publish.yml`](.github/workflows/publish.yml)) using
+crates.io trusted publishing, so no API token is stored anywhere. To release:
+
+1. Bump `version` in the root `Cargo.toml` (both `[workspace.package]` and the
+   `cloak-reqwest` dependency), and commit.
+2. Tag the commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+
+The workflow checks that the tag matches the version, then publishes all
+three crates in dependency order.
 
 ## License
 
