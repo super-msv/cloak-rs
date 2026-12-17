@@ -1,0 +1,44 @@
+#!/bin/sh
+# cloak-firefox: a throwaway, isolated Firefox whose traffic all goes through
+# the VPN. Every launch gets a fresh, empty profile (no extensions, history,
+# cookies or logins) that is deleted when Firefox closes. It runs alongside
+# your normal Firefox without touching it.
+#
+# Usage: cloak-firefox [URL...]
+# Extra cloak-tunnel options can go in CLOAK_* environment variables, e.g.
+# CLOAK_COUNTRY=ch cloak-firefox https://example.com
+set -eu
+
+profile=$(mktemp -d "${TMPDIR:-/tmp}/cloak-firefox.XXXXXXXX")
+trap 'rm -rf "$profile"' EXIT INT TERM
+
+cat >"$profile/user.js" <<'PREFS'
+// Private browsing for the whole session
+user_pref("browser.privatebrowsing.autostart", true);
+// Look like other Firefox users: UTC time zone, common window sizes,
+// generic user agent, and so on
+user_pref("privacy.resistFingerprinting", true);
+// WebRTC can reveal addresses and uses UDP, which the tunnel drops
+user_pref("media.peerconnection.enabled", false);
+// Resolve names through the tunnel, not Firefox's DNS-over-HTTPS
+user_pref("network.trr.mode", 5);
+// HTTP/3 is UDP: skip it rather than wait for it to fail
+user_pref("network.http.http3.enable", false);
+user_pref("dom.security.https_only_mode", true);
+user_pref("geo.enabled", false);
+// No telemetry, studies or first-run pages
+user_pref("datareporting.healthreport.uploadEnabled", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.enabled", false);
+user_pref("app.shield.optoutstudies.enabled", false);
+user_pref("app.normandy.enabled", false);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
+PREFS
+
+# --no-remote: never hand the window to an already-running Firefox, which
+# would load it outside the tunnel. --sticky: keep each site on one VPN
+# endpoint for 10 minutes, so logins don't see a new IP on every request.
+cloak-tunnel run --sticky "${CLOAK_STICKY:-600}" -- \
+    "${FIREFOX:-firefox}" --no-remote --profile "$profile" "$@"

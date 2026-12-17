@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/cloak-reqwest", "crates/cloak-curl", "crates/cloak-tunnel"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+cloak-reqwest = { path = "crates/cloak-reqwest" }
+boringtun = "0.7"
+rand = "0.9"
+reqwest = { version = "0.13", features = ["socks"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

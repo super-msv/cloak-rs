@@ -1,0 +1,321 @@
+//! Runs the client against fake WireGuard servers on localhost.
+
+mod common;
+
+use std::time::Duration;
+
+use cloak_reqwest::Client;
+use cloak_reqwest::strategy::{RoundRobin, Sequential};
+use common::fake::{BIG, SERVER_IP, fake_server, fake_server_psk};
+
+fn url(path: &str) -> String {
+    format!("http://{SERVER_IP}{path}")
+}
+
+#[tokio::test]
+async fn round_robin_rotates_connections() {
+    let endpoints = vec![fake_server("alpha").await, fake_server("beta").await];
+    let client = Client::builder()
+        .provider(endpoints)
+        .strategy(RoundRobin::default())
+        // A new connection, and so a new pick, for every request.
+        .reqwest(|b| b.pool_max_idle_per_host(0))
+        .build()
+        .await
+        .unwrap();
+
+    let mut seen = vec![];
+    for _ in 0..4 {
+        seen.push(
+            client
+                .get(url("/"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(seen, ["alpha", "beta", "alpha", "beta"]);
+}
+
+#[tokio::test]
+async fn sequential_skips_dead_endpoint() {
+    let mut dead = fake_server("dead").await;
+    // Nothing listens here, so the handshake never completes.
+    let unused = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    dead.wireguard.server = unused.local_addr().unwrap();
+    drop(unused);
+
+    let client = Client::builder()
+        .provider(vec![dead, fake_server("live").await])
+        .strategy(Sequential::default())
+        .handshake_timeout(Duration::from_millis(500))
+        .build()
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        let body = client
+            .get(url("/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "live");
+    }
+}
+
+#[tokio::test]
+async fn large_download() {
+    let client = Client::builder()
+        .provider(vec![fake_server("big").await])
+        .build()
+        .await
+        .unwrap();
+    let body = client
+        .get(url("/big"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(body.len(), BIG);
+    assert!(body.iter().all(|&b| b == b'x'));
+}
+
+#[tokio::test]
+async fn custom_closure_strategy() {
+    let client = Client::builder()
+        .provider(vec![
+            fake_server("first").await,
+            fake_server("second").await,
+        ])
+        .strategy(|s: &cloak_reqwest::strategy::Selection<'_>| s.endpoints.len() - 1)
+        .build()
+        .await
+        .unwrap();
+    let body = client
+        .get(url("/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "second");
+}
+
+#[tokio::test]
+async fn shuffled_provider_visits_every_server() {
+    use cloak_reqwest::provider::ProviderExt;
+
+    let mut servers = vec![];
+    for name in ["s0", "s1", "s2", "s3", "s4", "s5"] {
+        servers.push(fake_server(name).await);
+    }
+    let client = Client::builder()
+        .provider(servers.shuffled())
+        .reqwest(|b| b.pool_max_idle_per_host(0))
+        .build()
+        .await
+        .unwrap();
+
+    let order: Vec<_> = client.endpoints().iter().map(|e| e.name.clone()).collect();
+    let mut seen = vec![];
+    for _ in 0..6 {
+        seen.push(
+            client
+                .get(url("/"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+        );
+    }
+    // Round robin follows the shuffled order and still covers every server.
+    assert_eq!(seen, order);
+    let mut sorted = seen.clone();
+    sorted.sort();
+    assert_eq!(sorted, ["s0", "s1", "s2", "s3", "s4", "s5"]);
+}
+
+#[tokio::test]
+async fn preshared_key_must_match() {
+    let psk = Some(rand::random::<[u8; 32]>());
+
+    let client = Client::builder()
+        .provider(vec![fake_server_psk("psk", psk).await])
+        .build()
+        .await
+        .unwrap();
+    let body = client
+        .get(url("/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "psk");
+
+    // The server answers, but its reply can't be verified without the key.
+    // That is reported straight away instead of waiting out the timeout.
+    let mut endpoint = fake_server_psk("psk", psk).await;
+    endpoint.wireguard.preshared_key = None;
+    let client = Client::builder()
+        .provider(vec![endpoint])
+        .handshake_timeout(Duration::from_secs(10))
+        .max_attempts(1)
+        .build()
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert!(client.get(url("/")).send().await.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+mod failures {
+    //! Each failure is classified as the VPN's or the destination's.
+
+    use super::*;
+    use cloak_reqwest::Connector;
+    use std::io::ErrorKind;
+
+    async fn connector(names: &[&'static str], timeout: Duration, attempts: usize) -> Connector {
+        let mut endpoints = vec![];
+        for name in names {
+            endpoints.push(fake_server(name).await);
+        }
+        Client::builder()
+            .provider(endpoints)
+            .strategy(Sequential::default())
+            .connect_timeout(timeout)
+            .max_attempts(attempts)
+            .build_connector()
+            .await
+            .unwrap()
+    }
+
+    /// Which fake server a fresh request through `connector` lands on.
+    async fn landing(connector: &Connector) -> String {
+        let mut stream = connector.connect("example.test", 80).await.unwrap();
+        stream
+            .tx
+            .send("GET / HTTP/1.1\r\nHost: x\r\n\r\n".into())
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        while let Some(chunk) = stream.rx.recv().await {
+            response.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8(response).unwrap();
+        text.rsplit("\r\n\r\n").next().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn names_resolve_through_the_tunnel() {
+        let c = connector(&["alpha"], Duration::from_secs(5), 3).await;
+        assert_eq!(landing(&c).await, "alpha");
+    }
+
+    #[tokio::test]
+    async fn missing_name_is_the_destinations_fault() {
+        let c = connector(&["alpha", "beta"], Duration::from_secs(5), 3).await;
+        let e = c.connect("nxdomain.test", 80).await.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+        assert!(e.to_string().contains("NXDOMAIN"), "{e}");
+        // No endpoint was blamed: sequential is still on the first one.
+        assert_eq!(landing(&c).await, "alpha");
+
+        let e = c.connect("noaddr.test", 80).await.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+        assert_eq!(landing(&c).await, "alpha");
+    }
+
+    #[tokio::test]
+    async fn resolver_error_gets_a_second_opinion() {
+        let c = connector(&["alpha", "beta"], Duration::from_secs(5), 3).await;
+        let e = c.connect("servfail.test", 80).await.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+        assert!(e.to_string().contains("SERVFAIL"), "{e}");
+        assert!(e.to_string().contains("2 VPN endpoints"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn refused_port_is_the_destinations_fault() {
+        let c = connector(&["alpha", "beta"], Duration::from_secs(5), 3).await;
+        let e = c.connect(SERVER_IP, 81).await.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::ConnectionRefused, "{e}");
+        assert_eq!(landing(&c).await, "alpha");
+    }
+
+    #[tokio::test]
+    async fn silent_destination_over_a_working_tunnel() {
+        let c = connector(&["alpha", "beta"], Duration::from_secs(1), 3).await;
+        // Nothing answers at this address, but the resolver still does.
+        let e = c.connect("10.0.0.9", 80).await.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::TimedOut, "{e}");
+        assert!(e.to_string().contains("tunnel itself is working"), "{e}");
+        assert_eq!(landing(&c).await, "alpha");
+    }
+
+    #[tokio::test]
+    async fn dead_tunnel_is_the_vpns_fault() {
+        let c = connector(&["alpha"], Duration::from_secs(1), 1).await;
+        // Makes the fake server stop forwarding (and never answer this lookup).
+        let e = c.connect("blackhole.test", 80).await.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::NotConnected, "{e}");
+
+        let c = connector(&["beta"], Duration::from_secs(1), 1).await;
+        let _ = c.connect("blackhole.test", 80).await;
+        // Connecting by address: a timeout, then the probe finds the tunnel dead.
+        let e = c.connect(SERVER_IP, 80).await.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::NotConnected, "{e}");
+        assert!(e.to_string().contains("isn't passing traffic"), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn country_filter_keeps_only_matching_exits() {
+    let mut alpha = fake_server("alpha").await;
+    alpha.country = Some("CH".into());
+    let mut beta = fake_server("beta").await;
+    beta.country = Some("GB".into());
+    let gamma = fake_server("gamma").await; // unknown country
+
+    let pick = |countries: &'static [&'static str]| {
+        let endpoints = vec![alpha.clone(), beta.clone(), gamma.clone()];
+        async move {
+            Client::builder()
+                .provider(endpoints)
+                .countries(countries)
+                .build_connector()
+                .await
+                .map(|c| {
+                    c.endpoints()
+                        .iter()
+                        .map(|e| e.name.clone())
+                        .collect::<Vec<_>>()
+                })
+        }
+    };
+    assert_eq!(pick(&["ch"]).await.unwrap(), ["alpha"]);
+    assert_eq!(pick(&["uk", "CH"]).await.unwrap(), ["alpha", "beta"]);
+    assert_eq!(pick(&[]).await.unwrap().len(), 3);
+    let e = pick(&["jp"]).await.unwrap_err().to_string();
+    assert!(
+        e.contains("no endpoint exits in JP; available: CH, GB"),
+        "{e}"
+    );
+}

@@ -1,0 +1,470 @@
+//! `cloak-curl`: a curl-like HTTP client whose connections go out through
+//! rotating VPN tunnels (see the `cloak-reqwest` crate).
+
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::Parser;
+use cloak_reqwest::Client;
+use cloak_reqwest::cli::VpnArgs;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::{Method, redirect};
+use tokio::io::AsyncWriteExt;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "cloak-curl",
+    version,
+    about = "curl, but every connection goes out through a rotating VPN tunnel",
+    after_help = "VPN settings can also come from the environment variables shown \
+                  above. Each URL is fetched on a new connection, so with \
+                  several URLs each one goes through the next VPN endpoint."
+)]
+struct Args {
+    /// URLs to fetch.
+    #[arg(required_unless_present = "list_endpoints")]
+    urls: Vec<String>,
+
+    /// Request method to use.
+    #[arg(short = 'X', long = "request")]
+    method: Option<String>,
+
+    /// Extra header, e.g. "Accept: text/html". Repeatable.
+    #[arg(short = 'H', long = "header")]
+    headers: Vec<String>,
+
+    /// HTTP POST data. `@file` reads a file (newlines stripped), `@-` reads stdin.
+    #[arg(short = 'd', long = "data")]
+    data: Vec<String>,
+
+    /// Like --data, but `@file` contents are sent unchanged.
+    #[arg(long = "data-binary")]
+    data_binary: Vec<String>,
+
+    /// Like --data, without `@file` handling.
+    #[arg(long = "data-raw")]
+    data_raw: Vec<String>,
+
+    /// POST JSON data (sets Content-Type and Accept). `@file` reads a file.
+    #[arg(long)]
+    json: Vec<String>,
+
+    /// Write the body to this file instead of stdout.
+    #[arg(short = 'o', long)]
+    output: Option<PathBuf>,
+
+    /// Include response headers in the output.
+    #[arg(short = 'i', long)]
+    include: bool,
+
+    /// Fetch headers only (HEAD request).
+    #[arg(short = 'I', long)]
+    head: bool,
+
+    /// Follow redirects.
+    #[arg(short = 'L', long)]
+    location: bool,
+
+    /// Maximum redirects to follow with -L.
+    #[arg(long = "max-redirs", default_value_t = 50)]
+    max_redirs: usize,
+
+    /// Silent mode: no error messages.
+    #[arg(short = 's', long)]
+    silent: bool,
+
+    /// With -s, still show errors.
+    #[arg(short = 'S', long = "show-error")]
+    show_error: bool,
+
+    /// Show the request, response headers and the VPN endpoint used (on stderr).
+    #[arg(short = 'v', long)]
+    verbose: bool,
+
+    /// Fail with exit code 22 on HTTP errors (status >= 400), printing no body.
+    #[arg(short = 'f', long)]
+    fail: bool,
+
+    /// Maximum time in seconds for each request.
+    #[arg(short = 'm', long = "max-time")]
+    max_time: Option<f64>,
+
+    /// Maximum time in seconds to set up a connection, VPN tunnel included.
+    #[arg(long = "connect-timeout")]
+    connect_timeout: Option<f64>,
+
+    /// User-Agent header to send.
+    #[arg(short = 'A', long = "user-agent")]
+    user_agent: Option<String>,
+
+    /// Basic auth credentials, "user:password".
+    #[arg(short = 'u', long)]
+    user: Option<String>,
+
+    /// Allow insecure TLS connections (skip certificate checks).
+    #[arg(short = 'k', long)]
+    insecure: bool,
+
+    /// Request a compressed response and decompress it.
+    #[arg(long)]
+    compressed: bool,
+    #[command(flatten)]
+    vpn: VpnArgs,
+}
+
+/// A failure, with curl's exit code for it.
+struct Failure {
+    code: u8,
+    message: String,
+}
+
+impl Failure {
+    fn new(code: u8, message: impl Into<String>) -> Self {
+        Failure {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<reqwest::Error> for Failure {
+    fn from(e: reqwest::Error) -> Self {
+        // curl: 3 bad URL, 7 couldn't connect, 28 timeout, 47 too many redirects.
+        let code = if e.is_builder() {
+            3
+        } else if e.is_timeout() {
+            28
+        } else if e.is_connect() {
+            7
+        } else if e.is_redirect() {
+            47
+        } else {
+            56
+        };
+        // The source chain holds the useful part, e.g. the VPN or SOCKS error.
+        let mut message = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(s) = source {
+            message = format!("{message}: {s}");
+            source = s.source();
+        }
+        // The local proxy's reply code says which side failed.
+        let verdicts = [
+            (
+                "SOCKS error: network unreachable",
+                97,
+                "VPN problem: no working VPN tunnel could be established",
+            ),
+            (
+                "SOCKS error: host unreachable",
+                6,
+                "could not resolve host: the name doesn't exist (looked up through the VPN)",
+            ),
+            (
+                "SOCKS error: connection refused",
+                7,
+                "the destination refused the connection (the VPN is working)",
+            ),
+            (
+                "SOCKS error: ttl expired",
+                28,
+                "the destination did not respond (the VPN is working)",
+            ),
+        ];
+        for (needle, code, verdict) in verdicts {
+            if message.contains(needle) {
+                return Failure::new(code, format!("{verdict}; run with -v for details"));
+            }
+        }
+        Failure::new(code, message)
+    }
+}
+
+impl From<cloak_reqwest::Error> for Failure {
+    fn from(e: cloak_reqwest::Error) -> Self {
+        Failure::new(2, e.to_string())
+    }
+}
+
+fn main() -> ExitCode {
+    // Settings from ~/.config/cloak/*.env, under real environment variables.
+    // Done before anything else: it sets environment variables.
+    let warnings = cloak_reqwest::envfile::load_default();
+    let args = Args::parse();
+    for warning in warnings {
+        eprintln!("cloak: warning: {warning}");
+    }
+    let quiet = args.silent && !args.show_error;
+
+    if args.verbose {
+        tracing_subscriber::fmt()
+            .with_env_filter("cloak_reqwest=debug")
+            .with_writer(io::stderr)
+            .with_ansi(io::stderr().is_terminal())
+            .without_time()
+            .with_target(false)
+            .with_level(false)
+            .init();
+    }
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("cloak-curl: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match runtime.block_on(run(args)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(f) => {
+            if !quiet && !f.message.is_empty() {
+                eprintln!("cloak-curl: ({}) {}", f.code, f.message);
+            }
+            ExitCode::from(f.code)
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<(), Failure> {
+    if args.output.is_some() && args.urls.len() > 1 {
+        return Err(Failure::new(2, "-o can only be used with a single URL"));
+    }
+    let client = build_client(&args).await?;
+
+    if args.vpn.list_endpoints {
+        let mut out = io::stdout().lock();
+        for e in client.endpoints() {
+            let line = writeln!(
+                out,
+                "{}\t{}\t{}\t{}",
+                e.provider,
+                e.country.as_deref().unwrap_or("-"),
+                e.name,
+                e.wireguard.server
+            );
+            // A closed pipe (e.g. `| head`) just means nobody wants the rest.
+            if line.is_err() {
+                break;
+            }
+        }
+        return Ok(());
+    }
+
+    let body = request_body(&args)?;
+    let headers = parse_headers(&args.headers)?;
+    for url in &args.urls {
+        fetch(&client, &args, url, &headers, body.as_ref()).await?;
+    }
+    Ok(())
+}
+
+async fn build_client(args: &Args) -> Result<Client, Failure> {
+    let mut builder = args.vpn.builder().map_err(|e| Failure::new(2, e))?;
+
+    let (insecure, compressed, location, max_redirs) = (
+        args.insecure,
+        args.compressed,
+        args.location,
+        args.max_redirs,
+    );
+    let max_time = seconds(args.max_time)?;
+    let connect_timeout = seconds(args.connect_timeout)?;
+    let user_agent = args
+        .user_agent
+        .clone()
+        .unwrap_or_else(|| format!("cloak-curl/{}", env!("CARGO_PKG_VERSION")));
+
+    if let Some(t) = connect_timeout {
+        builder = builder.connect_timeout(t);
+    }
+    builder = builder.reqwest(move |mut b| {
+        b = b
+            // A fresh connection, and so the next VPN endpoint, per request.
+            .pool_max_idle_per_host(0)
+            .user_agent(user_agent)
+            .danger_accept_invalid_certs(insecure)
+            .gzip(compressed)
+            .brotli(compressed)
+            .deflate(compressed)
+            .zstd(compressed)
+            .redirect(if location {
+                redirect::Policy::limited(max_redirs)
+            } else {
+                redirect::Policy::none()
+            });
+        if let Some(t) = max_time {
+            b = b.timeout(t);
+        }
+        if let Some(t) = connect_timeout {
+            b = b.connect_timeout(t);
+        }
+        b
+    });
+
+    Ok(builder.build().await?)
+}
+
+fn seconds(value: Option<f64>) -> Result<Option<Duration>, Failure> {
+    value
+        .map(|s| {
+            Duration::try_from_secs_f64(s).map_err(|_| Failure::new(2, format!("bad time: {s}")))
+        })
+        .transpose()
+}
+
+struct Body {
+    bytes: Vec<u8>,
+    content_type: &'static str,
+    json: bool,
+}
+
+/// Combines -d/--data-*/--json values the way curl does.
+fn request_body(args: &Args) -> Result<Option<Body>, Failure> {
+    if !args.json.is_empty() {
+        let mut bytes = Vec::new();
+        for value in &args.json {
+            bytes.extend(read_data(value, false)?);
+        }
+        return Ok(Some(Body {
+            bytes,
+            content_type: "application/json",
+            json: true,
+        }));
+    }
+
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    for value in &args.data {
+        parts.push(read_data(value, true)?);
+    }
+    for value in &args.data_binary {
+        parts.push(read_data(value, false)?);
+    }
+    for value in &args.data_raw {
+        parts.push(value.clone().into_bytes());
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Body {
+        bytes: parts.join(&b'&'),
+        content_type: "application/x-www-form-urlencoded",
+        json: false,
+    }))
+}
+
+/// `@file` / `@-` reads a file / stdin; anything else is used as-is.
+fn read_data(value: &str, strip_newlines: bool) -> Result<Vec<u8>, Failure> {
+    let Some(path) = value.strip_prefix('@') else {
+        return Ok(value.as_bytes().to_vec());
+    };
+    let mut data = Vec::new();
+    let result = if path == "-" {
+        io::stdin().read_to_end(&mut data).map(|_| ())
+    } else {
+        std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut data).map(|_| ()))
+    };
+    result.map_err(|e| Failure::new(26, format!("can't read {path}: {e}")))?;
+    if strip_newlines {
+        data.retain(|&b| b != b'\n' && b != b'\r');
+    }
+    Ok(data)
+}
+
+fn parse_headers(raw: &[String]) -> Result<HeaderMap, Failure> {
+    let mut headers = HeaderMap::new();
+    for h in raw {
+        let bad = || Failure::new(2, format!("bad header: {h}"));
+        let (name, value) = h.split_once(':').ok_or_else(bad)?;
+        let name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| bad())?;
+        let value = HeaderValue::from_str(value.trim()).map_err(|_| bad())?;
+        headers.append(name, value);
+    }
+    Ok(headers)
+}
+
+async fn fetch(
+    client: &Client,
+    args: &Args,
+    url: &str,
+    headers: &HeaderMap,
+    body: Option<&Body>,
+) -> Result<(), Failure> {
+    let method = match (&args.method, args.head, body) {
+        (Some(m), _, _) => Method::from_bytes(m.as_bytes())
+            .map_err(|_| Failure::new(2, format!("bad method: {m}")))?,
+        (None, true, _) => Method::HEAD,
+        (None, false, Some(_)) => Method::POST,
+        (None, false, None) => Method::GET,
+    };
+
+    let mut request = client.request(method.clone(), url).headers(headers.clone());
+    if let Some(body) = body {
+        if !headers.contains_key(CONTENT_TYPE) {
+            request = request.header(CONTENT_TYPE, body.content_type);
+        }
+        if body.json && !headers.contains_key(reqwest::header::ACCEPT) {
+            request = request.header(reqwest::header::ACCEPT, "application/json");
+        }
+        request = request.body(body.bytes.clone());
+    }
+    if let Some(user) = &args.user {
+        let (name, password) = user.split_once(':').unwrap_or((user, ""));
+        request = request.basic_auth(name, Some(password));
+    }
+
+    if args.verbose {
+        eprintln!("> {method} {url}");
+        for (name, value) in headers {
+            eprintln!("> {name}: {}", String::from_utf8_lossy(value.as_bytes()));
+        }
+        eprintln!(">");
+    }
+
+    let mut response = request.send().await?;
+    let status = response.status();
+
+    let mut head = format!("{:?} {}\r\n", response.version(), status);
+    for (name, value) in response.headers() {
+        head += &format!("{name}: {}\r\n", String::from_utf8_lossy(value.as_bytes()));
+    }
+    head += "\r\n";
+    if args.verbose {
+        for line in head.trim_end().lines() {
+            eprintln!("< {line}");
+        }
+        eprintln!("<");
+    }
+
+    if args.fail && (status.is_client_error() || status.is_server_error()) {
+        return Err(Failure::new(
+            22,
+            format!("The requested URL returned error: {}", status.as_u16()),
+        ));
+    }
+
+    let mut out: Box<dyn tokio::io::AsyncWrite + Unpin> = match &args.output {
+        Some(path) => Box::new(
+            tokio::fs::File::create(path)
+                .await
+                .map_err(|e| Failure::new(23, format!("can't create {}: {e}", path.display())))?,
+        ),
+        None => Box::new(tokio::io::stdout()),
+    };
+    let write_err = |e: io::Error| match e.kind() {
+        // The reader went away (e.g. `| head`): stop quietly, like curl.
+        io::ErrorKind::BrokenPipe => Failure::new(23, ""),
+        _ => Failure::new(23, format!("write error: {e}")),
+    };
+
+    if args.include || args.head {
+        out.write_all(head.as_bytes()).await.map_err(write_err)?;
+    }
+    if !args.head {
+        while let Some(chunk) = response.chunk().await? {
+            out.write_all(&chunk).await.map_err(write_err)?;
+        }
+    }
+    out.flush().await.map_err(write_err)
+}

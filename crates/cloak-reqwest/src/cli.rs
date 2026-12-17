@@ -1,0 +1,850 @@
+//! Command-line VPN options shared by the cloak tools (feature `cli`).
+//!
+//! Flatten [`VpnArgs`] into a clap parser and call [`VpnArgs::builder`].
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Args, ValueEnum};
+
+use crate::ClientBuilder;
+use crate::provider::{
+    AirVpn, AzireVpn, Ivpn, Mullvad, NordVpn, Ovpn, Pia, Proton, ProviderExt, Surfshark, WgQuick,
+    Windscribe,
+};
+use crate::strategy::{ProviderWeighted, Random, RoundRobin, Sequential, Sticky, Strategy};
+
+/// VPN providers, credentials and strategy. Every option can also be set
+/// through the environment variable shown in `--help`.
+#[derive(Args, Debug, Clone)]
+pub struct VpnArgs {
+    /// IVPN WireGuard private key (base64).
+    #[arg(
+        long,
+        env = "IVPN_PRIVATE_KEY",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub ivpn_key: Option<String>,
+
+    /// Preshared key that IVPN pairs with the private key, if any (base64).
+    #[arg(
+        long,
+        env = "IVPN_PRESHARED_KEY",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub ivpn_preshared_key: Option<String>,
+
+    /// IP address IVPN assigned to the key.
+    #[arg(
+        long,
+        env = "IVPN_ADDRESS",
+        requires = "ivpn_key",
+        help_heading = "VPN"
+    )]
+    pub ivpn_address: Option<String>,
+
+    /// Only use IVPN servers in these countries (exit countries with multi-hop).
+    #[arg(
+        long,
+        env = "IVPN_COUNTRY",
+        value_delimiter = ',',
+        help_heading = "VPN"
+    )]
+    pub ivpn_country: Vec<String>,
+
+    /// UDP port for IVPN servers (single-hop): e.g. 53, 80, 443, 2049.
+    #[arg(long, env = "IVPN_PORT", default_value_t = 2049, help_heading = "VPN")]
+    pub ivpn_port: u16,
+
+    /// Route IVPN traffic through two servers in different countries.
+    #[arg(
+        long,
+        env = "IVPN_MULTIHOP",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "VPN"
+    )]
+    pub ivpn_multihop: bool,
+
+    /// With --ivpn-multihop, only enter through these countries.
+    #[arg(
+        long,
+        env = "IVPN_ENTRY_COUNTRY",
+        value_delimiter = ',',
+        help_heading = "VPN"
+    )]
+    pub ivpn_entry_country: Vec<String>,
+
+    /// Proton WireGuard private key (base64), usable on every Proton server.
+    #[arg(
+        long,
+        env = "PROTON_PRIVATE_KEY",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub proton_key: Option<String>,
+
+    /// The Address from the Proton config the key came from (usually 10.2.0.2).
+    #[arg(
+        long,
+        env = "PROTON_ADDRESS",
+        default_value = "10.2.0.2",
+        help_heading = "VPN"
+    )]
+    pub proton_address: String,
+
+    /// Directory of Proton VPN WireGuard .conf files.
+    #[arg(long, env = "PROTON_CONFIG_DIR", help_heading = "VPN")]
+    pub proton_dir: Option<PathBuf>,
+
+    /// Only use Proton servers that exit in these countries.
+    #[arg(
+        long,
+        env = "PROTON_COUNTRY",
+        value_delimiter = ',',
+        help_heading = "VPN"
+    )]
+    pub proton_country: Vec<String>,
+
+    /// Use Proton's Secure Core servers (enter via CH/IS/SE, exit elsewhere).
+    #[arg(
+        long,
+        env = "PROTON_SECURE_CORE",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "VPN"
+    )]
+    pub proton_secure_core: bool,
+
+    /// Use only servers on Proton's free plan.
+    #[arg(
+        long,
+        env = "PROTON_FREE_ONLY",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "VPN"
+    )]
+    pub proton_free_only: bool,
+
+    /// Mullvad WireGuard private key (base64), from its WireGuard config generator.
+    #[arg(
+        long,
+        env = "MULLVAD_PRIVATE_KEY",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub mullvad_key: Option<String>,
+
+    /// The Address from the Mullvad config the key came from.
+    #[arg(
+        long,
+        env = "MULLVAD_ADDRESS",
+        requires = "mullvad_key",
+        help_heading = "VPN"
+    )]
+    pub mullvad_address: Option<String>,
+
+    /// Only use Mullvad servers in these countries (exit countries with multi-hop).
+    #[arg(
+        long,
+        env = "MULLVAD_COUNTRY",
+        value_delimiter = ',',
+        help_heading = "VPN"
+    )]
+    pub mullvad_country: Vec<String>,
+
+    /// UDP port for Mullvad servers (single-hop): 51820, 53, 123, or most of 4000-60000.
+    #[arg(
+        long,
+        env = "MULLVAD_PORT",
+        default_value_t = 51820,
+        help_heading = "VPN"
+    )]
+    pub mullvad_port: u16,
+
+    /// Use only servers Mullvad owns (not rented).
+    #[arg(
+        long,
+        env = "MULLVAD_OWNED_ONLY",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "VPN"
+    )]
+    pub mullvad_owned_only: bool,
+
+    /// Route Mullvad traffic through two servers in different countries (needs --mullvad-entry-country).
+    #[arg(
+        long,
+        env = "MULLVAD_MULTIHOP",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "VPN"
+    )]
+    pub mullvad_multihop: bool,
+
+    /// With --mullvad-multihop, enter through these countries.
+    #[arg(
+        long,
+        env = "MULLVAD_ENTRY_COUNTRY",
+        value_delimiter = ',',
+        help_heading = "VPN"
+    )]
+    pub mullvad_entry_country: Vec<String>,
+
+    /// NordVPN NordLynx private key (base64).
+    #[arg(
+        long,
+        env = "NORDVPN_PRIVATE_KEY",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub nordvpn_key: Option<String>,
+
+    /// NordVPN access token, used to fetch the NordLynx private key instead of --nordvpn-key.
+    #[arg(
+        long,
+        env = "NORDVPN_TOKEN",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub nordvpn_token: Option<String>,
+
+    /// In-tunnel address for NordVPN (the same for everyone).
+    #[arg(
+        long,
+        env = "NORDVPN_ADDRESS",
+        default_value = "10.5.0.2",
+        help_heading = "VPN"
+    )]
+    pub nordvpn_address: String,
+
+    /// Only use NordVPN servers in these countries.
+    #[arg(
+        long,
+        env = "NORDVPN_COUNTRY",
+        value_delimiter = ',',
+        help_heading = "VPN"
+    )]
+    pub nordvpn_country: Vec<String>,
+
+    /// Use NordVPN's P2P servers instead of its standard ones.
+    #[arg(
+        long,
+        env = "NORDVPN_P2P",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "VPN"
+    )]
+    pub nordvpn_p2p: bool,
+
+    /// Surfshark WireGuard private key (base64), from Manual setup.
+    #[arg(
+        long,
+        env = "SURFSHARK_PRIVATE_KEY",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub surfshark_key: Option<String>,
+
+    /// The Address from a Surfshark WireGuard config.
+    #[arg(
+        long,
+        env = "SURFSHARK_ADDRESS",
+        default_value = "10.14.0.2",
+        help_heading = "VPN"
+    )]
+    pub surfshark_address: String,
+
+    /// Only use Surfshark servers in these countries.
+    #[arg(
+        long,
+        env = "SURFSHARK_COUNTRY",
+        value_delimiter = ',',
+        help_heading = "VPN"
+    )]
+    pub surfshark_country: Vec<String>,
+
+    /// Windscribe WireGuard private key (base64), from its config generator.
+    #[arg(
+        long,
+        env = "WINDSCRIBE_PRIVATE_KEY",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub windscribe_key: Option<String>,
+
+    /// The PresharedKey from the same Windscribe config.
+    #[arg(
+        long,
+        env = "WINDSCRIBE_PRESHARED_KEY",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub windscribe_preshared_key: Option<String>,
+
+    /// The Address from the same Windscribe config.
+    #[arg(long, env = "WINDSCRIBE_ADDRESS", help_heading = "VPN")]
+    pub windscribe_address: Option<String>,
+
+    /// Only use Windscribe servers in these countries.
+    #[arg(
+        long,
+        env = "WINDSCRIBE_COUNTRY",
+        value_delimiter = ',',
+        help_heading = "VPN"
+    )]
+    pub windscribe_country: Vec<String>,
+
+    /// UDP port for Windscribe servers: 53, 80, 123, 443, 1194 or 65142.
+    #[arg(
+        long,
+        env = "WINDSCRIBE_PORT",
+        default_value_t = 443,
+        help_heading = "VPN"
+    )]
+    pub windscribe_port: u16,
+
+    /// Use only the locations on Windscribe's free plan.
+    #[arg(
+        long,
+        env = "WINDSCRIBE_FREE_ONLY",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "VPN"
+    )]
+    pub windscribe_free_only: bool,
+
+    /// AirVPN WireGuard private key (base64), from the Config Generator.
+    #[arg(
+        long,
+        env = "AIRVPN_PRIVATE_KEY",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub airvpn_key: Option<String>,
+
+    /// The PresharedKey from the same AirVPN config.
+    #[arg(
+        long,
+        env = "AIRVPN_PRESHARED_KEY",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub airvpn_preshared_key: Option<String>,
+
+    /// The Address from the same AirVPN config.
+    #[arg(long, env = "AIRVPN_ADDRESS", help_heading = "VPN")]
+    pub airvpn_address: Option<String>,
+
+    /// Only use AirVPN servers in these countries.
+    #[arg(
+        long,
+        env = "AIRVPN_COUNTRY",
+        value_delimiter = ',',
+        help_heading = "VPN"
+    )]
+    pub airvpn_country: Vec<String>,
+
+    /// UDP port for AirVPN servers: 1637 or 47107.
+    #[arg(
+        long,
+        env = "AIRVPN_PORT",
+        default_value_t = 1637,
+        help_heading = "VPN"
+    )]
+    pub airvpn_port: u16,
+
+    /// OVPN WireGuard private key (base64), from a downloaded OVPN WireGuard config.
+    #[arg(
+        long,
+        env = "OVPN_PRIVATE_KEY",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub ovpn_key: Option<String>,
+
+    /// The Address from the same OVPN config.
+    #[arg(
+        long,
+        env = "OVPN_ADDRESS",
+        requires = "ovpn_key",
+        help_heading = "VPN"
+    )]
+    pub ovpn_address: Option<String>,
+
+    /// Only use OVPN servers in these countries.
+    #[arg(
+        long,
+        env = "OVPN_COUNTRY",
+        value_delimiter = ',',
+        help_heading = "VPN"
+    )]
+    pub ovpn_country: Vec<String>,
+
+    /// AzireVPN WireGuard private key (base64), from a downloaded AzireVPN config.
+    #[arg(
+        long,
+        env = "AZIREVPN_PRIVATE_KEY",
+        hide_env_values = true,
+        help_heading = "VPN"
+    )]
+    pub azirevpn_key: Option<String>,
+
+    /// The Address from the same AzireVPN config.
+    #[arg(
+        long,
+        env = "AZIREVPN_ADDRESS",
+        requires = "azirevpn_key",
+        help_heading = "VPN"
+    )]
+    pub azirevpn_address: Option<String>,
+
+    /// Only use AzireVPN locations in these countries.
+    #[arg(
+        long,
+        env = "AZIREVPN_COUNTRY",
+        value_delimiter = ',',
+        help_heading = "VPN"
+    )]
+    pub azirevpn_country: Vec<String>,
+
+    /// Private Internet Access username (p1234567); registers a key on one server per region at startup.
+    #[arg(long, env = "PIA_USER", help_heading = "VPN")]
+    pub pia_user: Option<String>,
+
+    /// Private Internet Access password.
+    #[arg(long, env = "PIA_PASS", hide_env_values = true, help_heading = "VPN")]
+    pub pia_pass: Option<String>,
+
+    /// Only use PIA regions in these countries (fewer key registrations).
+    #[arg(long, env = "PIA_COUNTRY", value_delimiter = ',', help_heading = "VPN")]
+    pub pia_country: Vec<String>,
+
+    /// Use only PIA regions that support port forwarding.
+    #[arg(
+        long,
+        env = "PIA_PORT_FORWARD_ONLY",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "VPN"
+    )]
+    pub pia_port_forward_only: bool,
+
+    /// Any WireGuard (wg-quick) .conf file, or a directory of them. Repeatable.
+    /// Prefix with a provider name to label the endpoints, e.g.
+    /// `warp=./wgcf-profile.conf` (default label: `wireguard`).
+    #[arg(long = "wg-config", value_name = "[NAME=]PATH", help_heading = "VPN")]
+    pub wg_config: Vec<PathBuf>,
+
+    /// Only use servers whose traffic exits in these countries, across all
+    /// providers (ISO codes, comma-separated, e.g. "us,ch"). For multi-hop
+    /// routes this is the exit country.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        env = "CLOAK_COUNTRY",
+        help_heading = "VPN"
+    )]
+    pub country: Vec<String>,
+
+    /// Provider weights for --strategy provider-weighted, e.g. "ivpn=2,proton=1".
+    /// Unlisted providers weigh 1; 0 excludes one.
+    #[arg(long, value_delimiter = ',', help_heading = "VPN")]
+    pub provider_weight: Vec<String>,
+
+    /// How each connection picks its VPN endpoint. `random` picks uniformly
+    /// among all endpoints; `provider-weighted` first picks a provider
+    /// (evenly, or by --provider-weight), then a random endpoint within it.
+    #[arg(long, env = "CLOAK_STRATEGY", value_enum, default_value_t = StrategyArg::RoundRobin, help_heading = "VPN")]
+    pub strategy: StrategyArg,
+
+    /// Keep each destination host on the same VPN endpoint while it is used
+    /// within this many seconds (0 = off). Useful for browsers, where a site
+    /// seeing a new IP on every connection can break logins.
+    #[arg(
+        long,
+        env = "CLOAK_STICKY",
+        default_value_t = 0,
+        value_name = "SECONDS",
+        help_heading = "VPN"
+    )]
+    pub sticky: u64,
+
+    /// Keep providers' servers in listing order instead of shuffling them.
+    #[arg(long, help_heading = "VPN")]
+    pub no_shuffle: bool,
+
+    /// Print the VPN endpoints that would be used, then exit.
+    #[arg(long, help_heading = "VPN")]
+    pub list_endpoints: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum StrategyArg {
+    RoundRobin,
+    Sequential,
+    Random,
+    ProviderWeighted,
+}
+
+impl VpnArgs {
+    /// Every environment variable these options read, e.g. for tests that
+    /// must run without the user's VPN credentials.
+    pub fn env_vars() -> Vec<String> {
+        use clap::Args as _;
+        VpnArgs::augment_args(clap::Command::new("cloak"))
+            .get_arguments()
+            .filter_map(|a| a.get_env())
+            .map(|e| e.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// A builder with the configured providers and strategy. Errors are
+    /// messages meant for the user.
+    pub fn builder(&self) -> Result<ClientBuilder, String> {
+        let args = self;
+        if !args.provider_weight.is_empty()
+            && !matches!(args.strategy, StrategyArg::ProviderWeighted)
+        {
+            return Err("--provider-weight needs --strategy provider-weighted".into());
+        }
+        let strategy: Box<dyn Strategy> = match args.strategy {
+            StrategyArg::RoundRobin => Box::new(RoundRobin::default()),
+            StrategyArg::Sequential => Box::new(Sequential::default()),
+            StrategyArg::Random => Box::new(Random),
+            StrategyArg::ProviderWeighted => {
+                let mut strategy = ProviderWeighted::new();
+                for pair in &args.provider_weight {
+                    let bad = || format!("bad --provider-weight `{pair}`: use name=number");
+                    let (name, weight) = pair.split_once('=').ok_or_else(bad)?;
+                    let weight: f64 = weight.trim().parse().map_err(|_| bad())?;
+                    if !weight.is_finite() || weight < 0.0 {
+                        return Err(bad());
+                    }
+                    strategy = strategy.weight(name.trim(), weight);
+                }
+                Box::new(strategy)
+            }
+        };
+        let strategy: Box<dyn Strategy> = if args.sticky > 0 {
+            Box::new(Sticky::new(strategy, Duration::from_secs(args.sticky)))
+        } else {
+            strategy
+        };
+        let mut builder = ClientBuilder::default().strategy_boxed(strategy);
+        let mut any = false;
+
+        if let (Some(key), Some(address)) = (&args.ivpn_key, &args.ivpn_address) {
+            let mut ivpn = Ivpn::new(key, address)
+                .map_err(|e| e.to_string())?
+                .port(args.ivpn_port);
+            if let Some(psk) = &args.ivpn_preshared_key {
+                ivpn = ivpn.preshared_key(psk).map_err(|e| e.to_string())?;
+            }
+            for c in &args.ivpn_country {
+                ivpn = ivpn.country(c);
+            }
+            if args.ivpn_multihop {
+                ivpn = ivpn.multihop();
+                for c in &args.ivpn_entry_country {
+                    ivpn = ivpn.entry_country(c);
+                }
+            }
+            builder = add(builder, ivpn, args.no_shuffle);
+            any = true;
+        } else if args.ivpn_key.is_some() {
+            return Err("--ivpn-key needs --ivpn-address (or IVPN_ADDRESS)".into());
+        }
+
+        if args.proton_key.is_some() || args.proton_dir.is_some() {
+            let mut proton = Proton::new();
+            if let Some(key) = &args.proton_key {
+                proton = proton
+                    .key(key, &args.proton_address)
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(dir) = &args.proton_dir {
+                proton = proton.config_dir(dir).map_err(|e| e.to_string())?;
+            }
+            for c in &args.proton_country {
+                proton = proton.country(c);
+            }
+            if args.proton_secure_core {
+                proton = proton.secure_core();
+            }
+            if args.proton_free_only {
+                proton = proton.free_only();
+            }
+            builder = add(builder, proton, args.no_shuffle);
+            any = true;
+        }
+
+        if let Some(key) = &args.mullvad_key {
+            let address = args.mullvad_address.as_deref().ok_or(
+                "--mullvad-key needs --mullvad-address (or MULLVAD_ADDRESS): the Address line \
+                 of the config the key came from",
+            )?;
+            let mut mullvad = Mullvad::new(key, address)
+                .map_err(|e| e.to_string())?
+                .port(args.mullvad_port);
+            for c in &args.mullvad_country {
+                mullvad = mullvad.country(c);
+            }
+            if args.mullvad_owned_only {
+                mullvad = mullvad.owned_only();
+            }
+            if args.mullvad_multihop {
+                if args.mullvad_entry_country.is_empty() {
+                    return Err("--mullvad-multihop needs --mullvad-entry-country".into());
+                }
+                mullvad = mullvad.multihop();
+                for c in &args.mullvad_entry_country {
+                    mullvad = mullvad.entry_country(c);
+                }
+            }
+            builder = add(builder, mullvad, args.no_shuffle);
+            any = true;
+        }
+
+        if args.nordvpn_key.is_some() || args.nordvpn_token.is_some() {
+            let mut nord = match (&args.nordvpn_key, &args.nordvpn_token) {
+                (Some(key), _) => NordVpn::new(key).map_err(|e| e.to_string())?,
+                (None, Some(token)) => NordVpn::with_token(token),
+                (None, None) => unreachable!(),
+            };
+            nord = nord
+                .address(&args.nordvpn_address)
+                .map_err(|e| e.to_string())?;
+            for c in &args.nordvpn_country {
+                nord = nord.country(c);
+            }
+            if args.nordvpn_p2p {
+                nord = nord.p2p();
+            }
+            builder = add(builder, nord, args.no_shuffle);
+            any = true;
+        }
+
+        if let Some(key) = &args.surfshark_key {
+            let mut surfshark = Surfshark::new(key)
+                .and_then(|s| s.address(&args.surfshark_address))
+                .map_err(|e| e.to_string())?;
+            for c in &args.surfshark_country {
+                surfshark = surfshark.country(c);
+            }
+            builder = add(builder, surfshark, args.no_shuffle);
+            any = true;
+        }
+
+        if let Some(key) = &args.windscribe_key {
+            let (Some(psk), Some(address)) =
+                (&args.windscribe_preshared_key, &args.windscribe_address)
+            else {
+                return Err("--windscribe-key needs --windscribe-preshared-key and \
+                     --windscribe-address (or WINDSCRIBE_PRESHARED_KEY and WINDSCRIBE_ADDRESS)"
+                    .into());
+            };
+            let mut windscribe = Windscribe::new(key, psk, address)
+                .map_err(|e| e.to_string())?
+                .port(args.windscribe_port);
+            for c in &args.windscribe_country {
+                windscribe = windscribe.country(c);
+            }
+            if args.windscribe_free_only {
+                windscribe = windscribe.free_only();
+            }
+            builder = add(builder, windscribe, args.no_shuffle);
+            any = true;
+        }
+
+        if let Some(key) = &args.airvpn_key {
+            let (Some(psk), Some(address)) = (&args.airvpn_preshared_key, &args.airvpn_address)
+            else {
+                return Err(
+                    "--airvpn-key needs --airvpn-preshared-key and --airvpn-address \
+                     (or AIRVPN_PRESHARED_KEY and AIRVPN_ADDRESS)"
+                        .into(),
+                );
+            };
+            let mut airvpn = AirVpn::new(key, psk, address)
+                .map_err(|e| e.to_string())?
+                .port(args.airvpn_port);
+            for c in &args.airvpn_country {
+                airvpn = airvpn.country(c);
+            }
+            builder = add(builder, airvpn, args.no_shuffle);
+            any = true;
+        }
+
+        if let Some(key) = &args.ovpn_key {
+            let address = args
+                .ovpn_address
+                .as_deref()
+                .ok_or("--ovpn-key needs --ovpn-address (or OVPN_ADDRESS)")?;
+            let mut ovpn = Ovpn::new(key, address).map_err(|e| e.to_string())?;
+            for c in &args.ovpn_country {
+                ovpn = ovpn.country(c);
+            }
+            builder = add(builder, ovpn, args.no_shuffle);
+            any = true;
+        }
+
+        if let Some(key) = &args.azirevpn_key {
+            let address = args
+                .azirevpn_address
+                .as_deref()
+                .ok_or("--azirevpn-key needs --azirevpn-address (or AZIREVPN_ADDRESS)")?;
+            let mut azire = AzireVpn::new(key, address).map_err(|e| e.to_string())?;
+            for c in &args.azirevpn_country {
+                azire = azire.country(c);
+            }
+            builder = add(builder, azire, args.no_shuffle);
+            any = true;
+        }
+
+        match (&args.pia_user, &args.pia_pass) {
+            (Some(user), Some(pass)) => {
+                let mut pia = Pia::new(user, pass);
+                for c in &args.pia_country {
+                    pia = pia.country(c);
+                }
+                if args.pia_port_forward_only {
+                    pia = pia.port_forward_only();
+                }
+                builder = add(builder, pia, args.no_shuffle);
+                any = true;
+            }
+            (Some(_), None) => return Err("--pia-user needs --pia-pass (or PIA_PASS)".into()),
+            _ => {}
+        }
+
+        if !args.wg_config.is_empty() {
+            // Several labels may be given; each becomes its own provider.
+            let mut configs: Vec<(String, WgQuick)> = Vec::new();
+            for arg in &args.wg_config {
+                let (name, path) = split_wg_config(arg);
+                let wg = match configs.iter().position(|(n, _)| *n == name) {
+                    Some(i) => configs.remove(i).1,
+                    None => WgQuick::new(),
+                };
+                let wg = if path.is_dir() {
+                    wg.dir(&name, &path)
+                } else {
+                    wg.file(&name, &path)
+                }
+                .map_err(|e| e.to_string())?;
+                configs.push((name, wg));
+            }
+            for (_, wg) in configs {
+                builder = add(builder, wg, args.no_shuffle);
+            }
+            any = true;
+        }
+
+        if !any {
+            return Err("no VPN configured: set a provider's credentials (e.g. \
+                 MULLVAD_PRIVATE_KEY and MULLVAD_ADDRESS) or pass --wg-config; see --help \
+                 for every provider's options"
+                .into());
+        }
+        Ok(builder.countries(&args.country))
+    }
+}
+
+/// `--wg-config` takes `PATH` or `NAME=PATH`. An existing path always wins,
+/// so a file whose name contains `=` still works.
+fn split_wg_config(arg: &std::path::Path) -> (String, PathBuf) {
+    let text = arg.to_string_lossy();
+    if !arg.exists()
+        && let Some((name, path)) = text.split_once('=')
+        && !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return (name.to_ascii_lowercase(), PathBuf::from(path));
+    }
+    ("wireguard".into(), arg.to_path_buf())
+}
+
+fn add(builder: ClientBuilder, provider: impl crate::Provider, no_shuffle: bool) -> ClientBuilder {
+    if no_shuffle {
+        builder.provider(provider)
+    } else {
+        builder.provider(provider.shuffled())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        vpn: VpnArgs,
+    }
+
+    fn parse(args: &[&str]) -> VpnArgs {
+        Cli::try_parse_from(std::iter::once("x").chain(args.iter().copied()))
+            .unwrap()
+            .vpn
+    }
+
+    #[test]
+    fn clap_definitions_are_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn lists_env_vars() {
+        let vars = VpnArgs::env_vars();
+        for want in [
+            "IVPN_PRIVATE_KEY",
+            "MULLVAD_PRIVATE_KEY",
+            "PIA_PASS",
+            "NORDVPN_TOKEN",
+        ] {
+            assert!(vars.iter().any(|v| v == want), "{want}");
+        }
+    }
+
+    #[test]
+    fn wg_config_labels() {
+        let (name, path) = split_wg_config(std::path::Path::new("warp=./wgcf-profile.conf"));
+        assert_eq!(
+            (name.as_str(), path),
+            ("warp", PathBuf::from("./wgcf-profile.conf"))
+        );
+        let (name, _) = split_wg_config(std::path::Path::new("./plain.conf"));
+        assert_eq!(name, "wireguard");
+    }
+
+    #[test]
+    fn missing_companion_options_are_reported() {
+        const KEY: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+        let err = parse(&["--windscribe-key", KEY]).builder().err().unwrap();
+        assert!(err.contains("--windscribe-preshared-key"), "{err}");
+        let err = parse(&["--pia-user", "p1"]).builder().err().unwrap();
+        assert!(err.contains("--pia-pass"), "{err}");
+        let err = parse(&[
+            "--mullvad-key",
+            KEY,
+            "--mullvad-address",
+            "10.64.0.2",
+            "--mullvad-multihop",
+        ])
+        .builder()
+        .err()
+        .unwrap();
+        assert!(err.contains("--mullvad-entry-country"), "{err}");
+        assert!(
+            parse(&["--nordvpn-token", "t"]).builder().is_ok(),
+            "a token alone configures NordVPN"
+        );
+    }
+}

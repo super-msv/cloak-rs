@@ -1,0 +1,335 @@
+//! `cloak-tunnel`: send any program's traffic through rotating VPN tunnels.
+//!
+//! - `run -- <program>`: the program gets its own network namespace whose only
+//!   way out is through the VPN pool (Linux, no root needed).
+//! - `socks`: a local SOCKS5 proxy, for programs you configure by hand.
+//! - `connect <host> <port>`: one connection on stdin/stdout, for SSH's
+//!   `ProxyCommand`.
+
+mod dns;
+mod netns;
+mod stack;
+
+use std::ffi::OsString;
+use std::io::{self, IsTerminal};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use bytes::Bytes;
+use clap::{Parser, Subcommand};
+use cloak_reqwest::cli::VpnArgs;
+use cloak_reqwest::{Connector, SocksAuth};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(Parser)]
+#[command(
+    name = "cloak-tunnel",
+    version,
+    about = "Send any program's traffic through rotating VPN tunnels",
+    after_help = "VPN settings come from the options of each subcommand or their \
+                  environment variables; see `cloak-tunnel <command> --help`."
+)]
+struct Cli {
+    /// Log which VPN endpoint each connection uses (to stderr).
+    #[arg(short, long, global = true)]
+    verbose: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run a program with all of its network traffic going through the VPN.
+    ///
+    /// The program gets its own network namespace: every TCP connection it
+    /// makes goes out through the VPN pool, DNS is resolved inside the VPN,
+    /// and if cloak-tunnel stops the program has no network at all. Other UDP
+    /// (QUIC, WebRTC) and ICMP (ping) are not supported. Linux only; needs
+    /// unprivileged user namespaces, but not root.
+    ///
+    /// Example: cloak-tunnel run -- git push
+    Run {
+        #[command(flatten)]
+        vpn: VpnArgs,
+
+        /// The program and its arguments (put them after `--`).
+        #[arg(
+            required_unless_present = "list_endpoints",
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
+        command: Vec<OsString>,
+    },
+
+    /// Run a SOCKS5 proxy that sends each connection through the VPN.
+    ///
+    /// Point programs at it as a "SOCKS5" proxy with remote DNS (e.g.
+    /// socks5h://127.0.0.1:1080), so host names are resolved inside the VPN.
+    Socks {
+        #[command(flatten)]
+        vpn: VpnArgs,
+
+        /// Address to listen on. Anything that can reach it can use your VPN,
+        /// so keep it on 127.0.0.1 unless you add --auth.
+        #[arg(long, env = "CLOAK_SOCKS_LISTEN", default_value = "127.0.0.1:1080")]
+        listen: SocketAddr,
+
+        /// Require this "user:password" from clients.
+        #[arg(long, env = "CLOAK_SOCKS_AUTH", hide_env_values = true)]
+        auth: Option<String>,
+    },
+
+    /// Open one connection through the VPN and relay it on stdin/stdout.
+    ///
+    /// For SSH (and so `git` over SSH):
+    ///   ProxyCommand cloak-tunnel connect %h %p
+    Connect {
+        #[command(flatten)]
+        vpn: VpnArgs,
+
+        #[arg(required_unless_present = "list_endpoints")]
+        host: Option<String>,
+
+        #[arg(required_unless_present = "list_endpoints")]
+        port: Option<u16>,
+    },
+
+    /// Internal: sets up the namespace, then becomes the program.
+    #[command(name = "__child", hide = true)]
+    Child {
+        #[arg(long)]
+        fd: i32,
+        #[arg(long)]
+        resolv: PathBuf,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<OsString>,
+    },
+}
+
+fn main() -> ExitCode {
+    // Settings from ~/.config/cloak/*.env, under real environment variables.
+    // Done before anything else: it sets environment variables.
+    let warnings = cloak_reqwest::envfile::load_default();
+    let cli = Cli::parse();
+
+    // The helper must stay single-threaded: no runtime, no logging setup.
+    if let Command::Child {
+        fd,
+        resolv,
+        command,
+    } = &cli.command
+    {
+        let error = netns::child(*fd, resolv, command);
+        eprintln!("cloak-tunnel: {error}");
+        return ExitCode::from(if error.kind() == io::ErrorKind::NotFound {
+            127
+        } else {
+            126
+        });
+    }
+
+    for warning in warnings {
+        eprintln!("cloak: warning: {warning}");
+    }
+
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| {
+        if cli.verbose {
+            "cloak_reqwest=debug,cloak_tunnel=debug"
+        } else {
+            "warn"
+        }
+        .into()
+    });
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .with_ansi(io::stderr().is_terminal())
+        .without_time()
+        .with_target(false)
+        .init();
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("cloak-tunnel: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match runtime.block_on(run(cli.command)) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("cloak-tunnel: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn connector(vpn: &VpnArgs) -> Result<Option<Connector>, String> {
+    let connector = vpn
+        .builder()?
+        .build_connector()
+        .await
+        .map_err(|e| e.to_string())?;
+    if vpn.list_endpoints {
+        for e in connector.endpoints() {
+            println!(
+                "{}\t{}\t{}\t{}",
+                e.provider,
+                e.country.as_deref().unwrap_or("-"),
+                e.name,
+                e.wireguard.server
+            );
+        }
+        return Ok(None);
+    }
+    Ok(Some(connector))
+}
+
+async fn run(command: Command) -> Result<ExitCode, String> {
+    match command {
+        Command::Run { vpn, command } => {
+            let Some(connector) = connector(&vpn).await? else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            run_program(connector, &command).await
+        }
+        Command::Socks { vpn, listen, auth } => {
+            let Some(connector) = connector(&vpn).await? else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            let auth = auth
+                .map(|a| {
+                    let (username, password) = a
+                        .split_once(':')
+                        .ok_or("--auth must look like user:password")?;
+                    Ok::<_, String>(SocksAuth {
+                        username: username.into(),
+                        password: password.into(),
+                    })
+                })
+                .transpose()?;
+            let server = connector
+                .serve_socks(listen, auth)
+                .await
+                .map_err(|e| format!("listening on {listen}: {e}"))?;
+            // Machine-readable first line (the port may have been 0).
+            println!("listening on {}", server.addr());
+            eprintln!(
+                "SOCKS5 proxy ready: use socks5h://{} ({} VPN endpoints). Ctrl-C to stop.",
+                server.addr(),
+                connector.endpoints().len()
+            );
+            tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Connect { vpn, host, port } => {
+            let Some(connector) = connector(&vpn).await? else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            let (host, port) = (host.unwrap_or_default(), port.unwrap_or_default());
+            let stream = connector
+                .connect(&host, port)
+                .await
+                .map_err(|e| format!("{host}:{port}: {e}"))?;
+            relay_stdio(stream).await.map_err(|e| e.to_string())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Child { .. } => unreachable!("handled before the runtime starts"),
+    }
+}
+
+async fn run_program(connector: Connector, command: &[OsString]) -> Result<ExitCode, String> {
+    let started = std::time::Instant::now();
+    let (mut child, tun, _resolv) = netns::spawn(command).map_err(|e| e.to_string())?;
+    let (exited_tx, exited_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = exited_tx.send(child.wait());
+    });
+
+    // Ctrl-C goes to the program (it's in our process group); we keep the
+    // tunnel up until it has actually exited.
+    tokio::spawn(async {
+        loop {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    });
+
+    let (status_tx, status_rx) = tokio::sync::oneshot::channel();
+    let stop = async move {
+        let status = exited_rx.await;
+        let _ = status_tx.send(status);
+    };
+    let stats = stack::run(connector, tun, stop)
+        .await
+        .map_err(|e| format!("tunnel: {e}"))?;
+
+    let status = status_rx
+        .await
+        .map_err(|_| "lost track of the program".to_string())?
+        .map_err(|_| "lost track of the program".to_string())?
+        .map_err(|e| e.to_string())?;
+
+    // A program that quits at once without touching the network, successfully,
+    // has probably handed its work to a copy of itself running outside the
+    // tunnel (browsers, editors and chat apps do this).
+    if status.success() && started.elapsed() < Duration::from_secs(5) && stats.connections == 0 {
+        let name = command
+            .first()
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        eprintln!(
+            "cloak-tunnel: warning: `{name}` exited right away without making any connection.\n\
+             If it's an app that keeps a single instance (Firefox, Chrome, VS Code…) and one \
+             was already running, it handed the job to that instance, which is NOT using the \
+             VPN. Start it with its own profile instead, e.g. \
+             `firefox --no-remote -P <profile>`."
+        );
+    }
+    Ok(exit_code(status))
+}
+
+fn exit_code(status: std::process::ExitStatus) -> ExitCode {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => ExitCode::from(code as u8),
+        (None, Some(signal)) => ExitCode::from(128 + signal as u8),
+        _ => ExitCode::from(1),
+    }
+}
+
+async fn relay_stdio(stream: cloak_reqwest::Stream) -> io::Result<()> {
+    let cloak_reqwest::Stream { tx, mut rx } = stream;
+    let upload = async move {
+        let mut stdin = tokio::io::stdin();
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = stdin.read(&mut buf).await?;
+            if n == 0 {
+                return io::Result::Ok(()); // dropping `tx` half-closes
+            }
+            tx.send(Bytes::copy_from_slice(&buf[..n])).await?;
+        }
+    };
+    let download = async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(data) = rx.recv().await {
+            stdout.write_all(&data).await?;
+            stdout.flush().await?;
+        }
+        io::Result::Ok(())
+    };
+    // The connection is over when the remote side is done sending; stdin
+    // ending first only half-closes it.
+    tokio::pin!(upload, download);
+    tokio::select! {
+        result = &mut download => result,
+        result = &mut upload => {
+            result?;
+            download.await
+        }
+    }
+}

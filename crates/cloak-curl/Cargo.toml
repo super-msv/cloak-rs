@@ -1,0 +1,18 @@
+[package]
+name = "cloak-curl"
+description = "curl, but every connection goes out through a rotating VPN tunnel"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+cloak-reqwest = { workspace = true, features = ["cli"] }
+reqwest = { workspace = true, features = ["gzip", "brotli", "deflate", "zstd"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "fs", "io-std"] }
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+boringtun.workspace = true
+rand.workspace = true
+smoltcp.workspace = true
+tokio = { version = "1", features = ["full"] }
