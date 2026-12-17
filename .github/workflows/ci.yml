@@ -37,4 +37,11 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test
-        run: cargo test --workspace
+        run: |
+          set -o pipefail
+          if ! cargo test --workspace 2>&1 | tee test.log; then
+            # Failures as an annotation, readable without signing in.
+            msg=$(grep -E -A25 "panicked|^failures:|FAILED|error(\[|:)" test.log | head -150 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=cargo test::${msg}"
+            exit 1
+          fi
