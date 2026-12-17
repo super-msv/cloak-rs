@@ -32,6 +32,13 @@ impl Connector {
         self.pool.connect(Host::parse(host), port).await
     }
 
+    /// Like [`Connector::connect`], also saying which endpoint carries the
+    /// connection.
+    pub async fn connect_via(&self, host: &str, port: u16) -> io::Result<(Stream, &Endpoint)> {
+        let (stream, index) = self.pool.connect_via(Host::parse(host), port).await?;
+        Ok((stream, &self.pool.endpoints()[index]))
+    }
+
     /// Starts a SOCKS5 proxy on `addr` that sends every connection through
     /// this connector. With `auth`, clients must log in with it.
     ///
@@ -43,6 +50,35 @@ impl Connector {
         auth: Option<SocksAuth>,
     ) -> io::Result<SocksServer> {
         SocksServer::start(self.pool.clone(), addr, auth).await
+    }
+
+    /// A [`Client`] (reqwest) whose connections go through this connector.
+    pub async fn client(&self) -> Result<Client> {
+        self.client_with(Vec::new()).await
+    }
+
+    async fn client_with(&self, configure: Vec<Configure>) -> Result<Client> {
+        // Random credentials, so other local processes can't use the tunnels.
+        let auth = SocksAuth::random();
+        let server = self
+            .serve_socks((Ipv4Addr::LOCALHOST, 0).into(), Some(auth.clone()))
+            .await?;
+        let proxy = reqwest::Proxy::all(format!("socks5h://{}", server.addr()))?
+            .basic_auth(&auth.username, &auth.password);
+
+        let mut builder = reqwest::Client::builder();
+        for configure in configure {
+            builder = configure(builder);
+        }
+        // `no_proxy` clears any proxies set by the caller and the system ones,
+        // so nothing can bypass the tunnel.
+        let http = builder.no_proxy().proxy(proxy).build()?;
+
+        Ok(Client {
+            http,
+            connector: self.clone(),
+            _server: Arc::new(server),
+        })
     }
 }
 
@@ -97,6 +133,7 @@ pub struct ClientBuilder {
     configure: Vec<Configure>,
     settings: Settings,
     countries: Vec<String>,
+    only_providers: Vec<String>,
 }
 
 impl Default for ClientBuilder {
@@ -106,11 +143,13 @@ impl Default for ClientBuilder {
             strategy: Box::new(RoundRobin::default()),
             configure: Vec::new(),
             countries: Vec::new(),
+            only_providers: Vec::new(),
             settings: Settings {
                 handshake_timeout: Duration::from_secs(5),
                 connect_timeout: Duration::from_secs(15),
                 max_attempts: 5,
                 cooldown: Duration::from_secs(300),
+                socket_mark: None,
             },
         }
     }
@@ -193,6 +232,30 @@ impl ClientBuilder {
         self
     }
 
+    /// Only uses endpoints of these providers (by provider name, e.g.
+    /// "proton", or a `--wg-config` label). Calling it again adds names.
+    pub fn only_providers<I, S>(mut self, providers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.only_providers.extend(
+            providers
+                .into_iter()
+                .map(|p| p.as_ref().trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty()),
+        );
+        self
+    }
+
+    /// Marks the tunnels' UDP sockets with Linux's `SO_MARK` (needs
+    /// `CAP_NET_ADMIN`), so policy routing can send them around a
+    /// system-wide VPN route instead of into it.
+    pub fn socket_mark(mut self, mark: u32) -> Self {
+        self.settings.socket_mark = Some(mark);
+        self
+    }
+
     pub async fn build_connector(self) -> Result<Connector> {
         self.split().await.map(|(connector, _)| connector)
     }
@@ -208,6 +271,23 @@ impl ClientBuilder {
         }
         if endpoints.is_empty() {
             return Err(Error::NoEndpoints);
+        }
+        if !self.only_providers.is_empty() {
+            let mut available: Vec<String> = endpoints.iter().map(|e| e.provider.clone()).collect();
+            endpoints.retain(|e| {
+                self.only_providers
+                    .iter()
+                    .any(|want| want.eq_ignore_ascii_case(&e.provider))
+            });
+            if endpoints.is_empty() {
+                available.sort();
+                available.dedup();
+                return Err(Error::Config(format!(
+                    "no endpoints from {}; configured providers: {}",
+                    self.only_providers.join(", "),
+                    available.join(", ")
+                )));
+            }
         }
         if !self.countries.is_empty() {
             let mut available: Vec<String> =
@@ -239,26 +319,6 @@ impl ClientBuilder {
     /// Must be called within a Tokio runtime.
     pub async fn build(self) -> Result<Client> {
         let (connector, configure) = self.split().await?;
-        // Random credentials, so other local processes can't use the tunnels.
-        let auth = SocksAuth::random();
-        let server = connector
-            .serve_socks((Ipv4Addr::LOCALHOST, 0).into(), Some(auth.clone()))
-            .await?;
-        let proxy = reqwest::Proxy::all(format!("socks5h://{}", server.addr()))?
-            .basic_auth(&auth.username, &auth.password);
-
-        let mut builder = reqwest::Client::builder();
-        for configure in configure {
-            builder = configure(builder);
-        }
-        // `no_proxy` clears any proxies set by the caller and the system ones,
-        // so nothing can bypass the tunnel.
-        let http = builder.no_proxy().proxy(proxy).build()?;
-
-        Ok(Client {
-            http,
-            connector,
-            _server: Arc::new(server),
-        })
+        connector.client_with(configure).await
     }
 }

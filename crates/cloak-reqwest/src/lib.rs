@@ -31,7 +31,8 @@
 #[cfg(feature = "cli")]
 pub mod cli;
 mod client;
-mod dns;
+#[doc(hidden)]
+pub mod dns;
 mod endpoint;
 #[cfg(feature = "cli")]
 pub mod envfile;
@@ -48,4 +49,4 @@ pub use error::{Error, Result};
 pub use provider::Provider;
 pub use socks::{SocksAuth, SocksServer};
 pub use strategy::Strategy;
-pub use tunnel::{Stream, StreamRx, StreamTx};
+pub use tunnel::{Stream, StreamRx, StreamTx, set_mark as set_socket_mark};

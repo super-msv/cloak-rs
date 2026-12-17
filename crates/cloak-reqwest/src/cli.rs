@@ -449,6 +449,16 @@ pub struct VpnArgs {
     )]
     pub country: Vec<String>,
 
+    /// Only use these providers' servers (comma-separated names as in
+    /// --list-endpoints, e.g. "proton,mullvad", or --wg-config labels).
+    #[arg(
+        long,
+        value_delimiter = ',',
+        env = "CLOAK_PROVIDER",
+        help_heading = "VPN"
+    )]
+    pub provider: Vec<String>,
+
     /// Provider weights for --strategy provider-weighted, e.g. "ivpn=2,proton=1".
     /// Unlisted providers weigh 1; 0 excludes one.
     #[arg(long, value_delimiter = ',', help_heading = "VPN")]
@@ -749,7 +759,9 @@ impl VpnArgs {
                  for every provider's options"
                 .into());
         }
-        Ok(builder.countries(&args.country))
+        Ok(builder
+            .countries(&args.country)
+            .only_providers(&args.provider))
     }
 }
 

@@ -24,6 +24,9 @@ pub(crate) struct Settings {
     pub max_attempts: usize,
     /// How long an endpoint whose tunnel failed is skipped.
     pub cooldown: Duration,
+    /// Linux `SO_MARK` for the tunnels' UDP sockets, so policy routing can
+    /// keep them off a system-wide VPN route.
+    pub socket_mark: Option<u32>,
 }
 
 pub(crate) struct Pool {
@@ -64,6 +67,11 @@ impl Pool {
     /// Opens a TCP connection to `host:port` through the endpoint the strategy
     /// picks, moving on to another pick if that tunnel is down.
     pub async fn connect(&self, host: Host, port: u16) -> io::Result<Stream> {
+        self.connect_via(host, port).await.map(|(stream, _)| stream)
+    }
+
+    /// Like [`Pool::connect`], also returning the endpoint's index.
+    pub async fn connect_via(&self, host: Host, port: u16) -> io::Result<(Stream, usize)> {
         let host_str = match &host {
             Host::Ip(ip) => ip.to_string(),
             Host::Name(name) => name.clone(),
@@ -127,7 +135,7 @@ impl Pool {
                     );
                     self.strategy
                         .report(&self.endpoints, index, Outcome::Connected);
-                    return Ok(stream);
+                    return Ok((stream, index));
                 }
                 // The destination's problem: no other endpoint will do better.
                 Err(ConnectError::Target(e)) => {
@@ -239,7 +247,12 @@ impl Pool {
         *slot = None;
         let endpoint = &self.endpoints[index];
         tracing::debug!(endpoint = %endpoint.name, "starting tunnel");
-        let tunnel = Tunnel::start(&endpoint.wireguard, self.settings.handshake_timeout).await?;
+        let tunnel = Tunnel::start(
+            &endpoint.wireguard,
+            self.settings.handshake_timeout,
+            self.settings.socket_mark,
+        )
+        .await?;
         *slot = Some(tunnel.clone());
         Ok(tunnel)
     }

@@ -49,6 +49,16 @@ impl FakeDns {
     /// Answers one DNS query message. `None` if it isn't a query worth
     /// answering (malformed, or a response).
     pub fn answer(&mut self, query: &[u8]) -> Option<Vec<u8>> {
+        self.answer_with(query, |_| true)
+    }
+
+    /// Like [`FakeDns::answer`], answering "no such domain" (NXDOMAIN) for
+    /// names `allow` rejects.
+    pub fn answer_with(
+        &mut self,
+        query: &[u8],
+        allow: impl FnOnce(&str) -> bool,
+    ) -> Option<Vec<u8>> {
         if query.len() < 12 {
             return None;
         }
@@ -70,6 +80,8 @@ impl FakeDns {
         let mut answer = None;
         let rcode = if opcode != 0 {
             4 // NOTIMP
+        } else if !name.is_empty() && !allow(&name) {
+            3 // NXDOMAIN: blocked
         } else {
             if qtype == TYPE_A && qclass == CLASS_IN && !name.is_empty() {
                 answer = Some(self.address(&name));
@@ -183,5 +195,34 @@ mod tests {
         assert!(FakeDns::is_fake(Ipv4Addr::new(198, 19, 255, 1)));
         assert!(!FakeDns::is_fake(Ipv4Addr::new(198, 20, 0, 1)));
         assert!(!FakeDns::is_fake(Ipv4Addr::new(10, 0, 0, 1)));
+    }
+}
+
+#[cfg(test)]
+mod blocking_tests {
+    use super::*;
+
+    #[test]
+    fn blocked_names_get_nxdomain() {
+        let mut dns = FakeDns::default();
+        let query = |name: &str| {
+            let mut q = vec![0xab, 0xcd, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in name.split('.') {
+                q.push(label.len() as u8);
+                q.extend_from_slice(label.as_bytes());
+            }
+            q.extend_from_slice(&[0, 0, 1, 0, 1]);
+            q
+        };
+        let blocked = dns
+            .answer_with(&query("ads.example.com"), |n| n != "ads.example.com")
+            .unwrap();
+        assert_eq!(blocked[3] & 0x0f, 3, "NXDOMAIN");
+        assert_eq!(&blocked[6..8], &[0, 0], "no answer records");
+        let allowed = dns
+            .answer_with(&query("example.com"), |n| n != "ads.example.com")
+            .unwrap();
+        assert_eq!(allowed[3] & 0x0f, 0);
+        assert_eq!(&allowed[6..8], &[0, 1]);
     }
 }

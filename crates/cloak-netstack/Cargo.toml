@@ -1,0 +1,18 @@
+[package]
+name = "cloak-netstack"
+description = "Userspace TCP/IP stack on a TUN device that hands each connection to a handler (shared by cloak-tunnel and cloak-vpn)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["network-programming"]
+
+[dependencies]
+bytes = "1"
+cloak-reqwest.workspace = true
+libc = "0.2"
+smoltcp.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tracing.workspace = true

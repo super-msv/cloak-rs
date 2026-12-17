@@ -1,0 +1,81 @@
+# cloak-vpn configuration: /etc/cloak/vpn.toml
+# Every setting is optional: with no file at all, everything goes through
+# the VPN and ads, trackers and malware are blocked.
+# Apply changes with `cloak-vpn reload`; check them with `cloak-vpn check`.
+
+# Where connections that no rule matches go: a profile below, "direct"
+# (no VPN: your own address) or "block". "direct" with blocking on is a
+# network-wide ad blocker plus `cloak-vpn monitor`, no VPN needed.
+default = "vpn"
+
+# Block anything that tries to leave around cloak (stays in place if the
+# daemon dies, until `cloak-vpn down`). The local network stays reachable.
+kill_switch = true
+
+# Refuse IPv6 (cloak carries IPv4 only), so nothing leaks around the VPN.
+block_ipv6 = true
+
+# Members of this group may use cloak-vpn without sudo (monitor, pause, set…).
+# control_group = "wheel"
+
+# VPN credentials: the same *.env files as the other cloak tools.
+env_dir = "/etc/cloak"
+
+[block]
+enabled = true
+# Presets (`cloak-vpn blocklists`), URLs or files. Try adding "gafam",
+# "native" (device makers' tracking), "doh", "gambling", "porn", "social".
+lists = ["ads", "threats"]
+# Never blocked / always blocked. "example.com" includes its subdomains,
+# "=example.com" is just that name, "*" is a wildcard.
+allow = []
+deny = []
+refresh_hours = 24
+
+[dns]
+# How the system is pointed at cloak's DNS: "auto", "resolved",
+# "resolv.conf" or "none".
+mode = "auto"
+# Servers for resolving "direct" connections' names (default: the system's).
+# direct_servers = ["192.168.1.1"]
+
+# VPN profiles take the cloak tools' options, without the dashes:
+# country, provider, strategy, sticky, ivpn_multihop, mullvad_owned_only…
+[profiles.vpn]
+# country = ["ch", "is"]
+
+[profiles.swiss]
+country = ["ch"]
+strategy = "sticky"
+
+# Rules: the first that matches decides. Every condition given must match.
+# Conditions: hosts, programs, users, units (systemd), ips, ports.
+# route: a profile, "direct" or "block".
+
+# Local services and your bank see your real address.
+[[rule]]
+name = "bank"
+hosts = ["mybank.example"]
+route = "direct"
+
+# Steam games: no VPN.
+[[rule]]
+name = "games"
+programs = ["steam"]
+route = "direct"
+
+# Firefox always exits in Switzerland.
+[[rule]]
+programs = ["firefox"]
+route = "swiss"
+
+# A user that must never go online.
+# [[rule]]
+# users = ["kiosk"]
+# route = "block"
+
+# SSH to work servers directly.
+[[rule]]
+ips = ["203.0.113.0/24"]
+ports = [22]
+route = "direct"

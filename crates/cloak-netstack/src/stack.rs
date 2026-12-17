@@ -1,18 +1,21 @@
-//! The program's side of the tunnel: a TCP/IP stack (smoltcp) on the TUN
-//! device that accepts every TCP connection the program makes, whatever the
-//! destination, and bridges each one to a new connection through the VPN pool.
-//! DNS queries are answered by [`FakeDns`]; other UDP and all ICMP are dropped.
+//! A TCP/IP stack (smoltcp) on a TUN device that accepts every TCP
+//! connection sent into it, whatever the destination, and asks a [`Handler`]
+//! where each one should really go. DNS queries are answered by [`FakeDns`],
+//! so the handler learns the host name behind each connection; other UDP and
+//! all ICMP are dropped.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-use cloak_reqwest::{Connector, Stream};
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use bytes::{Bytes, BytesMut};
+use cloak_reqwest::Stream;
+use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp::{self, State};
 use smoltcp::time::Instant as SmolInstant;
@@ -21,10 +24,80 @@ use smoltcp::wire::{
     TcpPacket, UdpPacket, UdpRepr,
 };
 use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::dns::FakeDns;
-use crate::netns::{GATEWAY, MTU};
+use crate::fake_dns::FakeDns;
+
+/// A new connection that arrived on the TUN device.
+#[derive(Clone, Debug)]
+pub struct Flow {
+    /// Where it came from: the address and port of the program's socket.
+    pub src: SocketAddrV4,
+    /// Where it was sent.
+    pub dst: SocketAddrV4,
+    /// The host name the program looked up to get `dst`, when `dst` is one of
+    /// the fake DNS's placeholder addresses. `None` for a real address.
+    pub host: Option<String>,
+}
+
+impl Flow {
+    /// The host name if known, else the destination address as text.
+    pub fn target(&self) -> String {
+        self.host
+            .clone()
+            .unwrap_or_else(|| self.dst.ip().to_string())
+    }
+}
+
+/// Where a connection's bytes go.
+pub enum Upstream {
+    /// A connection through a VPN tunnel.
+    Vpn(Stream),
+    /// An ordinary TCP connection.
+    Tcp(TcpStream),
+}
+
+pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// How to answer a DNS lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsVerdict {
+    /// A placeholder address; the connection goes through [`Handler::connect`].
+    Answer,
+    /// "No such domain" (NXDOMAIN): how blocklists block.
+    Block,
+}
+
+/// Decides where each new connection goes.
+pub trait Handler: Send + Sync + 'static {
+    /// Opens the other side of `flow`. An error refuses the program's
+    /// connection (it sees it reset).
+    fn connect(&self, flow: Flow) -> BoxFuture<io::Result<Upstream>>;
+
+    /// Called when a connection is first attempted (its SYN arrives), before
+    /// it is answered: `false` refuses it outright (the program sees
+    /// "connection refused"), without calling [`Handler::connect`].
+    fn accept(&self, _flow: &Flow) -> bool {
+        true
+    }
+
+    /// Called for each DNS lookup (`name` lowercased, without trailing dot).
+    fn dns(&self, _name: &str) -> DnsVerdict {
+        DnsVerdict::Answer
+    }
+}
+
+/// The stack's addresses on the TUN device.
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// The stack's own address: programs' default gateway and DNS server.
+    pub gateway: Ipv4Addr,
+    /// Prefix length of the TUN device's subnet.
+    pub prefix: u8,
+    pub mtu: usize,
+}
 
 const TCP_RX_BUFFER: usize = 256 * 1024;
 const TCP_TX_BUFFER: usize = 256 * 1024;
@@ -42,15 +115,16 @@ pub struct Stats {
     pub dns_queries: usize,
 }
 
-/// Runs until `stop` resolves (the program exited).
+/// Runs the stack on `tun` until `stop` resolves.
 pub async fn run(
-    connector: Connector,
+    handler: Arc<dyn Handler>,
+    config: Config,
     tun: OwnedFd,
     stop: impl Future<Output = ()>,
 ) -> io::Result<Stats> {
     set_nonblocking(&tun)?;
     let tun = AsyncFd::new(tun)?;
-    let mut stack = Stack::new(connector);
+    let mut stack = Stack::new(handler, config);
     let wake = stack.wake.clone();
     let mut packet = vec![0u8; 65536];
     tokio::pin!(stop);
@@ -86,6 +160,7 @@ pub async fn run(
 struct Device {
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
+    mtu: usize,
 }
 
 struct RxToken(Vec<u8>);
@@ -122,17 +197,17 @@ impl phy::Device for Device {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
-        caps.max_transmission_unit = MTU;
+        caps.max_transmission_unit = self.mtu;
         caps
     }
 }
 
 /// A TCP connection from the program, identified by its 4-tuple.
-type Flow = (Ipv4Addr, u16, Ipv4Addr, u16);
+type FlowKey = (Ipv4Addr, u16, Ipv4Addr, u16);
 
 struct Conn {
     handle: SocketHandle,
-    flow: Flow,
+    flow: FlowKey,
     created: Instant,
     /// Set once the program's handshake completed and the VPN side was asked
     /// to connect; resolves to whether that worked.
@@ -146,36 +221,37 @@ struct Conn {
 }
 
 struct Stack {
-    connector: Connector,
+    handler: Arc<dyn Handler>,
     iface: Interface,
     device: Device,
     sockets: SocketSet<'static>,
     conns: Vec<Conn>,
-    flows: HashMap<Flow, ()>,
+    flows: HashMap<FlowKey, ()>,
     dns: FakeDns,
     wake: Arc<Notify>,
     stats: Stats,
 }
 
 impl Stack {
-    fn new(connector: Connector) -> Stack {
+    fn new(handler: Arc<dyn Handler>, cfg: Config) -> Stack {
         let mut device = Device {
             rx: VecDeque::new(),
             tx: VecDeque::new(),
+            mtu: cfg.mtu,
         };
-        let mut config = Config::new(HardwareAddress::Ip);
+        let mut config = IfaceConfig::new(HardwareAddress::Ip);
         config.random_seed = rand_seed();
         let mut iface = Interface::new(config, &mut device, SmolInstant::now());
         iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(GATEWAY), 24));
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(cfg.gateway), cfg.prefix));
         });
         // Accept traffic for any destination: smoltcp does that for addresses
         // routed via one of our own.
         iface.set_any_ip(true);
-        let _ = iface.routes_mut().add_default_ipv4_route(GATEWAY);
+        let _ = iface.routes_mut().add_default_ipv4_route(cfg.gateway);
 
         Stack {
-            connector,
+            handler,
             iface,
             device,
             sockets: SocketSet::new(Vec::new()),
@@ -190,7 +266,7 @@ impl Stack {
     /// One packet from the program.
     fn receive(&mut self, packet: &[u8], tun: &AsyncFd<OwnedFd>) {
         let Ok(ip) = Ipv4Packet::new_checked(packet) else {
-            return; // IPv6 or garbage: the namespace has no IPv6 route anyway
+            return; // IPv6 or garbage: not supported, dropped
         };
         let (src, dst) = (ip.src_addr(), ip.dst_addr());
         match ip.next_header() {
@@ -198,8 +274,11 @@ impl Stack {
                 let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
                     return;
                 };
+                let handler = &self.handler;
                 if udp.dst_port() == 53
-                    && let Some(answer) = self.dns.answer(udp.payload())
+                    && let Some(answer) = self.dns.answer_with(udp.payload(), |name| {
+                        handler.dns(name) == DnsVerdict::Answer
+                    })
                 {
                     self.stats.dns_queries += 1;
                     let reply = udp_packet(dst, 53, src, udp.src_port(), &answer);
@@ -214,7 +293,11 @@ impl Stack {
                 };
                 let flow = (src, tcp.src_port(), dst, tcp.dst_port());
                 if tcp.syn() && !tcp.ack() && !self.flows.contains_key(&flow) {
-                    self.listen(flow);
+                    // With no socket listening for it, smoltcp answers
+                    // the SYN with a reset.
+                    if self.accept(flow) {
+                        self.listen(flow);
+                    }
                 }
                 self.device.rx.push_back(packet.to_vec());
             }
@@ -222,8 +305,25 @@ impl Stack {
         }
     }
 
+    /// Asks the handler about a new connection.
+    fn accept(&self, (src, src_port, dst, port): FlowKey) -> bool {
+        let host = if FakeDns::is_fake(dst) {
+            match self.dns.name(dst) {
+                Some(name) => Some(name.to_string()),
+                None => return false, // an address we never handed out
+            }
+        } else {
+            None
+        };
+        self.handler.accept(&Flow {
+            src: SocketAddrV4::new(src, src_port),
+            dst: SocketAddrV4::new(dst, port),
+            host,
+        })
+    }
+
     /// A socket ready to accept this one new connection.
-    fn listen(&mut self, flow: Flow) {
+    fn listen(&mut self, flow: FlowKey) {
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; TCP_RX_BUFFER]),
             tcp::SocketBuffer::new(vec![0; TCP_TX_BUFFER]),
@@ -283,7 +383,7 @@ impl Stack {
                     }
                     State::Closed | State::TimeWait => {}
                     _ => {
-                        start(conn, &self.connector, &self.dns, self.wake.clone());
+                        start(conn, &self.handler, &self.dns, self.wake.clone());
                         progress = true;
                     }
                 }
@@ -383,14 +483,14 @@ impl Stack {
     }
 }
 
-/// The program finished its handshake: open the VPN side.
-fn start(conn: &mut Conn, connector: &Connector, dns: &FakeDns, wake: Arc<Notify>) {
+/// The program finished its handshake: ask the handler for the other side.
+fn start(conn: &mut Conn, handler: &Arc<dyn Handler>, dns: &FakeDns, wake: Arc<Notify>) {
     conn.started = true;
-    let (dst, port) = (conn.flow.2, conn.flow.3);
+    let (src, src_port, dst, port) = conn.flow;
     let host = if FakeDns::is_fake(dst) {
         dns.name(dst).map(str::to_string)
     } else {
-        Some(dst.to_string())
+        None
     };
     let (ready_tx, ready_rx) = oneshot::channel();
     let (up_tx, up_rx) = mpsc::channel(CHANNEL_DEPTH);
@@ -399,22 +499,30 @@ fn start(conn: &mut Conn, connector: &Connector, dns: &FakeDns, wake: Arc<Notify
     conn.up = Some(up_tx);
     conn.down = Some(down_rx);
 
-    let connector = connector.clone();
+    // A placeholder address we no longer (or never) handed out.
+    let unknown = FakeDns::is_fake(dst) && host.is_none();
+    let flow = Flow {
+        src: SocketAddrV4::new(src, src_port),
+        dst: SocketAddrV4::new(dst, port),
+        host,
+    };
+    let opening = (!unknown).then(|| handler.connect(flow));
     tokio::spawn(async move {
-        let Some(host) = host else {
-            // A placeholder address we no longer (or never) handed out.
+        let Some(opening) = opening else {
             let _ = ready_tx.send(false);
             wake.notify_one();
             return;
         };
-        match connector.connect(&host, port).await {
-            Ok(stream) => {
+        match opening.await {
+            Ok(upstream) => {
                 let _ = ready_tx.send(true);
                 wake.notify_one();
-                bridge(stream, up_rx, down_tx, wake).await;
+                match upstream {
+                    Upstream::Vpn(stream) => bridge(stream, up_rx, down_tx, wake).await,
+                    Upstream::Tcp(tcp) => bridge_tcp(tcp, up_rx, down_tx, wake).await,
+                }
             }
-            Err(e) => {
-                tracing::info!("{host}:{port}: {e}");
+            Err(_) => {
                 let _ = ready_tx.send(false);
                 wake.notify_one();
             }
@@ -422,7 +530,7 @@ fn start(conn: &mut Conn, connector: &Connector, dns: &FakeDns, wake: Arc<Notify
     });
 }
 
-/// Moves data between the stack's channels and the VPN connection.
+/// Moves data between the stack's channels and a VPN connection.
 async fn bridge(
     stream: Stream,
     mut up: mpsc::Receiver<Bytes>,
@@ -454,6 +562,46 @@ async fn bridge(
                     None => break,
                 },
                 // The program's connection is gone.
+                _ = down.closed() => break,
+            }
+        }
+        drop(down);
+        wake.notify_one();
+    };
+    tokio::join!(upload, download);
+}
+
+/// Moves data between the stack's channels and an ordinary TCP connection.
+async fn bridge_tcp(
+    tcp: TcpStream,
+    mut up: mpsc::Receiver<Bytes>,
+    down: mpsc::Sender<Bytes>,
+    wake: Arc<Notify>,
+) {
+    let (mut reader, mut writer) = tcp.into_split();
+    let upload = async {
+        while let Some(data) = up.recv().await {
+            wake.notify_one();
+            if writer.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+        let _ = writer.shutdown().await;
+    };
+    let download = async {
+        let mut buf = BytesMut::with_capacity(CHUNK);
+        loop {
+            buf.reserve(CHUNK);
+            tokio::select! {
+                read = reader.read_buf(&mut buf) => match read {
+                    Ok(n) if n > 0 => {
+                        if down.send(buf.split().freeze()).await.is_err() {
+                            break;
+                        }
+                        wake.notify_one();
+                    }
+                    _ => break,
+                },
                 _ = down.closed() => break,
             }
         }

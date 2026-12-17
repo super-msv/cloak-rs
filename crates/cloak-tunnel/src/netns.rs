@@ -210,19 +210,7 @@ fn reown(dir: &Path) -> io::Result<()> {
 }
 
 fn create_tun() -> io::Result<OwnedFd> {
-    let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::other(format!(
-            "opening /dev/net/tun: {}",
-            io::Error::last_os_error()
-        )));
-    }
-    // SAFETY: just opened.
-    let tun = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut req = ifreq(TUN_NAME);
-    req.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
-    ioctl(tun.as_raw_fd(), libc::TUNSETIFF as _, &mut req, "TUNSETIFF")?;
-    Ok(tun)
+    cloak_netstack::tun::open(TUN_NAME)
 }
 
 fn configure_network() -> io::Result<()> {

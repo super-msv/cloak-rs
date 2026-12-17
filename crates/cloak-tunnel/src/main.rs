@@ -6,9 +6,7 @@
 //! - `connect <host> <port>`: one connection on stdin/stdout, for SSH's
 //!   `ProxyCommand`.
 
-mod dns;
 mod netns;
-mod stack;
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
@@ -19,6 +17,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
+use cloak_policy::Filter;
+use cloak_policy::cli::BlockArgs;
 use cloak_reqwest::cli::VpnArgs;
 use cloak_reqwest::{Connector, SocksAuth};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -55,9 +55,22 @@ enum Command {
         #[command(flatten)]
         vpn: VpnArgs,
 
+        #[command(flatten)]
+        block: BlockArgs,
+
+        /// Connect to these hosts directly instead of through the VPN (with
+        /// their subdomains; `*` wildcards work). They see your real address.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            env = "CLOAK_DIRECT_HOST",
+            help_heading = "Routing"
+        )]
+        direct_host: Vec<String>,
+
         /// The program and its arguments (put them after `--`).
         #[arg(
-            required_unless_present = "list_endpoints",
+            required_unless_present_any = ["list_endpoints", "list_blocklists"],
             trailing_var_arg = true,
             allow_hyphen_values = true,
             value_name = "COMMAND"
@@ -191,11 +204,33 @@ async fn connector(vpn: &VpnArgs) -> Result<Option<Connector>, String> {
 
 async fn run(command: Command) -> Result<ExitCode, String> {
     match command {
-        Command::Run { vpn, command } => {
+        Command::Run {
+            vpn,
+            block,
+            direct_host,
+            command,
+        } => {
+            if block.list_blocklists {
+                print!("{}", cloak_policy::blocklist::describe());
+                return Ok(ExitCode::SUCCESS);
+            }
             let Some(connector) = connector(&vpn).await? else {
                 return Ok(ExitCode::SUCCESS);
             };
-            run_program(connector, &command).await
+            let filter = if block.enabled() {
+                Some(load_filter(&connector, &block).await?)
+            } else {
+                None
+            };
+            let policy = Policy {
+                connector,
+                filter,
+                direct: direct_host
+                    .iter()
+                    .map(|p| cloak_policy::rules::normalize_pattern(p))
+                    .collect(),
+            };
+            run_program(policy, &command).await
         }
         Command::Socks { vpn, listen, auth } => {
             let Some(connector) = connector(&vpn).await? else {
@@ -242,7 +277,29 @@ async fn run(command: Command) -> Result<ExitCode, String> {
     }
 }
 
-async fn run_program(connector: Connector, command: &[OsString]) -> Result<ExitCode, String> {
+/// Downloads (through the VPN) or reads from the cache the blocklists asked for.
+async fn load_filter(connector: &Connector, block: &BlockArgs) -> Result<Filter, String> {
+    let lists = cloak_policy::blocklist::resolve(&block.block)?;
+    let client = connector.client().await.map_err(|e| e.to_string())?;
+    let loaded =
+        cloak_policy::blocklist::load(&lists, &cloak_policy::Cache::user_default(), Some(&client))
+            .await;
+    for warning in &loaded.warnings {
+        eprintln!("cloak-tunnel: warning: {warning}");
+    }
+    tracing::info!(
+        "blocking {} domains from {} lists",
+        loaded.blocklist.len(),
+        lists.len()
+    );
+    Ok(Filter::new(
+        std::sync::Arc::new(loaded.blocklist),
+        &block.allow_host,
+        &block.block_host,
+    ))
+}
+
+async fn run_program(policy: Policy, command: &[OsString]) -> Result<ExitCode, String> {
     let started = std::time::Instant::now();
     let (mut child, tun, _resolv) = netns::spawn(command).map_err(|e| e.to_string())?;
     let (exited_tx, exited_rx) = tokio::sync::oneshot::channel();
@@ -263,7 +320,12 @@ async fn run_program(connector: Connector, command: &[OsString]) -> Result<ExitC
         let status = exited_rx.await;
         let _ = status_tx.send(status);
     };
-    let stats = stack::run(connector, tun, stop)
+    let config = cloak_netstack::Config {
+        gateway: netns::GATEWAY,
+        prefix: 24,
+        mtu: netns::MTU,
+    };
+    let stats = cloak_netstack::run(std::sync::Arc::new(policy), config, tun, stop)
         .await
         .map_err(|e| format!("tunnel: {e}"))?;
 
@@ -276,7 +338,11 @@ async fn run_program(connector: Connector, command: &[OsString]) -> Result<ExitC
     // A program that quits at once without touching the network, successfully,
     // has probably handed its work to a copy of itself running outside the
     // tunnel (browsers, editors and chat apps do this).
-    if status.success() && started.elapsed() < Duration::from_secs(5) && stats.connections == 0 {
+    if status.success()
+        && started.elapsed() < Duration::from_secs(5)
+        && stats.connections == 0
+        && stats.dns_queries == 0
+    {
         let name = command
             .first()
             .map(|c| c.to_string_lossy().into_owned())
@@ -330,6 +396,55 @@ async fn relay_stdio(stream: cloak_reqwest::Stream) -> io::Result<()> {
         result = &mut upload => {
             result?;
             download.await
+        }
+    }
+}
+
+/// Sends connections through the VPN pool, except blocked and direct hosts.
+struct Policy {
+    connector: Connector,
+    filter: Option<Filter>,
+    direct: Vec<String>,
+}
+
+impl cloak_netstack::Handler for Policy {
+    fn connect(
+        &self,
+        flow: cloak_netstack::Flow,
+    ) -> cloak_netstack::BoxFuture<io::Result<cloak_netstack::Upstream>> {
+        let connector = self.connector.clone();
+        let (host, port) = (flow.target(), flow.dst.port());
+        let direct = flow.host.as_deref().is_some_and(|h| {
+            self.direct
+                .iter()
+                .any(|p| cloak_policy::host_matches(p, &h.to_ascii_lowercase()))
+        });
+        Box::pin(async move {
+            let result = if direct {
+                tracing::info!("{host}:{port} direct");
+                tokio::net::TcpStream::connect((host.as_str(), port))
+                    .await
+                    .map(cloak_netstack::Upstream::Tcp)
+            } else {
+                connector
+                    .connect(&host, port)
+                    .await
+                    .map(cloak_netstack::Upstream::Vpn)
+            };
+            if let Err(e) = &result {
+                tracing::info!("{host}:{port}: {e}");
+            }
+            result
+        })
+    }
+
+    fn dns(&self, name: &str) -> cloak_netstack::DnsVerdict {
+        match self.filter.as_ref().and_then(|f| f.check(name)) {
+            Some(list) => {
+                tracing::info!("blocked {name} ({list})");
+                cloak_netstack::DnsVerdict::Block
+            }
+            None => cloak_netstack::DnsVerdict::Answer,
         }
     }
 }
