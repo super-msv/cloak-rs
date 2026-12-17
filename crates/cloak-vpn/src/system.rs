@@ -25,6 +25,10 @@ pub struct State {
     pub dns: String,
     /// The original value of net.ipv4.conf.all.src_valid_mark.
     pub src_valid_mark: Option<String>,
+    /// Where cloak's resolv.conf is mounted: /etc/resolv.conf, or the file
+    /// it links to (a bind mount lands on a symlink's target).
+    #[serde(default)]
+    pub resolv_target: Option<String>,
 }
 
 pub fn state_path(runtime_dir: &Path) -> PathBuf {
@@ -179,6 +183,21 @@ pub fn up(config: &Config) -> io::Result<State> {
         src_valid_mark: std::fs::read_to_string("/proc/sys/net/ipv4/conf/all/src_valid_mark")
             .ok()
             .map(|s| s.trim().to_string()),
+        resolv_target: if dns == "resolv.conf" {
+            let target = std::fs::canonicalize("/etc/resolv.conf").map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "/etc/resolv.conf: {e} (if it links to a resolver that isn't running, \
+                         set dns.mode = \"none\" and point DNS at {} yourself)",
+                        net.gateway()
+                    ),
+                )
+            })?;
+            Some(target.to_string_lossy().into_owned())
+        } else {
+            None
+        },
     };
     std::fs::create_dir_all(&net.runtime_dir)?;
     std::fs::write(
@@ -261,10 +280,8 @@ fn apply(config: &Config, state: &State) -> io::Result<()> {
                     "# cloak-vpn is up; `cloak-vpn down` restores the original\nnameserver {gateway}\noptions edns0\n"
                 ),
             )?;
-            run(
-                "mount",
-                &["--bind", &ours.to_string_lossy(), "/etc/resolv.conf"],
-            )?;
+            let target = state.resolv_target.as_deref().unwrap_or("/etc/resolv.conf");
+            run("mount", &["--bind", &ours.to_string_lossy(), target])?;
         }
         _ => {}
     }
@@ -284,8 +301,9 @@ pub fn down(state: &State, runtime_dir: &Path) -> Vec<String> {
         "resolved" => attempt(run("resolvectl", &["revert", &state.interface])),
         "resolv.conf" => {
             // Several mounts may have stacked up after crashes.
-            while is_mounted("/etc/resolv.conf") {
-                if let Err(e) = run("umount", &["/etc/resolv.conf"]) {
+            let target = state.resolv_target.as_deref().unwrap_or("/etc/resolv.conf");
+            while is_mounted(target) {
+                if let Err(e) = run("umount", &[target]) {
                     attempt(Err(e));
                     break;
                 }
