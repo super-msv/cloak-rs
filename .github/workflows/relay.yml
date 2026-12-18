@@ -65,3 +65,8 @@ jobs:
             echo "::error title=wrangler deploy::${msg}"
             exit 1
           fi
+          # A secret salt for the per-client limits' hashes of addresses,
+          # made once (a new one only resets the daily budgets). Never printed.
+          if ! npx --yes wrangler@4 secret list 2>/dev/null | grep -q '"CLIENT_SALT"'; then
+            openssl rand -hex 32 | npx --yes wrangler@4 secret put CLIENT_SALT >/dev/null
+          fi

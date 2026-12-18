@@ -54,7 +54,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         return Response::error("this is a WebSocket endpoint", 426);
     }
     let ip = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
-    let client = limit::client_key(&ip);
+    // Set at deploy (`CLIENT_SALT`, see relay.yml); empty without it.
+    let salt = env
+        .secret("CLIENT_SALT")
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let client = limit::client_key(&ip, &salt);
     if !limit::open(&env, &client).await? {
         return Response::error(
             "too many connections from your address; try again in a minute",

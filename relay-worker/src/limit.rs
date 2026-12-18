@@ -51,7 +51,9 @@ pub fn hash(domain: &str, data: &[u8]) -> String {
 
 /// The key for a client at address `ip` (from `CF-Connecting-IP`): a hash
 /// of the address, or of its /64 for IPv6, which is usually one user's.
-pub fn client_key(ip: &str) -> String {
+/// With the relay's secret `salt`: there are few enough IPv4 addresses to
+/// try them all, so an unsalted hash would hide nothing.
+pub fn client_key(ip: &str, salt: &str) -> String {
     let ip = ip.trim();
     let addr = match ip.parse::<IpAddr>() {
         Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
@@ -64,7 +66,10 @@ pub fn client_key(ip: &str) -> String {
         Ok(IpAddr::V4(v4)) => v4.to_string(),
         Err(_) => ip.to_string(),
     };
-    hash("cloak relay client v1", addr.as_bytes())
+    hash(
+        "cloak relay client v1",
+        format!("{salt}\n{addr}").as_bytes(),
+    )
 }
 
 fn now() -> i64 {
@@ -187,11 +192,15 @@ mod tests {
 
     #[test]
     fn client_keys() {
-        let a = client_key("2001:db8:1:2:3:4:5:6");
-        assert_eq!(a, client_key("2001:db8:1:2:ffff::1"));
-        assert_ne!(a, client_key("2001:db8:1:3::1"));
-        assert_eq!(client_key("192.0.2.1"), client_key("::ffff:192.0.2.1"));
-        assert_ne!(client_key("192.0.2.1"), client_key("192.0.2.2"));
+        let a = client_key("2001:db8:1:2:3:4:5:6", "s");
+        assert_eq!(a, client_key("2001:db8:1:2:ffff::1", "s"));
+        assert_ne!(a, client_key("2001:db8:1:3::1", "s"));
+        assert_eq!(
+            client_key("192.0.2.1", "s"),
+            client_key("::ffff:192.0.2.1", "s")
+        );
+        assert_ne!(client_key("192.0.2.1", "s"), client_key("192.0.2.2", "s"));
+        assert_ne!(client_key("192.0.2.1", "s"), client_key("192.0.2.1", "t"));
         assert_eq!(a.len(), 64);
         assert!(!a.contains("2001"));
     }
