@@ -665,6 +665,48 @@ mod mailbox {
     }
 
     #[tokio::test]
+    async fn forward_secret_once_prekeys_are_left() {
+        let (link, tap) = relay().await;
+        let (da, ds) = (dir("fs-alex"), dir("fs-sam"));
+        let alex = Identity::load_or_create(&da).unwrap();
+        let sam = Identity::load_or_create(&ds).unwrap();
+        let sam_contact = Contact {
+            name: "sam".into(),
+            key: *sam.public(),
+        };
+        let alex_contact = Contact {
+            name: "alex".into(),
+            key: *alex.public(),
+        };
+        let mut memory = |_: &mailbox::Header| Ok(Choice::Memory(1 << 20));
+        let mut send_and_read = async |text: &str| {
+            mailbox::leave(
+                &link,
+                &alex,
+                &sam_contact,
+                Content::Message(text),
+                &mut |_, _| {},
+            )
+            .await
+            .unwrap();
+            let got =
+                mailbox::collect(&link, &sam, &alex_contact, &ds, &mut memory, &mut |_, _| {})
+                    .await
+                    .unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].data.as_deref(), Some(text.as_bytes()));
+            got[0].forward_secret
+        };
+        // Before sam has left any prekeys: the long-term key alone.
+        assert!(!send_and_read("SECRET one").await);
+        // That collect left them (as pairing does): from now on, forward
+        // secret.
+        assert!(send_and_read("SECRET two").await);
+        assert!(send_and_read("SECRET three").await);
+        assert!(!tap.lock().unwrap().windows(6).any(|w| w == b"SECRET"));
+    }
+
+    #[tokio::test]
     async fn too_big() {
         let (link, _) = relay().await;
         let (alex, sam_contact, _, _) = two();

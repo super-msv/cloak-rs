@@ -6,10 +6,14 @@
 //!   the two of them can find it, and the name says nothing about who they
 //!   are. The name changes every UTC day ([`EPOCH`]): senders leave items
 //!   in today's, and readers check every day's the relay may still keep.
-//! - Each item is a one-way Noise `K` handshake message from the sender's
-//!   key to the recipient's (which authenticates the sender, and only the
+//! - Each item is a one-way Noise handshake message from the sender's key
+//!   to the recipient's (which authenticates the sender, and only the
 //!   recipient can read), carrying a [`Header`], then encrypted chunks and
-//!   a SHA-256 checksum of the content, as in a live transfer.
+//!   a SHA-256 checksum of the content, as in a live transfer. When the
+//!   recipient has left prekeys for the sender, it's `Kpsk0`, with a PSK
+//!   from one of them, an X25519 key of the sender's own and ML-KEM-768:
+//!   forward secret and post-quantum. When they haven't, it's `K` to their
+//!   long-term key alone, which is neither.
 //! - Best effort: a full mailbox, or a relay out of room, drops the oldest
 //!   items first (see [`relay`]).
 //! - The relay keeps items for [`relay::KEEP`]; the recipient deletes each
@@ -19,8 +23,9 @@
 //!   (in the encrypted header), so the recipient can tell when the relay
 //!   dropped or held some back ([`missing`]).
 //!
-//! Unlike a live transfer, an item has no forward secrecy: whoever later
-//! gets the recipient's private key (and kept the ciphertext) can read it.
+//! An item's first chunk starts with a byte saying which: [`LONG_TERM`] or
+//! [`PREKEY`] (followed by the prekey's ID, the sender's fresh X25519 key
+//! and the ML-KEM ciphertext), all of it in the Noise prologue.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -40,7 +45,12 @@ use crate::session::{FRAME_MAX, Kind};
 use crate::transfer::{self, Offer, Progress, Sink, Source, Target, What};
 
 const ONE_WAY: &str = "Noise_K_25519_ChaChaPoly_SHA256";
-const PROLOGUE: &[u8] = b"cloak-send mailbox v1";
+const ONE_WAY_PSK: &str = "Noise_Kpsk0_25519_ChaChaPoly_SHA256";
+const PROLOGUE: &[u8] = b"cloak-send mailbox v2";
+/// An item to the recipient's long-term key alone: no forward secrecy.
+const LONG_TERM: u8 = 1;
+/// An item to one of the recipient's prekeys (and their long-term key).
+const PREKEY: u8 = 2;
 /// A Noise message, at most.
 const NOISE_MAX: usize = 65_535;
 /// Room for the header, Noise's overhead and the checksum in an item.
@@ -434,20 +444,40 @@ async fn put(
         pad: String::new(),
     };
     let total = header.offer.size;
-    let mut noise = snow::Builder::new(ONE_WAY.parse().expect("valid Noise name"))
-        .local_private_key(me.secret())
-        .and_then(|b| b.remote_public_key(&to.key))
-        .and_then(|b| b.prologue(PROLOGUE))
-        .and_then(|b| b.build_initiator())
-        .map_err(noise_error)?;
-    let mut out = vec![0u8; NOISE_MAX];
     let header_json = header.to_padded_json();
     if header_json.len() > 4352 {
         return Err("the name is too long".into());
     }
+    let prekey = crate::prekey::take(link, me, to).await?;
+    let sealed = prekey
+        .as_ref()
+        .and_then(|p| crate::prekey::to_prekey(me, &to.key, p));
+    let mut first = Vec::with_capacity(NOISE_MAX);
+    let builder = match &sealed {
+        Some((prefix, psk)) => {
+            first.push(PREKEY);
+            first.extend_from_slice(prefix);
+            snow::Builder::new(ONE_WAY_PSK.parse().expect("valid Noise name"))
+                .psk(0, psk)
+                .map_err(noise_error)?
+        }
+        None => {
+            first.push(LONG_TERM);
+            snow::Builder::new(ONE_WAY.parse().expect("valid Noise name"))
+        }
+    };
+    let prologue = [PROLOGUE, &first].concat();
+    let mut noise = builder
+        .local_private_key(me.secret())
+        .and_then(|b| b.remote_public_key(&to.key))
+        .and_then(|b| b.prologue(&prologue))
+        .and_then(|b| b.build_initiator())
+        .map_err(noise_error)?;
+    let mut out = vec![0u8; NOISE_MAX];
     let n = noise
         .write_message(&header_json, &mut out)
         .map_err(noise_error)?;
+    first.extend_from_slice(&out[..n]);
     let mut noise = noise.into_transport_mode().map_err(noise_error)?;
 
     let item: [u8; 16] = rand::random();
@@ -455,7 +485,7 @@ async fn put(
     let name = mailbox_id(me, &to.key, me.public(), &to.key, epoch(at));
     let mut mailbox = Mailbox::open(link, &name).await?;
     mailbox.call("put", &item_hex).await?;
-    mailbox.chunk(&item, &out[..n]).await?;
+    mailbox.chunk(&item, &first).await?;
 
     let mut plain = vec![0u8; FRAME_MAX + 1];
     let mut hash = Sha256::new();
@@ -522,13 +552,27 @@ impl RawBox {
     /// Leaves an item made of `chunks`; its ID.
     pub(crate) async fn put(&mut self, chunks: &[Vec<u8>]) -> Result<String, String> {
         let item: [u8; 16] = rand::random();
+        self.put_as(item, chunks).await?;
+        Ok(hex(&item))
+    }
+
+    /// Leaves an item made of `chunks`, with this ID.
+    pub(crate) async fn put_as(
+        &mut self,
+        item: [u8; 16],
+        chunks: &[Vec<u8>],
+    ) -> Result<(), String> {
         let item_hex = hex(&item);
         self.0.call("put", &item_hex).await?;
         for c in chunks {
             self.0.chunk(&item, c).await?;
         }
         self.0.call("end", &item_hex).await?;
-        Ok(item_hex)
+        Ok(())
+    }
+
+    pub(crate) async fn delete(&mut self, item: &str) -> Result<(), String> {
+        self.0.call("delete", item).await.map(|_| ())
     }
 
     /// The complete items' IDs, oldest first.
@@ -679,6 +723,9 @@ pub struct Collected {
     pub saved: Option<Target>,
     /// Its content ([`Choice::Memory`]).
     pub data: Option<Vec<u8>>,
+    /// Sent to one of your prekeys: forward secret, and post-quantum.
+    /// False when it was to your long-term key alone.
+    pub forward_secret: bool,
 }
 
 /// What this side has already collected, kept in `seen.json`: item IDs,
@@ -841,6 +888,19 @@ pub async fn collect(
     collect_at(link, me, from, dir, choose, progress, now()).await
 }
 
+/// Leaves prekeys for `them` on the relay now, so that what they leave you
+/// is forward secret (see [`Collected::forward_secret`]) from the start.
+/// [`collect`] keeps them topped up; this is for right after pairing.
+/// `dir` is the contacts folder, where their secrets are kept.
+pub async fn publish_prekeys(
+    link: &Link,
+    me: &Identity,
+    them: &Contact,
+    dir: &Path,
+) -> Result<(), String> {
+    crate::prekey::refresh(link, me, them, dir).await
+}
+
 /// Collects as if at time `at`: every day's mailbox that may still hold
 /// something, in a random order, except those done with.
 async fn collect_at(
@@ -852,6 +912,10 @@ async fn collect_at(
     progress: Progress<'_>,
     at: u64,
 ) -> Result<Vec<Collected>, String> {
+    // Your prekeys for them, kept up to date as you collect.
+    if let Err(e) = crate::prekey::refresh(link, me, from, dir).await {
+        tracing::warn!("prekeys for {}: {e}", from.name);
+    }
     let mut seen = Seen::load(dir);
     let mut boxes: Vec<(u64, String)> = days(at)
         .map(|day| {
@@ -868,6 +932,7 @@ async fn collect_at(
             me,
             from,
             &id,
+            dir,
             &mut seen,
             choose,
             progress,
@@ -897,6 +962,7 @@ async fn collect_box(
     me: &Identity,
     from: &Contact,
     id: &str,
+    dir: &Path,
     seen: &mut Seen,
     choose: &mut (dyn FnMut(&Header) -> Result<Choice, String> + Send),
     progress: Progress<'_>,
@@ -913,7 +979,19 @@ async fn collect_box(
         if linked && seen.has(&had(&item.id)) {
             continue;
         }
-        match fetch(&mut mailbox, me, from, &item.id, seen, choose, progress).await? {
+        let (fetched, one_time) = fetch(
+            &mut mailbox,
+            me,
+            from,
+            &item.id,
+            dir,
+            seen,
+            choose,
+            progress,
+        )
+        .await?;
+        let gone = !matches!(fetched, Fetched::Leave);
+        match fetched {
             Fetched::Got(c) => {
                 seen.add(&c.header.id)?;
                 if linked {
@@ -929,6 +1007,11 @@ async fn collect_box(
             }
             Fetched::Leave => all = false,
         }
+        // Read for good: the prekey it was sent to goes, so it can't be
+        // read again, not even with your long-term key.
+        if let (Some(id), true) = (one_time, gone) {
+            crate::prekey::used(dir, &from.key, &id)?;
+        }
     }
     mailbox.close().await;
     Ok(all)
@@ -943,45 +1026,168 @@ enum Fetched {
     Leave,
 }
 
+/// An item's first chunk, opened.
+pub(crate) enum First {
+    Read {
+        noise: Box<snow::HandshakeState>,
+        header: Header,
+        /// Sent to a prekey.
+        prekey: bool,
+        /// The one-time prekey it used, to forget once the item is gone.
+        one_time: Option<String>,
+    },
+    /// Sent to a prekey this device doesn't have: one it deleted already,
+    /// or another linked device's.
+    Unknown,
+    /// Not from them, or damaged.
+    Bad,
+}
+
+/// Opens the first chunk of an item from `from`, with the prekeys kept in
+/// `dir`.
+pub(crate) fn open_first(
+    me: &Identity,
+    from: &Contact,
+    dir: &Path,
+    chunk: &[u8],
+) -> Result<First, String> {
+    use crate::prekey::{Found, PREFIX};
+    let read = |opened: Option<(Box<snow::HandshakeState>, Header)>, prekey, one_time| match opened
+    {
+        Some((noise, header)) => First::Read {
+            noise,
+            header,
+            prekey,
+            one_time,
+        },
+        None => First::Bad,
+    };
+    match chunk.first() {
+        Some(&LONG_TERM) => {
+            let b = snow::Builder::new(ONE_WAY.parse().expect("valid Noise name"));
+            Ok(read(open_with(b, me, from, chunk, 0), false, None))
+        }
+        Some(&PREKEY) if chunk.len() > 1 + PREFIX => {
+            let prefix = &chunk[1..1 + PREFIX];
+            match crate::prekey::from_prekey(dir, me, &from.key, prefix)? {
+                Found::Key(psk, one_time) => {
+                    let b = snow::Builder::new(ONE_WAY_PSK.parse().expect("valid Noise name"))
+                        .psk(0, &psk)
+                        .map_err(noise_error)?;
+                    Ok(read(open_with(b, me, from, chunk, PREFIX), true, one_time))
+                }
+                Found::Unknown => Ok(First::Unknown),
+            }
+        }
+        _ => Ok(First::Bad),
+    }
+}
+
+/// Reads the Noise message after the mode byte and a prefix of
+/// `prefix_len` bytes: the handshake state and the header.
+fn open_with(
+    builder: snow::Builder<'_>,
+    me: &Identity,
+    from: &Contact,
+    chunk: &[u8],
+    prefix_len: usize,
+) -> Option<(Box<snow::HandshakeState>, Header)> {
+    let (head, message) = chunk.split_at(1 + prefix_len);
+    let prologue = [PROLOGUE, head].concat();
+    let mut noise = builder
+        .local_private_key(me.secret())
+        .and_then(|b| b.remote_public_key(&from.key))
+        .and_then(|b| b.prologue(&prologue))
+        .and_then(|b| b.build_responder())
+        .ok()?;
+    let mut plain = vec![0u8; NOISE_MAX];
+    let n = noise.read_message(message, &mut plain).ok()?;
+    let header = serde_json::from_slice::<Header>(&plain[..n]).ok()?;
+    Some((Box::new(noise), header))
+}
+
+/// Reads to the end of the item being fetched, so the next command
+/// starts afresh.
+async fn drain(mailbox: &mut Mailbox) -> Result<(), String> {
+    while mailbox.next_chunk().await?.is_some() {}
+    Ok(())
+}
+
+/// Fetches an item; and the one-time prekey it was sent to, if read.
+#[allow(clippy::too_many_arguments)]
 async fn fetch(
     mailbox: &mut Mailbox,
     me: &Identity,
     from: &Contact,
     item: &str,
+    dir: &Path,
+    seen: &mut Seen,
+    choose: &mut (dyn FnMut(&Header) -> Result<Choice, String> + Send),
+    progress: Progress<'_>,
+) -> Result<(Fetched, Option<String>), String> {
+    mailbox.command("get", item).await?;
+    let Some(first) = mailbox.next_chunk().await? else {
+        return Ok((Fetched::Drop, None));
+    };
+    let opened = match open_first(me, from, dir, &first) {
+        Ok(o) => o,
+        Err(e) => {
+            drain(mailbox).await?;
+            return Err(e);
+        }
+    };
+    match opened {
+        First::Read {
+            noise,
+            header,
+            prekey,
+            one_time,
+        } => {
+            let fetched = fetch_rest(
+                mailbox, *noise, header, prekey, from, seen, choose, progress,
+            )
+            .await?;
+            Ok((fetched, one_time))
+        }
+        // Another device's to read: left for it.
+        First::Unknown if me.linked() => {
+            drain(mailbox).await?;
+            Ok((Fetched::Seen, None))
+        }
+        First::Unknown => {
+            tracing::warn!(
+                "an item from {} to a prekey no longer kept here: deleted",
+                from.name
+            );
+            drain(mailbox).await?;
+            Ok((Fetched::Drop, None))
+        }
+        First::Bad => {
+            // Not from them (only they and you can find this mailbox, so
+            // this would be the relay), or damaged.
+            tracing::warn!(
+                "an unreadable item in the mailbox from {}: deleted",
+                from.name
+            );
+            drain(mailbox).await?;
+            Ok((Fetched::Drop, None))
+        }
+    }
+}
+
+/// The rest of an item, once its header is read.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_rest(
+    mailbox: &mut Mailbox,
+    noise: snow::HandshakeState,
+    header: Header,
+    forward_secret: bool,
+    from: &Contact,
     seen: &mut Seen,
     choose: &mut (dyn FnMut(&Header) -> Result<Choice, String> + Send),
     progress: Progress<'_>,
 ) -> Result<Fetched, String> {
-    mailbox.command("get", item).await?;
-    let Some(first) = mailbox.next_chunk().await? else {
-        return Ok(Fetched::Drop);
-    };
-    // Reads to the end of the item, so the next command starts afresh.
-    async fn drain(mailbox: &mut Mailbox) -> Result<(), String> {
-        while mailbox.next_chunk().await?.is_some() {}
-        Ok(())
-    }
-    let mut noise = snow::Builder::new(ONE_WAY.parse().expect("valid Noise name"))
-        .local_private_key(me.secret())
-        .and_then(|b| b.remote_public_key(&from.key))
-        .and_then(|b| b.prologue(PROLOGUE))
-        .and_then(|b| b.build_responder())
-        .map_err(noise_error)?;
     let mut plain = vec![0u8; NOISE_MAX];
-    let header = noise
-        .read_message(&first, &mut plain)
-        .ok()
-        .and_then(|n| serde_json::from_slice::<Header>(&plain[..n]).ok());
-    let Some(header) = header else {
-        // Not from them (only they and you can find this mailbox, so this
-        // would be the relay), or damaged.
-        tracing::warn!(
-            "an unreadable item in the mailbox from {}: deleted",
-            from.name
-        );
-        drain(mailbox).await?;
-        return Ok(Fetched::Drop);
-    };
     let stale = header.at + relay::KEEP.as_secs() + 86_400 < now();
     if stale {
         drain(mailbox).await?;
@@ -1083,6 +1289,7 @@ async fn fetch(
             _ => None,
         },
         data,
+        forward_secret,
     })))
 }
 
@@ -1284,6 +1491,151 @@ mod tests {
         // A huge jump is counted, without remembering every number.
         again.note("c:x", &from, &h(1_000_000, "aa"));
         assert_eq!(again.take_missing("c:x"), 1_000_000 - 9);
+    }
+
+    /// The chunks of every item in today's mailbox from `me` to `to`, as
+    /// someone keeping a copy would have them.
+    async fn copies(link: &Link, me: &Identity, to: &Contact) -> Vec<Vec<Vec<u8>>> {
+        let id = mailbox_id(me, &to.key, me.public(), &to.key, epoch(now()));
+        let mut b = RawBox::open(link, &id).await.unwrap();
+        let mut out = Vec::new();
+        for item in b.list().await.unwrap() {
+            out.push(b.get(&item).await.unwrap());
+        }
+        b.close().await;
+        out
+    }
+
+    #[tokio::test]
+    async fn a_one_time_prekey_is_read_once() {
+        let link = relay().await;
+        let (alex, sam_c, ds, sam, alex_c) = two("fs");
+        let t = now();
+        // sam checks for mail once, which leaves prekeys for alex.
+        assert!(read(&link, &sam, &alex_c, &ds, t).await.is_empty());
+        assert_eq!(
+            crate::prekey::one_time_kept(&ds, &alex_c.key),
+            (crate::prekey::ONE_TIME, 1)
+        );
+        say(&link, &alex, &sam_c, "for sam only", t).await;
+        let copy = copies(&link, &alex, &sam_c).await.remove(0);
+        let opens = |d: &Path| match open_first(&sam, &alex_c, d, &copy[0]).unwrap() {
+            First::Read {
+                prekey, one_time, ..
+            } => {
+                assert!(prekey && one_time.is_some());
+                true
+            }
+            First::Unknown => false,
+            First::Bad => panic!("damaged"),
+        };
+        assert!(opens(&ds));
+        // The long-term key alone (sam on a device without the prekeys)
+        // can't read it.
+        assert!(!opens(&dir("fs-elsewhere")));
+        let got = collect_at(
+            &link,
+            &sam,
+            &alex_c,
+            &ds,
+            &mut |_| Ok(Choice::Memory(1 << 20)),
+            &mut |_, _| {},
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].forward_secret);
+        assert_eq!(got[0].data.as_deref(), Some(&b"for sam only"[..]));
+        // Once read, the prekey is gone: the copy can't be read any more,
+        // here either.
+        assert!(!opens(&ds));
+        let id = mailbox_id(&alex, &sam_c.key, alex.public(), &sam_c.key, epoch(t));
+        let mut b = RawBox::open(&link, &id).await.unwrap();
+        b.put(&copy).await.unwrap();
+        b.close().await;
+        assert!(read(&link, &sam, &alex_c, &ds, t).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_weekly_prekey_when_one_time_ones_run_out() {
+        let link = relay().await;
+        let (alex, sam_c, ds, sam, alex_c) = two("weekly");
+        let t = now();
+        read(&link, &sam, &alex_c, &ds, t).await;
+        let n = crate::prekey::ONE_TIME + 2;
+        for i in 0..n {
+            say(&link, &alex, &sam_c, &format!("{i}"), t).await;
+        }
+        let got = collect_at(
+            &link,
+            &sam,
+            &alex_c,
+            &ds,
+            &mut |_| Ok(Choice::Memory(1 << 20)),
+            &mut |_, _| {},
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), n);
+        assert!(got.iter().all(|c| c.forward_secret));
+        // Every one-time prekey used and forgotten; the weekly one kept.
+        assert_eq!(crate::prekey::one_time_kept(&ds, &alex_c.key), (0, 1));
+        // The next check tops them up.
+        read(&link, &sam, &alex_c, &ds, t).await;
+        assert_eq!(
+            crate::prekey::one_time_kept(&ds, &alex_c.key),
+            (crate::prekey::ONE_TIME, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_long_term_key_without_prekeys() {
+        let link = relay().await;
+        // sam has never checked for mail: no prekeys yet.
+        let (alex, sam_c, ds, sam, alex_c) = two("no-prekeys");
+        let t = now();
+        say(&link, &alex, &sam_c, "still arrives", t).await;
+        let got = collect_at(
+            &link,
+            &sam,
+            &alex_c,
+            &ds,
+            &mut |_| Ok(Choice::Memory(1 << 20)),
+            &mut |_, _| {},
+            t,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(!got[0].forward_secret);
+    }
+
+    /// Linked devices don't share prekeys: once linked, an identity takes
+    /// down the ones it left, and senders go back to the long-term key.
+    /// An item to a prekey only one device has is left for that one.
+    #[tokio::test]
+    async fn linked_devices_take_their_prekeys_down() {
+        let link = relay().await;
+        let (alex, sam_c, ds, sam, alex_c) = two("linked-prekeys");
+        let t = now();
+        read(&link, &sam, &alex_c, &ds, t).await;
+        // alex takes a few one-time prekeys, and uses one.
+        say(&link, &alex, &sam_c, "a", t).await;
+        // sam links a second device.
+        let sam1 = sam.as_linked();
+        let d2 = dir("linked-prekeys-2");
+        let sam2 = Identity::from_secret(*sam.secret(), true).in_dir(&d2);
+        // Not the second device's to read: left for the first.
+        assert!(read(&link, &sam2, &alex_c, &d2, t).await.is_empty());
+        assert_eq!(read(&link, &sam1, &alex_c, &ds, t).await, ["a"]);
+        // alex uses the two it kept, then finds none.
+        for text in ["b", "c", "d"] {
+            say(&link, &alex, &sam_c, text, t).await;
+        }
+        assert_eq!(read(&link, &sam1, &alex_c, &ds, t).await, ["b", "c", "d"]);
+        assert_eq!(read(&link, &sam2, &alex_c, &d2, t).await, ["d"]);
     }
 
     #[test]

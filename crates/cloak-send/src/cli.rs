@@ -1249,11 +1249,16 @@ async fn pair(code: &str, name: Option<String>, args: &LinkArgs) -> Result<(), S
         None => ask_name()?,
     };
     let mut list = Contacts::load(&store()?).map_err(|e| e.to_string())?;
-    list.add(Contact {
+    let contact = Contact {
         name: name.clone(),
         key,
-    });
+    };
+    list.add(contact.clone());
     list.save().map_err(|e| e.to_string())?;
+    // So what they leave you is forward secret from the first item.
+    if let Err(e) = mailbox::publish_prekeys(&link, &me, &contact, &store()?).await {
+        tracing::warn!("leaving prekeys for {name}: {e}");
+    }
     eprintln!("Saved as {name}. Now: `cloak send --to {name} FILE`, `cloak chat {name}`.");
     Ok(())
 }

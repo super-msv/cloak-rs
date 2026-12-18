@@ -23,7 +23,8 @@
 //! ```
 //!
 //! How it's built (all standard parts): SPAKE2 turns the code into a
-//! key, a Noise `NNpsk0` handshake on that key encrypts the session; see
+//! key, a Noise `NNpsk0` handshake on that key encrypts the session, and
+//! an ML-KEM-768 exchange inside it adds post-quantum keys; see
 //! [`session`]. The relay protocol is in [`relay`].
 
 pub mod chat;
@@ -33,6 +34,8 @@ pub mod group;
 pub mod mailbox;
 pub mod net;
 pub mod pad;
+mod pq;
+mod prekey;
 pub mod reaction;
 pub mod relay;
 pub mod seal;

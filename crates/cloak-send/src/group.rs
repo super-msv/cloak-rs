@@ -18,6 +18,11 @@
 //!   encryption says who sent them. Members read items without deleting
 //!   them; the relay expires them after 7 days (and drops the oldest when
 //!   the mailbox fills: like all mailboxes, it's best effort).
+//! - **Forward secrecy** only from one epoch to the next: members keep an
+//!   epoch's keys while it's read (until 8 days after it ends), so whoever
+//!   gets them meanwhile reads all of that epoch's items. The keys travel
+//!   in one-to-one items, which are forward secret and post-quantum when
+//!   the recipient has prekeys (see [`crate::mailbox`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

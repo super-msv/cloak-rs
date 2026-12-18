@@ -3,10 +3,12 @@
 Status: built: codes, files, folders, streams, chat, relays
 (`crates/cloak-send`, the hosted relay in `relay-worker/`), contacts
 (`cloak pair`; a channel from the two contacts' shared secret, Noise `KK`),
-offline delivery through mailboxes on the relay (Noise `K`), groups, linked
-devices, `cloak seal`/`open`, `cloak share`, Python bindings and the desktop
-app. Not yet: forward secrecy for mailbox items and groups (see "What each
-party learns").
+post-quantum keys (ML-KEM-768) in every live session, offline delivery
+through mailboxes on the relay (prekeys: forward secret and post-quantum,
+with the long-term key alone as the fallback), groups, linked devices,
+`cloak seal`/`open`, `cloak share`, Python bindings and the desktop app.
+Not yet: prekeys for linked devices, forward secrecy within a group's
+epoch (see "What's protected, and what isn't").
 
 ## What it feels like
 
@@ -59,7 +61,14 @@ $ cloak message bob "hi"       # left in Bob's mailbox if he's offline
    a Noise `NNpsk0` handshake (the `snow` crate; Noise is the framework WireGuard
    is built on). That adds fresh keys for this transfer, so the transfer stays
    private even if the code leaks afterwards.
-4. **The file.** First a header (name, size, type), which the receiver accepts or
+4. **Post-quantum.** Inside that channel, the side that opened it sends a
+   fresh ML-KEM-768 public key (the `ml-kem` crate from RustCrypto, FIPS
+   203), the other a ciphertext for it, and both rekey each direction with
+   HKDF-SHA256 (salt: the Noise handshake hash, input: the ML-KEM secret),
+   then the second side sends a confirmation under the new keys. Someone
+   who records the session now and breaks X25519 later (a quantum
+   computer) still can't read it; a side without this step is refused.
+5. **The file.** First a header (name, size, type), which the receiver accepts or
    refuses, then the content in encrypted chunks, then a SHA-256 checksum of the
    whole file, which the receiver checks.
 
@@ -69,7 +78,7 @@ code's), and both sides show a safety number, a hash of both keys, to compare
 once to rule out anyone in the middle. Later, the two meet on a relay channel
 derived from their shared secret, new every UTC day (see below), and a
 Noise `KK` handshake proves each side holds the private key the other saved;
-the lower key initiates. Within 10 minutes of midnight each side also looks
+the lower key initiates, and the ML-KEM step above follows. Within 10 minutes of midnight each side also looks
 on the neighbouring day's channel, and a side waiting across midnight moves
 to the new day's.
 
@@ -77,9 +86,10 @@ to the new day's.
 contacts' keys, with both keys, is the input of an HKDF-SHA256 (salt
 `cloak-send pair v1`); each name is its own expansion: `"cloak-send
 channel" ‖ day` for the channel, `"cloak-send mailbox" ‖ from ‖ to ‖ day`
-for a mailbox, `day` being Unix time / 86,400 as 8 bytes. The raw
-Diffie-Hellman output serves nothing else. Noise (`KK`, `K`) and age use
-the same X25519 key, each with its own Diffie-Hellman and key derivation.
+for a mailbox, `day` being Unix time / 86,400 as 8 bytes, and the prekey
+boxes' names and sealing key (below). The raw Diffie-Hellman output serves
+nothing else. Noise (`KK`, `K`, `Kpsk0`) and age use the same X25519 key,
+each with its own Diffie-Hellman and key derivation.
 
 **Offline delivery.** When a contact isn't waiting, `cloak send --to` and
 `cloak message` leave an item in their mailbox on the relay:
@@ -93,11 +103,52 @@ the same X25519 key, each with its own Diffie-Hellman and key derivation.
   left for later), is marked done in `seen.json` and not opened again.
   Watchers watch today's and move to the next day's a random few minutes
   after midnight.
-- An item is a one-way Noise `K` handshake message from the sender's static
+- An item is a one-way Noise handshake message from the sender's static
   key to the recipient's, carrying a header (a random ID, the time, what it
   is, and a number, below), followed by encrypted chunks and a SHA-256
   checksum, as in a live transfer. It authenticates the sender, and only the
-  recipient can read it.
+  recipient can read it. Its first byte says which kind: to one of the
+  recipient's prekeys (below), Noise `Kpsk0`, or, when they have none, to
+  their long-term key alone, Noise `K`.
+- Prekeys (`prekey.rs`), after Signal's X3DH and PQXDH, simplified for a
+  relay of plain mailboxes. Each person leaves, for each contact, prekeys
+  in a box only the two of them can find: HKDF of their shared secret,
+  expanded with "cloak-send prekeys" ‖ owner ‖ reader ‖ week (Unix time /
+  604,800), so a new name every week. A prekey is an X25519 key and an
+  ML-KEM-768 key, both random, with an ID and a use-by time, sealed
+  (XChaCha20-Poly1305) with a key from the same HKDF ("cloak-send prekeys
+  key" ‖ owner ‖ reader), so the relay can't slip in its own. Up to 10
+  one-time prekeys (topped up when one is used, or every 12 hours at
+  most, as the owner collects), and one weekly prekey, made again once a
+  week. `cloak pair` leaves the first ones; collecting from someone keeps
+  them up.
+- A sender takes up to three one-time prekeys from the box (this week's,
+  then last week's), deleting them there, keeps the others in its
+  `prekeys.json`, and uses each for one item. With none left, it uses the
+  newest weekly prekey; with no weekly one either (the recipient hasn't
+  been online for a week), the long-term key alone.
+- An item to a prekey `P` starts with the prekey's ID, a fresh X25519 key
+  `E` and an ML-KEM ciphertext for `P`'s ML-KEM key (all in the Noise
+  prologue); its Noise `Kpsk0` PSK is HKDF-SHA256 (salt `cloak-send
+  prekey v1`) over DH(E, P) ‖ DH(sender, P) ‖ the ML-KEM secret, with both
+  long-term keys, `P` and `E` in the info. `Kpsk0` itself adds DH(e,
+  recipient) and DH(sender, recipient). Reading it takes `P`'s secrets as
+  well as the recipient's long-term key; posing as the sender takes the
+  sender's key or `P`'s secret; and a quantum computer that breaks every
+  X25519 key still needs the ML-KEM secret.
+- The recipient deletes a one-time prekey's secrets as soon as the item
+  that used it is gone from the relay (collected, discarded or
+  unreadable; not when left for later), and a weekly or unused one's once
+  anything made with it would have expired from the relay (its use-by,
+  8 days for weekly and 14 for one-time, plus the relay's 7 days and 2
+  hours). Past that, the item can't be read with every key the recipient
+  still has. The secrets are in `prekeys.json` (encrypted, like the other
+  files in the folder).
+- Linked devices don't share prekeys: an identity, once linked, takes
+  down the ones it left and leaves no more, so senders use the long-term
+  key. Items already sent to the first device's prekeys (at most the
+  three a sender kept) can only be read there; the other devices leave
+  them be.
 - The recipient deletes each item once it's saved, and remembers the IDs it
   has seen (for 8 days), so a relay can't hand the same item over twice.
 - Numbering, so a relay can't drop items unnoticed: each device keeps a
@@ -190,10 +241,10 @@ the same X25519 key, each with its own Diffie-Hellman and key derivation.
   address itself is never stored, and mailboxes never see it) allows 60
   connections a minute (in memory), and 512 MB put into and 2 GB fetched
   from mailboxes a day (in storage, deleted a day after the first byte).
-- Trade-off: no forward secrecy. Someone who later gets the recipient's
-  private key and kept the ciphertext could read the item. A ratchet would fix
-  that at the cost of state on both sides; not worth it for occasional files
-  and notes.
+- Trade-off: prekeys, not a ratchet. Forward secrecy is per item, not per
+  message within a conversation, and the long-term key is the fallback when
+  there are no prekeys (see below). A ratchet would add state that must
+  stay in step on both sides, across devices and dropped items.
 
 ## The relay
 
@@ -245,10 +296,50 @@ that, in the open:
 - **Addresses:** VPN exit addresses when a VPN is set up, and yours when it
   isn't (the desktop app can refuse to connect without one).
 
-Items in mailboxes (Noise `K`) have no forward secrecy: someone who later
-steals a recipient's key can read items still waiting for them, and could
-forge items to that recipient. Live sessions (codes, chat, `KK`) don't have
-those problems. Groups use one key per membership change.
+## What's protected, and what isn't
+
+Against someone who records everything now and later steals a device's
+keys (its long-term key and whatever else is in its folder), or later
+breaks X25519 with a quantum computer:
+
+- **Live sessions** (codes, chat, transfers, shares, pairing): fresh keys
+  each time (Noise `NNpsk0` or `KK`), and ML-KEM-768 mixed in. Neither a
+  stolen key nor a quantum computer opens a recorded session.
+- **Mailbox items sent to a prekey** (the usual case once a contact has
+  collected once, or right after `cloak pair`): forward secret once the
+  item is collected (one-time prekeys) or once its prekey is deleted
+  (weekly: within about 17 days), and post-quantum. A stolen key doesn't
+  let anyone pose as your contacts to you either: forging an item takes
+  the sender's key or the prekey's secret.
+- **Mailbox items sent to the long-term key** (the recipient has no
+  prekeys: never collected yet, offline for over a week, linked on several
+  devices, or a library identity without a folder; or the relay withheld
+  the prekeys, which it can): no forward secrecy and not post-quantum.
+  Someone who later steals the recipient's key can read those still on the
+  relay or recorded, and could forge items to them. `Collected` says which
+  an item was (`forward_secret`).
+- **What a stolen device holds:** items not yet collected that were sent to
+  prekeys it still has (one-time ones until the item is collected, weekly
+  ones up to their deletion), and items left for later.
+- **Prekeys are authenticated by the pair's shared secret**, not signed with
+  a separate key as in Signal. Someone with your key can forge your
+  contacts' prekeys to you; that doesn't let them read what you then send
+  (that still takes the recipient's long-term key), but such items lose
+  forward secrecy against them.
+- **Groups.** Each epoch (membership change) has its own random secret and
+  per-member sender keys, sent to each member as mailbox items (so to
+  prekeys when there are any: forward secret and post-quantum in transit).
+  Group items are encrypted with symmetric keys (XChaCha20-Poly1305), which
+  a quantum computer doesn't break. Within an epoch there's no forward
+  secrecy: every member keeps the epoch's keys while it's read (until 8
+  days after it ends), so a device stolen meanwhile opens every item of
+  that epoch still on the relay or recorded. Not yet: rotating sender keys
+  within an epoch (say daily, or per some number of items), which would
+  bound that to a day.
+- **Not covered:** a device compromised while in use (it reads what you
+  read); the relay seeing sizes, timing and mailbox names (above); `cloak
+  seal` files (age X25519 recipients: no forward secrecy, not
+  post-quantum).
 
 ## Libraries
 
@@ -256,6 +347,8 @@ All standard and widely used:
 
 - `spake2` (RustCrypto): the code-to-key exchange.
 - `snow`: Noise protocol handshakes and encryption.
+- `ml-kem` (RustCrypto): ML-KEM-768, the post-quantum part of live
+  sessions and of mailbox items.
 - `x25519-dalek` and `hkdf`: the shared secret that names mailboxes and
   channels.
 - `sha2`: checksums.

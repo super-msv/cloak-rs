@@ -8,7 +8,14 @@
 //!    adds fresh ephemeral keys: the transfer stays private even if the
 //!    code leaks afterwards. A wrong code fails here, on the first
 //!    message, and both sides stop.
-//! 3. Every message after that is a Noise transport message (ChaCha20-
+//! 3. Inside it, an ML-KEM-768 exchange (the `ml-kem` crate): the side that
+//!    opened the channel sends a fresh public key, the other a ciphertext
+//!    for it, and both rekey each direction with HKDF-SHA256 (salt: the
+//!    Noise handshake hash, input: the ML-KEM secret). So someone who
+//!    records the session and later breaks X25519 (a quantum computer)
+//!    still can't read it. Contacts' sessions ([`Session::establish_known`],
+//!    Noise `KK`) do the same.
+//! 4. Every message after that is a Noise transport message (ChaCha20-
 //!    Poly1305, in order, at most 64 KiB), carrying one [`Frame`].
 
 use std::sync::{Arc, Mutex};
@@ -185,7 +192,7 @@ impl Session {
                 })?;
                 hs.read_message(&reply, &mut buf)
                     .map_err(|_| Error::WrongCode)?;
-                hs.into_transport_mode().expect("handshake done")
+                hs
             } else {
                 let mut hs = builder.build_responder().expect("responder");
                 let first = next_binary(&mut ws).await?;
@@ -195,9 +202,9 @@ impl Session {
                 }
                 let n = hs.write_message(&[], &mut buf).expect("reply");
                 send_binary(&mut ws, buf[..n].to_vec()).await?;
-                hs.into_transport_mode().expect("handshake done")
+                hs
             };
-            Ok::<_, Error>(noise)
+            upgrade(&mut ws, noise, initiator).await
         };
         let noise = tokio::time::timeout(limit, setup)
             .await
@@ -219,36 +226,8 @@ impl Session {
         initiator: bool,
     ) -> Result<Session, Error> {
         let setup = async {
-            let builder =
-                snow::Builder::new(crate::contacts::KK.parse().expect("valid Noise name"))
-                    .local_private_key(me.secret())
-                    .and_then(|b| b.remote_public_key(them))
-                    .and_then(|b| b.prologue(SPAKE_ID))
-                    .expect("keys");
-            let mut buf = vec![0u8; NOISE_MAX];
-            let noise = if initiator {
-                let mut hs = builder.build_initiator().expect("initiator");
-                let n = hs.write_message(&[], &mut buf).expect("first message");
-                send_binary(&mut ws, buf[..n].to_vec()).await?;
-                let reply = next_binary(&mut ws).await.map_err(|e| match e {
-                    Error::Gone => Error::Unverified,
-                    e => e,
-                })?;
-                hs.read_message(&reply, &mut buf)
-                    .map_err(|_| Error::Unverified)?;
-                hs.into_transport_mode().expect("handshake done")
-            } else {
-                let mut hs = builder.build_responder().expect("responder");
-                let first = next_binary(&mut ws).await?;
-                if hs.read_message(&first, &mut buf).is_err() {
-                    let _ = ws.close(None).await;
-                    return Err(Error::Unverified);
-                }
-                let n = hs.write_message(&[], &mut buf).expect("reply");
-                send_binary(&mut ws, buf[..n].to_vec()).await?;
-                hs.into_transport_mode().expect("handshake done")
-            };
-            Ok::<_, Error>(noise)
+            let hs = handshake_known(&mut ws, me, them, initiator).await?;
+            upgrade(&mut ws, hs, initiator).await
         };
         let noise = tokio::time::timeout(Duration::from_secs(60), setup)
             .await
@@ -294,6 +273,120 @@ impl Session {
             },
         )
     }
+}
+
+/// The Noise `KK` handshake with a contact, up to (not including) the
+/// post-quantum step.
+async fn handshake_known(
+    ws: &mut Ws,
+    me: &crate::contacts::Identity,
+    them: &crate::contacts::PublicKey,
+    initiator: bool,
+) -> Result<snow::HandshakeState, Error> {
+    let builder = snow::Builder::new(crate::contacts::KK.parse().expect("valid Noise name"))
+        .local_private_key(me.secret())
+        .and_then(|b| b.remote_public_key(them))
+        .and_then(|b| b.prologue(SPAKE_ID))
+        .expect("keys");
+    let mut buf = vec![0u8; NOISE_MAX];
+    if initiator {
+        let mut hs = builder.build_initiator().expect("initiator");
+        let n = hs.write_message(&[], &mut buf).expect("first message");
+        send_binary(ws, buf[..n].to_vec()).await?;
+        let reply = next_binary(ws).await.map_err(|e| match e {
+            Error::Gone => Error::Unverified,
+            e => e,
+        })?;
+        hs.read_message(&reply, &mut buf)
+            .map_err(|_| Error::Unverified)?;
+        Ok(hs)
+    } else {
+        let mut hs = builder.build_responder().expect("responder");
+        let first = next_binary(ws).await?;
+        if hs.read_message(&first, &mut buf).is_err() {
+            let _ = ws.close(None).await;
+            return Err(Error::Unverified);
+        }
+        let n = hs.write_message(&[], &mut buf).expect("reply");
+        send_binary(ws, buf[..n].to_vec()).await?;
+        Ok(hs)
+    }
+}
+
+/// What the side that opened the channel expects, under the new keys,
+/// once the other side has rekeyed.
+const PQ_CONFIRM: &[u8] = b"cloak-send pq ok";
+
+fn pq_failed() -> Error {
+    Error::Protocol(
+        "the post-quantum key exchange failed (is cloak up to date on both sides?)".into(),
+    )
+}
+
+/// After a finished handshake: an ML-KEM-768 exchange inside it, then
+/// each direction rekeyed with HKDF(handshake hash, ML-KEM secret). The
+/// initiator sends a fresh public key; the responder a ciphertext for it,
+/// then a confirmation under the new keys, which the initiator checks.
+async fn upgrade(
+    ws: &mut Ws,
+    hs: snow::HandshakeState,
+    initiator: bool,
+) -> Result<snow::TransportState, Error> {
+    let hash = hs.get_handshake_hash().to_vec();
+    let mut noise = hs.into_transport_mode().expect("handshake done");
+    let mut buf = vec![0u8; NOISE_MAX];
+    let mut write = |noise: &mut snow::TransportState, data: &[u8]| {
+        noise
+            .write_message(data, &mut buf)
+            .map(|n| buf[..n].to_vec())
+            .map_err(|e| Error::Protocol(e.to_string()))
+    };
+    let read = |noise: &mut snow::TransportState, msg: &[u8]| {
+        let mut out = vec![0u8; NOISE_MAX];
+        let n = noise.read_message(msg, &mut out).map_err(|_| pq_failed())?;
+        out.truncate(n);
+        Ok::<_, Error>(out)
+    };
+    if initiator {
+        let (seed, public) = crate::pq::generate();
+        let msg = write(&mut noise, &public)?;
+        send_binary(ws, msg).await?;
+        let ct = read(&mut noise, &next_binary(ws).await?)?;
+        if ct.len() != crate::pq::CIPHERTEXT {
+            return Err(pq_failed());
+        }
+        let secret = crate::pq::decapsulate(&seed, &ct).ok_or_else(pq_failed)?;
+        rekey(&mut noise, &hash, &secret);
+        if read(&mut noise, &next_binary(ws).await?)? != PQ_CONFIRM {
+            return Err(pq_failed());
+        }
+    } else {
+        let public = read(&mut noise, &next_binary(ws).await?)?;
+        if public.len() != crate::pq::PUBLIC {
+            return Err(pq_failed());
+        }
+        let (ct, secret) = crate::pq::encapsulate(&public).ok_or_else(pq_failed)?;
+        let msg = write(&mut noise, &ct)?;
+        send_binary(ws, msg).await?;
+        rekey(&mut noise, &hash, &secret);
+        let msg = write(&mut noise, PQ_CONFIRM)?;
+        send_binary(ws, msg).await?;
+    }
+    Ok(noise)
+}
+
+/// New keys for both directions, from the handshake hash and the ML-KEM
+/// secret.
+fn rekey(noise: &mut snow::TransportState, hash: &[u8], secret: &[u8; 32]) {
+    let kdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(hash), secret);
+    let mut keys = [0u8; 64];
+    kdf.expand(b"cloak-send pq rekey", &mut keys)
+        .expect("64 bytes is a valid length");
+    let (i, r) = keys.split_at(32);
+    noise.rekey_manually(
+        Some(i.try_into().expect("32 bytes")),
+        Some(r.try_into().expect("32 bytes")),
+    );
 }
 
 fn seal(
@@ -380,6 +473,74 @@ impl SessionRx {
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(Error::Gone),
                 Some(Ok(_)) => {}
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contacts::Identity as Me;
+    use crate::relay::Role;
+    use crate::{RelayUrl, Route};
+
+    /// Two sockets paired on a local relay.
+    async fn sockets() -> (Ws, Ws) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::relay::serve(listener));
+        let url = RelayUrl::parse(&format!("ws://{addr}")).unwrap();
+        let mut a = crate::net::connect(&url, &Route::Direct, 4242, Role::Send)
+            .await
+            .unwrap();
+        let mut b = crate::net::connect(&url, &Route::Direct, 4242, Role::Receive)
+            .await
+            .unwrap();
+        let limit = Duration::from_secs(10);
+        let (x, y) = tokio::join!(wait_paired(&mut a, limit), wait_paired(&mut b, limit));
+        x.unwrap();
+        y.unwrap();
+        (a, b)
+    }
+
+    #[tokio::test]
+    async fn contacts_derive_the_hybrid_key_on_both_sides() {
+        let (wa, wb) = sockets().await;
+        let (alex, sam) = (Me::generate(), Me::generate());
+        let (ka, ks) = (*alex.public(), *sam.public());
+        let (a, b) = tokio::join!(
+            Session::establish_known(wa, &alex, &ks, true),
+            Session::establish_known(wb, &sam, &ka, false),
+        );
+        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        a.send(Kind::Text, b"hello").await.unwrap();
+        assert_eq!(b.recv().await.unwrap(), (Kind::Text, b"hello".to_vec()));
+        b.send(Kind::Text, b"and back").await.unwrap();
+        assert_eq!(a.recv().await.unwrap(), (Kind::Text, b"and back".to_vec()));
+    }
+
+    /// A side without the post-quantum step (its first frame comes right
+    /// after the handshake) is refused cleanly, whichever role it has.
+    #[tokio::test]
+    async fn a_peer_without_it_fails_cleanly() {
+        for new_side_leads in [true, false] {
+            let (mut old_ws, new_ws) = sockets().await;
+            let (old, new) = (Me::generate(), Me::generate());
+            let (ko, kn) = (*old.public(), *new.public());
+            let old_side = async {
+                let hs = handshake_known(&mut old_ws, &old, &kn, !new_side_leads).await?;
+                let noise = Mutex::new(hs.into_transport_mode().expect("done"));
+                let mut buf = vec![0u8; NOISE_MAX];
+                let frame = seal(&noise, &mut buf, Kind::Text, b"hi")?;
+                send_binary(&mut old_ws, frame).await
+            };
+            let (sent, got) = tokio::join!(
+                old_side,
+                Session::establish_known(new_ws, &new, &ko, new_side_leads)
+            );
+            sent.unwrap();
+            let err = got.err().expect("an old peer was accepted").to_string();
+            assert!(err.contains("post-quantum"), "{err}");
         }
     }
 }
