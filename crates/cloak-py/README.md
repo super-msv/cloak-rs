@@ -126,8 +126,9 @@ safety number, to compare once). Then `cloak.send(b"...", to="sam")`,
 `cloak.contacts()` lists them.
 
 When a contact isn't online, `cloak.send(..., to="sam")` leaves it in their
-mailbox on the relay (end-to-end encrypted, up to 32 MB, kept 7 days) and
-returns `False` (`True` when it went straight to them; `wait=True` waits for
+mailbox on the relay (end-to-end encrypted, up to 32 MB, kept 7 days; best
+effort: when a mailbox or the relay runs out of room, the oldest items are
+dropped first) and returns `False` (`True` when it went straight to them; `wait=True` waits for
 them instead). `cloak.message("sam", "call me")` leaves a message. On the other
 side, `cloak.inbox()` collects everything waiting, oldest first:
 
@@ -137,8 +138,20 @@ for item in cloak.inbox():       # or cloak.inbox(from_="alex")
         print(item["from"], item["text"])
     else:
         print(item["from"], "sent", item["path"])   # saved here; folder= elsewhere
-``` The same works from the command line (`cloak
-send`, `cloak receive`, `cloak chat`, `cloak pair`).
+```
+
+To send something another way (email, a shared folder), seal it: only the
+contacts you name, or whoever has the passphrase, can open it. The result is a
+standard [age](https://age-encryption.org) file.
+
+```python
+sealed = cloak.seal(open("taxes.pdf", "rb").read(), to="sam")  # or to=["sam", "me"]
+locked = cloak.seal(b"notes", passphrase="correct horse battery")
+data = cloak.unseal(sealed)                                     # sam's side
+```
+
+The same works from the command line (`cloak send`, `cloak receive`,
+`cloak chat`, `cloak pair`, `cloak seal`, `cloak open`).
 
 ## Options
 

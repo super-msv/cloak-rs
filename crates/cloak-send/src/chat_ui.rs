@@ -18,9 +18,13 @@ use crossterm::terminal::{self, Clear, ClearType};
 use crossterm::{execute, queue};
 use tokio::sync::mpsc;
 
+use crate::Link;
 use crate::chat::chunks;
+use crate::contacts::{Contact, Identity};
 use crate::logo;
+use crate::mailbox::{self, Choice, Content};
 use crate::session::{Error, Kind, Session};
+use crate::transfer::What;
 use crate::transfer::clean;
 
 const PROMPT: &str = "  › ";
@@ -31,6 +35,31 @@ const MARGIN: &str = "  ";
 /// Chats with the other side (called `peer` on screen) in the terminal.
 /// `note` is a line for the header, like how the chat was set up.
 pub async fn run(session: Session, peer: &str, note: &str) -> Result<(), String> {
+    start(peer, note, Start::Live(Box::new(session))).await
+}
+
+/// A contact who isn't online, for [`run_offline`].
+pub struct Offline<'a> {
+    pub link: &'a Link,
+    pub me: &'a Identity,
+    pub them: &'a Contact,
+    /// The contacts folder (where collected items are remembered).
+    pub dir: &'a std::path::Path,
+}
+
+/// Chats with a contact who isn't online: what you type is left in their
+/// mailbox, what they leave shows up, and it goes live when they join.
+pub async fn run_offline(offline: Offline<'_>, note: &str) -> Result<(), String> {
+    let peer = offline.them.name.clone();
+    start(&peer, note, Start::Offline(offline)).await
+}
+
+enum Start<'a> {
+    Live(Box<Session>),
+    Offline(Offline<'a>),
+}
+
+async fn start(peer: &str, note: &str, how: Start<'_>) -> Result<(), String> {
     let offset = std::thread::spawn(local_offset);
     let raw = Raw::enable().map_err(|e| e.to_string())?;
     let mut ui = Ui::new(peer, offset);
@@ -39,7 +68,14 @@ pub async fn run(session: Session, peer: &str, note: &str) -> Result<(), String>
     let (events_tx, mut events) = mpsc::channel(64);
     let stop = Arc::new(AtomicBool::new(false));
     let reader = read_events(events_tx, stop.clone());
-    let result = ui.chat(session, &mut events).await;
+    let result = match how {
+        Start::Live(session) => ui.chat(*session, &mut events).await,
+        Start::Offline(o) => match ui.offline(&o, &mut events).await {
+            Ok(Some(session)) => ui.chat(session, &mut events).await,
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        },
+    };
     stop.store(true, Ordering::Relaxed);
     drop(events);
     let _ = tokio::task::spawn_blocking(move || reader.join()).await;
@@ -171,6 +207,11 @@ impl Ui {
 
     /// Local time, like 14:02.
     fn clock(&mut self) -> String {
+        self.clock_at(None)
+    }
+
+    /// Local time of `at` (Unix seconds), or now.
+    fn clock_at(&mut self, at: Option<u64>) -> String {
         if let Offset::Pending(handle) = &mut self.offset {
             let off = handle.take().and_then(|h| h.join().ok()).unwrap_or(0);
             self.offset = Offset::Known(off);
@@ -178,10 +219,12 @@ impl Ui {
         let Offset::Known(off) = self.offset else {
             unreachable!()
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now = at.map(|t| t as i64).unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+        });
         let minutes = (now + off).div_euclid(60).rem_euclid(24 * 60);
         format!("{:02}:{:02}", minutes / 60, minutes % 60)
     }
@@ -315,11 +358,16 @@ impl Ui {
 
     /// A message in the history, above the input line.
     fn message(&mut self, who: Who, text: &str) -> io::Result<()> {
+        self.message_at(who, text, None)
+    }
+
+    /// A message sent at `at` (Unix seconds), or now.
+    fn message_at(&mut self, who: Who, text: &str, at: Option<u64>) -> io::Result<()> {
         let (name, paint) = match who {
             Who::Peer => (self.peer.clone(), Paint::Peer),
             Who::You => ("you".to_string(), Paint::You),
         };
-        let time = self.clock();
+        let time = self.clock_at(at);
         let indent = MARGIN.len() + 5 + 2 + self.name_w + 2;
         let room = self.width.saturating_sub(indent + 1).max(10);
         let text = text.replace('\t', "    ");
@@ -487,10 +535,118 @@ impl Ui {
         }
     }
 
+    /// While the contact isn't online: leaves what you type in their
+    /// mailbox and shows what they leave, until they join (the live
+    /// session) or you leave (None).
+    async fn offline(
+        &mut self,
+        o: &Offline<'_>,
+        events: &mut mpsc::Receiver<TermEvent>,
+    ) -> Result<Option<Session>, String> {
+        let io = |e: io::Error| e.to_string();
+        let away = format!(
+            "{} isn't online: what you type is left in their mailbox, and the chat goes live if they join",
+            self.peer
+        );
+        self.status(&away, Paint::Dim).map_err(io)?;
+        let mut joining = Box::pin(join(o, Duration::ZERO));
+        let mut watcher = mailbox::Watcher::open(o.link, o.me, o.them).await.ok();
+        // Again, now that the watcher is open: nothing left meanwhile is missed.
+        self.show_left(o).await.map_err(io)?;
+        self.prompt().map_err(io)?;
+        loop {
+            tokio::select! {
+                ev = events.recv() => {
+                    match ev.map_or(Action::Leave, |ev| self.input(ev)) {
+                        Action::None => {}
+                        Action::Send(text) => {
+                            self.message(Who::You, &text).map_err(io)?;
+                            let left = mailbox::leave(
+                                o.link, o.me, o.them, Content::Message(&text), &mut |_, _| {},
+                            )
+                            .await;
+                            if let Err(e) = left {
+                                self.status(&format!("✗ not left: {e}"), Paint::Bad).map_err(io)?;
+                            }
+                        }
+                        Action::Leave => {
+                            self.status("you left the chat", Paint::Dim).map_err(io)?;
+                            return Ok(None);
+                        }
+                    }
+                    self.prompt().map_err(io)?;
+                }
+                joined = &mut joining => {
+                    match joined {
+                        Ok(session) => {
+                            let live = format!("{} joined: the chat is live", self.peer);
+                            self.status(&live, Paint::Lock).map_err(io)?;
+                            return Ok(Some(session));
+                        }
+                        Err(e) => {
+                            if !e.contains("didn't come within") {
+                                self.status(&format!("({e}; trying again)"), Paint::Dim).map_err(io)?;
+                            }
+                            joining = Box::pin(join(o, Duration::from_secs(10)));
+                        }
+                    }
+                    self.prompt().map_err(io)?;
+                }
+                open = mailbox::changed(&mut watcher, mailbox::RECHECK) => {
+                    if !open {
+                        watcher = mailbox::Watcher::open(o.link, o.me, o.them).await.ok();
+                    }
+                    self.show_left(o).await.map_err(io)?;
+                    self.prompt().map_err(io)?;
+                }
+            }
+        }
+    }
+
+    /// Shows the messages the contact left (a failed check is tried again
+    /// at the next).
+    async fn show_left(&mut self, o: &Offline<'_>) -> io::Result<()> {
+        let mut choose = |h: &mailbox::Header| {
+            Ok(if h.offer.what == What::Message {
+                Choice::Memory(mailbox::CONTENT_MAX)
+            } else {
+                Choice::Leave
+            })
+        };
+        let got = mailbox::collect(o.link, o.me, o.them, o.dir, &mut choose, &mut |_, _| {}).await;
+        for item in got.unwrap_or_default() {
+            if let Some(data) = item.data {
+                let text = clean(&String::from_utf8_lossy(&data));
+                self.message_at(Who::Peer, &text, Some(item.header.at))?;
+            }
+        }
+        Ok(())
+    }
+
     fn fail(&mut self, e: String) -> Result<(), String> {
         let _ = self.status(&format!("✗ {e}"), Paint::Bad);
         Err(e)
     }
+}
+
+/// Meets the contact (after `delay`) and sets up a chat.
+async fn join(o: &Offline<'_>, delay: Duration) -> Result<Session, String> {
+    tokio::time::sleep(delay).await;
+    let (mut session, leads) = o.link.meet(o.me, o.them).await?;
+    if leads {
+        crate::offer_chat(&mut session).await?;
+    } else {
+        let offer = crate::read_offer(&mut session).await?;
+        if offer.what != What::Chat {
+            let _ = crate::decline(&mut session).await;
+            return Err(format!(
+                "{} sent something else: run `cloak receive --from {}` after the chat",
+                o.them.name, o.them.name
+            ));
+        }
+        crate::accept_chat(&mut session).await?;
+    }
+    Ok(session)
 }
 
 /// The line being typed, and what was sent before.

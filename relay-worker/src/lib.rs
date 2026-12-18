@@ -10,7 +10,7 @@ use std::time::Duration;
 use worker::*;
 
 mod mailbox;
-pub use mailbox::Mailbox;
+pub use mailbox::{Mailbox, Quota};
 
 const PAIRED: &str = "paired";
 /// How long a channel waits for the receiver.

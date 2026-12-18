@@ -8,6 +8,8 @@
 //!   key to the recipient's (which authenticates the sender, and only the
 //!   recipient can read), carrying a [`Header`], then encrypted chunks and
 //!   a SHA-256 checksum of the content, as in a live transfer.
+//! - Best effort: a full mailbox, or a relay out of room, drops the oldest
+//!   items first (see [`relay`]).
 //! - The relay keeps items for [`relay::KEEP`]; the recipient deletes each
 //!   one once it's saved, and remembers the ones it has seen, so a relay
 //!   can't hand the same item over twice.
@@ -275,6 +277,73 @@ pub async fn leave(
     mailbox.call("end", &item_hex).await?;
     mailbox.close().await;
     Ok(())
+}
+
+/// Told by the relay when `from` leaves something new. Open it before
+/// collecting, then wait with [`changed`](Watcher::changed): nothing that
+/// arrives in between is missed. Idle, it costs the relay nothing.
+/// Waits on an optional watcher: without one, a while (to try opening one
+/// again).
+pub(crate) async fn changed(watcher: &mut Option<Watcher>, limit: std::time::Duration) -> bool {
+    match watcher {
+        Some(w) => w.changed(limit).await,
+        None => {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            false
+        }
+    }
+}
+
+/// How long to wait on a watcher before checking anyway.
+pub(crate) const RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
+
+pub struct Watcher {
+    ws: Option<Ws>,
+}
+
+impl Watcher {
+    pub async fn open(link: &Link, me: &Identity, from: &Contact) -> Result<Watcher, String> {
+        let id = mailbox_id(me, &from.key, &from.key, me.public());
+        let ws = net::watch_mailbox(&link.relay, &link.route, &id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Watcher { ws: Some(ws) })
+    }
+
+    /// Whether it's still connected (else open a new one).
+    pub fn is_open(&self) -> bool {
+        self.ws.is_some()
+    }
+
+    /// Waits until something may have arrived (then collect), at most
+    /// `limit`. False if the connection ended: collect, then open a new
+    /// one.
+    pub async fn changed(&mut self, limit: std::time::Duration) -> bool {
+        let Some(ws) = self.ws.as_mut() else {
+            return false;
+        };
+        let deadline = tokio::time::sleep(limit);
+        tokio::pin!(deadline);
+        let mut ping = tokio::time::interval(std::time::Duration::from_secs(45));
+        ping.tick().await;
+        loop {
+            tokio::select! {
+                () = &mut deadline => return true,
+                _ = ping.tick() => {
+                    if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
+                msg = ws.next() => match msg {
+                    Some(Ok(Message::Text(_))) => return true,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                },
+            }
+        }
+        self.ws = None;
+        false
+    }
 }
 
 /// What to do with an item, once its header is read.

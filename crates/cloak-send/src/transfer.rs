@@ -26,6 +26,8 @@ pub enum What {
     Pair,
     /// A text message, left in a mailbox.
     Message,
+    /// A shared TCP port (the name says which, like `8080`).
+    Share,
 }
 
 /// The sender's first message.
@@ -270,6 +272,7 @@ impl Target {
             (What::Chat, _) => return Err("that's a chat: use `cloak chat`".into()),
             (What::Pair, _) => return Err("that's for pairing: use `cloak pair`".into()),
             (What::Message, _) => return Err("that's a message, not a file".into()),
+            (What::Share, _) => return Err("that's a shared port, not a file".into()),
             (What::Stream, None) => return Ok(Target::Stdout),
             (_, Some(p)) if p == Path::new("-") => return Ok(Target::Stdout),
             (What::Folder, out) => Target::Folder(match out {

@@ -721,9 +721,49 @@ alex (3 h ago): plans are in, call me
 ```
 
 `cloak receive --from alex` collects from one contact (then waits for them if
-there was nothing), `cloak chat sam` shows sam's messages before the chat
-starts, and `cloak send --to sam --wait FILE` waits for sam instead of leaving
-it.
+there was nothing), and `cloak send --to sam --wait FILE` waits for sam
+instead of leaving it.
+
+**Sharing a port.** `cloak share 3000` shows someone your dev server (or
+SSH, or anything on TCP) without opening it to the internet:
+
+```console
+$ cloak share 3000 --to sam          # or without --to: prints a code
+$ cloak receive --from alex          # sam: http://localhost:3000 now reaches it
+```
+
+They get the same port on their own localhost (or `--port N`). It all goes
+through one end-to-end encrypted session, however many connections the
+browser opens. Only the port you named is reachable, never anything else on
+your machine or network, and with `--to` it keeps running so they can come
+back. Give `HOST:PORT` to share something on your LAN.
+
+**Sealing a file.** To send something by email, a USB stick or a cloud
+folder instead, seal it:
+
+```console
+$ cloak seal taxes.pdf --to sam      # taxes.pdf.age: only sam can open it
+$ cloak seal notes.txt --passphrase  # or anyone with the passphrase
+$ cloak open taxes.pdf.age           # sam
+```
+
+`--to` can be repeated, and `--to me` includes you. Sealed files are standard
+[age](https://age-encryption.org) files: a contact's cloak key works as an age
+key (yours is shown by `cloak contacts`), so people using the `age` tool can
+seal for you and open what you seal for them. Changed files are caught, and
+nothing half-opened is left behind. (Cloak keys are classic X25519, like
+`age1…` keys; age's newer post-quantum keys are a different kind.)
+
+**Watching.** `cloak receive --watch` stays running and shows messages and
+files from your contacts as they arrive: the relay tells it the moment
+something lands, so it isn't polling. Add `--notify` for a desktop
+notification (it says who from, never what), and `--from sam` to watch one
+contact. Files are asked about once (with `--yes`, saved).
+
+**Chat works offline too.** `cloak chat sam` shows what sam left you, then
+starts the chat. If sam isn't online, what you type goes to sam's mailbox,
+what sam leaves meanwhile (`cloak msg alex ...`) shows up within seconds, and
+the chat goes live the moment sam runs `cloak chat alex`.
 
 - Each direction between two contacts has its own mailbox, named by a hash of
   their X25519 shared secret: only the two of them can find it, and the name
@@ -734,6 +774,12 @@ it.
   accepted again.
 - Items are up to 32 MB, and the relay deletes them after 7 days (or once
   collected). Bigger things need you both online.
+- **Mailboxes are best effort.** A mailbox holds up to 64 MB (100 items): a
+  new item pushes out the oldest ones. And when all mailboxes together reach
+  the relay's limit (4 GB on the hosted relay, 1 GB by default for `cloak
+  relay --storage MB`), the oldest items anywhere are dropped first. `cloak
+  send` and `cloak message` say so when they leave something; for anything
+  that matters, send it live (`--wait`).
 - Unlike a live transfer, an item has no forward secrecy: whoever later gets
   the recipient's private key, and kept a copy of the ciphertext, could read
   it.

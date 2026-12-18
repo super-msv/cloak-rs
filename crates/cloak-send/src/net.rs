@@ -185,6 +185,11 @@ pub async fn connect_mailbox(
     connect_url(relay, route, relay.url_for(&format!("box/{id}"))).await
 }
 
+/// Connects to mailbox `id` to be told when items arrive.
+pub async fn watch_mailbox(relay: &RelayUrl, route: &Route, id: &str) -> Result<Ws, ConnectError> {
+    connect_url(relay, route, relay.url_for(&format!("box/{id}?watch"))).await
+}
+
 async fn connect_url(relay: &RelayUrl, route: &Route, url: String) -> Result<Ws, ConnectError> {
     let other = |e: &dyn std::fmt::Display| {
         ConnectError::Other(format!("couldn't reach the relay {}: {e}", relay.host))

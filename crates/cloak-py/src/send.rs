@@ -198,6 +198,73 @@ pub fn e2e_message(
     })
 }
 
+/// Seals `data` for contacts (names, `me`, or `age1…` keys) or with a
+/// passphrase: a standard age file.
+#[pyfunction]
+#[pyo3(signature = (data, to=Vec::new(), passphrase=None))]
+pub fn e2e_seal<'py>(
+    py: Python<'py>,
+    data: Vec<u8>,
+    to: Vec<String>,
+    passphrase: Option<String>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let recipients = to
+        .iter()
+        .map(|t| {
+            if t.starts_with("age1") {
+                return Ok(t.clone());
+            }
+            let key = if t == "me" && contact(t).is_err() {
+                *me()?.public()
+            } else {
+                contact(t)?.key
+            };
+            Ok(cloak_send::seal::recipient(&key))
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(ConfigError::new_err)?;
+    if recipients.is_empty() == passphrase.is_none() {
+        return Err(ConfigError::new_err(
+            "give `to` or `passphrase` (one of them)",
+        ));
+    }
+    let sealed = py
+        .detach(|| {
+            let mut out = Vec::new();
+            match &passphrase {
+                Some(p) => cloak_send::seal::seal_with_passphrase(p, &mut &data[..], &mut out),
+                None => cloak_send::seal::seal_for(&recipients, &mut &data[..], &mut out),
+            }
+            .map(|()| out)
+        })
+        .map_err(ConfigError::new_err)?;
+    Ok(PyBytes::new(py, &sealed))
+}
+
+/// Opens what [`e2e_seal`] (or the age tool) sealed for you, or with a
+/// passphrase.
+#[pyfunction]
+#[pyo3(signature = (data, passphrase=None))]
+pub fn e2e_unseal<'py>(
+    py: Python<'py>,
+    data: Vec<u8>,
+    passphrase: Option<String>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let me = me().map_err(ConfigError::new_err)?;
+    let opened = py
+        .detach(|| {
+            let mut out = Vec::new();
+            let mut ask = || {
+                passphrase
+                    .clone()
+                    .ok_or_else(|| "it needs a passphrase".to_string())
+            };
+            cloak_send::seal::open(&me, &mut ask, &mut &data[..], &mut out).map(|_| out)
+        })
+        .map_err(ConfigError::new_err)?;
+    Ok(PyBytes::new(py, &opened))
+}
+
 /// One collected item, for Python.
 struct Item {
     from: String,
@@ -216,6 +283,7 @@ fn what_name(w: &What) -> &'static str {
         What::Message => "message",
         What::Chat => "chat",
         What::Pair => "pair",
+        What::Share => "share",
     }
 }
 

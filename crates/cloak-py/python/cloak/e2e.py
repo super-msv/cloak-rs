@@ -77,7 +77,9 @@ def send(
     once the other side has it, checksum verified. With `to`, to a contact:
     straight to them if they're waiting for it, otherwise left in their
     mailbox on the relay (up to 32 MB, kept 7 days), unless `wait` (then it
-    waits for them). Returns True if it was delivered live, False if left."""
+    waits for them). Returns True if it was delivered live, False if left.
+    Mailboxes are best effort: when one, or the relay, runs out of room, the
+    oldest items are dropped first."""
     if isinstance(what, (bytes, bytearray, memoryview)):
         path, data = None, bytes(what)
     else:
@@ -93,6 +95,27 @@ def message(
     """Leave a message in a contact's mailbox, for them to collect with
     inbox() (or `cloak receive` / `cloak chat`)."""
     _cloak.e2e_message(_vpn_args(vpn), relay, direct, to, text)
+
+
+def seal(
+    data: bytes,
+    to: Union[str, Sequence[str], None] = None,
+    *,
+    passphrase: Optional[str] = None,
+) -> bytes:
+    """Encrypt `data` so only these contacts can open it (names, "me", or
+    age1... keys), or anyone with `passphrase`. Returns the bytes of a
+    standard age file, to send any way you like; unseal() (or `cloak open`,
+    or the age tool) opens it."""
+    names = [to] if isinstance(to, str) else list(to or [])
+    return _cloak.e2e_seal(bytes(data), names, passphrase)
+
+
+def unseal(data: bytes, *, passphrase: Optional[str] = None) -> bytes:
+    """Open what seal() (or `cloak seal`, or the age tool) sealed for you,
+    or with `passphrase`. Raises ConfigError if it wasn't for you, the
+    passphrase is wrong, or it was changed."""
+    return _cloak.e2e_unseal(bytes(data), passphrase)
 
 
 def inbox(

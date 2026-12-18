@@ -380,6 +380,35 @@ mod mailbox {
     }
 
     #[tokio::test]
+    async fn the_relay_says_when_something_arrives() {
+        use std::time::Duration;
+        let (link, _) = relay().await;
+        let (alex, sam_contact, sam, alex_contact) = two();
+        let started = std::time::Instant::now();
+        let mut watcher = mailbox::Watcher::open(&link, &sam, &alex_contact)
+            .await
+            .unwrap();
+        let wait =
+            tokio::spawn(async move { assert!(watcher.changed(Duration::from_secs(60)).await) });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!wait.is_finished(), "nothing has arrived yet");
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("hi"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("told at once")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
     async fn leave_then_collect() {
         let (link, _) = relay().await;
         let (alex, sam_contact, sam, alex_contact) = two();
@@ -544,5 +573,101 @@ mod mailbox {
         .await
         .unwrap_err();
         assert!(err.contains("too big"), "{err}");
+    }
+}
+
+mod share {
+    use super::*;
+    use cloak_send::share::{self, Event as ShareEvent, Side};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// An echo server; how many connections it got.
+    async fn echo() -> (String, Arc<Mutex<usize>>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let count = Arc::new(Mutex::new(0));
+        let c = count.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                *c.lock().unwrap() += 1;
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                    let _ = w.shutdown().await;
+                });
+            }
+        });
+        (addr, count)
+    }
+
+    /// A share of `target` between two sessions: the visitor's local port.
+    async fn shared(link: &Link, target: String) -> (u16, Arc<Mutex<Vec<ShareEvent>>>) {
+        let (code, waiting) = link.open().await.unwrap();
+        tokio::spawn(async move {
+            let mut session = waiting.establish().await.unwrap();
+            cloak_send::offer_share(&mut session, "test").await.unwrap();
+            share::run(session, Side::Sharer(target), &mut |_| {}).await
+        });
+        let (mut session, offer) = link.join(&code).await.unwrap();
+        assert_eq!(offer.what, What::Share);
+        cloak_send::accept_chat(&mut session).await.unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev = events.clone();
+        tokio::spawn(async move {
+            share::run(session, Side::Visitor(l), &mut move |e| {
+                ev.lock().unwrap().push(e)
+            })
+            .await
+        });
+        (port, events)
+    }
+
+    #[tokio::test]
+    async fn connections_go_both_ways_at_once() {
+        let (link, _) = relay().await;
+        let (target, count) = echo().await;
+        let (port, _) = shared(&link, target).await;
+        let mut clients = Vec::new();
+        for i in 0..8u8 {
+            clients.push(tokio::spawn(async move {
+                let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                // Large enough for many frames, and different per connection.
+                let data: Vec<u8> = (0..300_000u32).map(|n| (n as u8) ^ i).collect();
+                let (mut r, mut w) = s.split();
+                let writing = async {
+                    w.write_all(&data).await.unwrap();
+                    w.shutdown().await.unwrap(); // half-close: the echo still answers
+                };
+                let mut back = Vec::new();
+                let reading = r.read_to_end(&mut back);
+                let (_, read) = tokio::join!(writing, reading);
+                read.unwrap();
+                assert_eq!(back, data, "connection {i}");
+            }));
+        }
+        for c in clients {
+            c.await.unwrap();
+        }
+        assert_eq!(*count.lock().unwrap(), 8);
+    }
+
+    #[tokio::test]
+    async fn nothing_listening_is_a_closed_connection() {
+        let (link, _) = relay().await;
+        // A port nothing listens on.
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = free.local_addr().unwrap().to_string();
+        drop(free);
+        let (port, _) = shared(&link, target).await;
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut buf = Vec::new();
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut buf))
+                .await
+                .expect("closed, not hanging");
+        assert!(read.is_err() || buf.is_empty());
     }
 }

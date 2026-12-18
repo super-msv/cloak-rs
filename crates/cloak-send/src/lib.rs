@@ -32,7 +32,9 @@ pub mod contacts;
 pub mod mailbox;
 pub mod net;
 pub mod relay;
+pub mod seal;
 pub mod session;
+pub mod share;
 pub mod transfer;
 
 #[cfg(feature = "cli")]
@@ -181,6 +183,8 @@ impl Link {
         choose: &mut (dyn FnMut(&mailbox::Header) -> Result<mailbox::Choice, String> + Send),
         progress: transfer::Progress<'_>,
     ) -> Result<Incoming, String> {
+        // Opened first: nothing left meanwhile is missed.
+        let mut watcher = mailbox::Watcher::open(self, me, them).await.ok();
         let got = mailbox::collect(self, me, them, dir, choose, progress).await?;
         if !got.is_empty() {
             return Ok(Incoming::Left(got));
@@ -194,8 +198,11 @@ impl Link {
                     let offer = read_offer(&mut session).await?;
                     return Ok(Incoming::Live(Box::new(session), offer));
                 }
-                () = tokio::time::sleep(Duration::from_secs(5)) => {
-                    // Left just as you started waiting (they found nobody).
+                // Left in the mailbox (they found nobody waiting).
+                open = mailbox::changed(&mut watcher, mailbox::RECHECK) => {
+                    if !open {
+                        watcher = mailbox::Watcher::open(self, me, them).await.ok();
+                    }
                     let got = mailbox::collect(self, me, them, dir, choose, progress).await?;
                     if !got.is_empty() {
                         return Ok(Incoming::Left(got));
@@ -303,9 +310,19 @@ impl Waiting {
 /// Offers a chat on an established session (the side that opened the
 /// channel), and waits for the other side to take it.
 pub async fn offer_chat(session: &mut Session) -> Result<(), String> {
+    offer_kind(session, What::Chat, String::new()).await
+}
+
+/// Offers a shared port (`name` says which, like `8080`), and waits for the
+/// other side to take it; then run [`share::run`].
+pub async fn offer_share(session: &mut Session, name: &str) -> Result<(), String> {
+    offer_kind(session, What::Share, name.to_string()).await
+}
+
+async fn offer_kind(session: &mut Session, what: What, name: String) -> Result<(), String> {
     let offer = Offer {
-        what: What::Chat,
-        name: String::new(),
+        what,
+        name,
         size: None,
     };
     session
@@ -319,7 +336,8 @@ pub async fn offer_chat(session: &mut Session) -> Result<(), String> {
     }
 }
 
-/// Takes a chat offered with [`offer_chat`] (the joining side).
+/// Takes a chat offered with [`offer_chat`] (the joining side), or a share
+/// offered with [`offer_share`].
 pub async fn accept_chat(session: &mut Session) -> Result<(), String> {
     session
         .send(Kind::Accept, &[])

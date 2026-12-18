@@ -40,13 +40,27 @@ from ._cloak import (
 
 __version__: str = _cloak.__version__
 
-from .e2e import Chat, contacts, forget, inbox, message, pair, receive, run_relay, send  # noqa: E402
+from .e2e import (  # noqa: E402
+    Chat,
+    contacts,
+    forget,
+    inbox,
+    message,
+    pair,
+    receive,
+    run_relay,
+    seal,
+    send,
+    unseal,
+)
 
 __all__ = [
     "send",
     "receive",
     "message",
     "inbox",
+    "seal",
+    "unseal",
     "pair",
     "contacts",
     "forget",

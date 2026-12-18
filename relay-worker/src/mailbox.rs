@@ -7,8 +7,13 @@ use worker::*;
 
 /// Largest item, and most a mailbox holds: as in cloak-send's relay.
 const ITEM_MAX: i64 = 32 << 20;
+const WATCH: &str = "watch";
+const NEW: &str = r#"{"new":true}"#;
 const MAILBOX_MAX: i64 = 64 << 20;
 const MAILBOX_ITEMS: i64 = 100;
+/// Most all mailboxes together hold (the free plan allows 5 GB): past it,
+/// the oldest items anywhere are dropped.
+const STORAGE_MAX: i64 = 4 << 30;
 /// How long complete and unfinished items are kept (milliseconds).
 const KEEP: i64 = 7 * 24 * 3600 * 1000;
 const UNFINISHED: i64 = 3600 * 1000;
@@ -65,6 +70,7 @@ struct Command {
 #[durable_object]
 pub struct Mailbox {
     state: State,
+    env: Env,
 }
 
 impl Mailbox {
@@ -88,6 +94,10 @@ impl Mailbox {
             "CREATE INDEX IF NOT EXISTS chunks_item ON chunks (item, seq)",
             None,
         )?;
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            None,
+        )?;
         Ok(())
     }
 
@@ -99,12 +109,80 @@ impl Mailbox {
         self.sql().exec(query, bindings)?.raw().collect()
     }
 
-    fn delete(&self, id: &str) -> Result<()> {
+    /// Deletes an item, telling the storage count if it was complete.
+    async fn delete(&self, id: &str) -> Result<()> {
+        let done = !self
+            .rows(
+                "SELECT 1 FROM items WHERE id = ? AND done = 1",
+                vec![id.into()],
+            )?
+            .is_empty();
+        self.drop_item(id)?;
+        if done {
+            self.tell_quota("remove", id, 0, 0).await;
+        }
+        Ok(())
+    }
+
+    fn drop_item(&self, id: &str) -> Result<()> {
         self.sql()
             .exec("DELETE FROM chunks WHERE item = ?", vec![id.into()])?;
         self.sql()
             .exec("DELETE FROM items WHERE id = ?", vec![id.into()])?;
         Ok(())
+    }
+
+    /// This mailbox's ID (from the URL it was first opened with).
+    fn name(&self) -> Option<String> {
+        match self
+            .rows("SELECT value FROM meta WHERE key = 'id'", vec![])
+            .ok()?
+            .first()?
+            .first()?
+        {
+            SqlStorageValue::String(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// Keeps the storage count up to date; a failure only loses accuracy.
+    async fn tell_quota(&self, op: &str, item: &str, size: i64, created: i64) {
+        let Some(mailbox) = self.name() else { return };
+        let url = format!(
+            "https://quota/{op}?mailbox={mailbox}&item={item}&size={size}&created={created}"
+        );
+        let stub = self
+            .env
+            .durable_object("QUOTA")
+            .and_then(|ns| ns.get_by_name("global"));
+        if let Ok(stub) = stub
+            && let Err(e) = stub.fetch_with_str(&url).await
+        {
+            console_warn!("quota {op}: {e}");
+        }
+    }
+
+    /// Makes room for `need` more bytes (and one more item, with
+    /// `new_item`) by dropping the oldest complete items, never `keep`.
+    async fn make_room(&self, need: i64, new_item: bool, keep: &str) -> Result<bool> {
+        loop {
+            let (count, total) = self.totals()?;
+            let items_ok = !new_item || count < MAILBOX_ITEMS;
+            if items_ok && total + need <= MAILBOX_MAX {
+                return Ok(true);
+            }
+            let oldest = self.rows(
+                "SELECT id FROM items WHERE done = 1 AND id != ? ORDER BY created, rowid LIMIT 1",
+                vec![keep.into()],
+            )?;
+            match oldest.first().and_then(|r| r.first()) {
+                Some(SqlStorageValue::String(id)) => {
+                    let id = id.clone();
+                    self.delete(&id).await?;
+                }
+                _ => return Ok(false),
+            }
+        }
     }
 
     /// Removes expired items, and sets the alarm for the next expiry (or
@@ -116,7 +194,7 @@ impl Mailbox {
             vec![(t - KEEP).into(), (t - UNFINISHED).into()],
         )? {
             if let Some(SqlStorageValue::String(id)) = row.first() {
-                self.delete(id)?;
+                self.delete(id).await?;
             }
         }
         let next = self.rows(
@@ -152,7 +230,7 @@ impl Mailbox {
         ))
     }
 
-    fn chunk(&self, data: &[u8]) -> Result<Option<String>> {
+    async fn chunk(&self, data: &[u8]) -> Result<Option<String>> {
         if data.len() < 16 {
             return Ok(Some(error("bad chunk")));
         }
@@ -165,9 +243,8 @@ impl Mailbox {
             return Ok(None); // dropped earlier: already answered
         };
         let len = (data.len() - 16) as i64;
-        let (_, total) = self.totals()?;
-        if size + len > ITEM_MAX || total + len > MAILBOX_MAX {
-            self.delete(&id)?;
+        if size + len > ITEM_MAX || !self.make_room(len, false, &id).await? {
+            self.drop_item(&id)?;
             return Ok(Some(error("too big for the mailbox")));
         }
         self.sql().exec(
@@ -210,7 +287,7 @@ impl Mailbox {
                 {
                     return ws.send_with_str(error("that item exists"));
                 }
-                if self.totals()?.0 >= MAILBOX_ITEMS {
+                if !self.make_room(0, true, &id).await? {
                     return ws.send_with_str(error("the mailbox is full"));
                 }
                 self.sql().exec(
@@ -228,10 +305,25 @@ impl Mailbox {
                 if open.is_empty() {
                     return ws.send_with_str(error("no such upload"));
                 }
-                self.sql()
-                    .exec("UPDATE items SET done = 1 WHERE id = ?", vec![id.into()])?;
-                self.expire().await?;
-                ws.send_with_str(OK)
+                self.sql().exec(
+                    "UPDATE items SET done = 1 WHERE id = ?",
+                    vec![id.clone().into()],
+                )?;
+                let row = self.rows(
+                    "SELECT size, created FROM items WHERE id = ?",
+                    vec![id.clone().into()],
+                )?;
+                let (size, created) = row
+                    .first()
+                    .map(|r| (int(&r[0]), int(&r[1])))
+                    .unwrap_or((0, now()));
+                // Reply first: the count may drop older items elsewhere.
+                ws.send_with_str(OK)?;
+                for watcher in self.state.get_websockets_with_tag(WATCH) {
+                    let _ = watcher.send_with_str(NEW);
+                }
+                self.tell_quota("add", &id, size, created).await;
+                self.expire().await
             }
             "get" => {
                 if self
@@ -254,7 +346,7 @@ impl Mailbox {
                 ws.send_with_str(OK)
             }
             "delete" => {
-                self.delete(&id)?;
+                self.delete(&id).await?;
                 self.expire().await?;
                 ws.send_with_str(OK)
             }
@@ -264,14 +356,37 @@ impl Mailbox {
 }
 
 impl DurableObject for Mailbox {
-    fn new(state: State, _env: Env) -> Self {
-        Self { state }
+    fn new(state: State, env: Env) -> Self {
+        Self { state, env }
     }
 
-    async fn fetch(&self, _req: Request) -> Result<Response> {
+    async fn fetch(&self, req: Request) -> Result<Response> {
         self.setup()?;
+        let path = req.path();
+        // From the storage count (not reachable from outside: the front
+        // Worker only passes /v1/box/ requests on).
+        if let Some(item) = path.strip_prefix("/internal/evict/") {
+            if valid_item(item) {
+                self.drop_item(item)?;
+                self.expire().await?;
+            }
+            return Response::ok("");
+        }
+        if let Some(id) = parse_path(&path) {
+            self.sql().exec(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('id', ?)",
+                vec![id.into()],
+            )?;
+        }
         let pair = WebSocketPair::new()?;
-        self.state.accept_web_socket(&pair.server);
+        // `?watch`: told `{"new":true}` when an item arrives, nothing else
+        // (an idle socket hibernates, so watching costs nothing).
+        if req.url()?.query() == Some("watch") {
+            self.state
+                .accept_websocket_with_tags(&pair.server, &[WATCH]);
+        } else {
+            self.state.accept_web_socket(&pair.server);
+        }
         Response::from_websocket(pair.client)
     }
 
@@ -281,9 +396,12 @@ impl DurableObject for Mailbox {
         message: WebSocketIncomingMessage,
     ) -> Result<()> {
         self.setup()?;
+        if self.state.get_tags(&ws).iter().any(|t| t == WATCH) {
+            return Ok(()); // watchers only listen
+        }
         match message {
             WebSocketIncomingMessage::Binary(data) => {
-                if let Some(reply) = self.chunk(&data)? {
+                if let Some(reply) = self.chunk(&data).await? {
                     ws.send_with_str(reply)?;
                 }
                 Ok(())
@@ -311,6 +429,101 @@ impl DurableObject for Mailbox {
     async fn alarm(&self) -> Result<Response> {
         self.setup()?;
         self.expire().await?;
+        Response::ok("")
+    }
+}
+
+/// The count of what all mailboxes hold: one object, told of every
+/// complete item and every deletion. Past [`STORAGE_MAX`], it has the
+/// oldest items dropped, wherever they are.
+#[durable_object]
+pub struct Quota {
+    state: State,
+    env: Env,
+}
+
+impl Quota {
+    fn sql(&self) -> SqlStorage {
+        self.state.storage().sql()
+    }
+}
+
+impl DurableObject for Quota {
+    fn new(state: State, env: Env) -> Self {
+        Self { state, env }
+    }
+
+    async fn fetch(&self, req: Request) -> Result<Response> {
+        let sql = self.sql();
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS items (mailbox TEXT NOT NULL, item TEXT NOT NULL, \
+             size INTEGER NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (mailbox, item))",
+            None,
+        )?;
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS items_age ON items (created)",
+            None,
+        )?;
+        let url = req.url()?;
+        let q: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+        let get = |k: &str| q.get(k).cloned().unwrap_or_default();
+        let (mailbox, item) = (get("mailbox"), get("item"));
+        match url.path() {
+            "/add" => {
+                let size: i64 = get("size").parse().unwrap_or(0);
+                let created: i64 = get("created").parse().unwrap_or_else(|_| now());
+                sql.exec(
+                    "INSERT OR REPLACE INTO items (mailbox, item, size, created) VALUES (?, ?, ?, ?)",
+                    vec![mailbox.into(), item.into(), size.into(), created.into()],
+                )?;
+                // A lower limit can be set for testing.
+                let max = self
+                    .env
+                    .var("STORAGE_MAX")
+                    .ok()
+                    .and_then(|v| v.to_string().parse().ok())
+                    .unwrap_or(STORAGE_MAX);
+                loop {
+                    let total: Vec<Vec<SqlStorageValue>> = sql
+                        .exec("SELECT COALESCE(SUM(size), 0) FROM items", None)?
+                        .raw()
+                        .collect::<Result<_>>()?;
+                    if total.first().map(|r| int(&r[0])).unwrap_or(0) <= max {
+                        break;
+                    }
+                    let oldest: Vec<Vec<SqlStorageValue>> = sql
+                        .exec(
+                            "SELECT mailbox, item FROM items ORDER BY created LIMIT 1",
+                            None,
+                        )?
+                        .raw()
+                        .collect::<Result<_>>()?;
+                    let Some((SqlStorageValue::String(m), SqlStorageValue::String(i))) =
+                        oldest.first().map(|r| (r[0].clone(), r[1].clone()))
+                    else {
+                        break;
+                    };
+                    sql.exec(
+                        "DELETE FROM items WHERE mailbox = ? AND item = ?",
+                        vec![m.clone().into(), i.clone().into()],
+                    )?;
+                    let stub = self.env.durable_object("MAILBOXES")?.get_by_name(&m)?;
+                    if let Err(e) = stub
+                        .fetch_with_str(&format!("https://mailbox/internal/evict/{i}"))
+                        .await
+                    {
+                        console_warn!("evicting {i}: {e}");
+                    }
+                }
+            }
+            "/remove" => {
+                sql.exec(
+                    "DELETE FROM items WHERE mailbox = ? AND item = ?",
+                    vec![mailbox.into(), item.into()],
+                )?;
+            }
+            _ => return Response::error("not found", 404),
+        }
         Response::ok("")
     }
 }

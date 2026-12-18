@@ -1,5 +1,6 @@
 //! `cloak send`, `cloak receive`, `cloak chat` and `cloak relay`.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ use cloak_reqwest::cli::VpnArgs;
 use crate::chat::{self, Event};
 use crate::contacts::{Contact, Contacts, Identity, safety_number, valid_name};
 use crate::mailbox::{self, Choice, Content};
+use crate::share::{Event as ShareEvent, Side};
 use crate::transfer::{self, Source, Target};
 use crate::{Code, Link, RelayUrl, Route, What, net};
 
@@ -65,6 +67,18 @@ enum Command {
         /// Accept without asking.
         #[arg(short, long)]
         yes: bool,
+        /// Keep watching for messages and files from your contacts (or the
+        /// one given with --from), showing them as they arrive.
+        #[arg(short, long, conflicts_with = "code")]
+        watch: bool,
+        /// With --watch: a desktop notification for each one (it says who
+        /// from, not what).
+        #[arg(long, requires = "watch")]
+        notify: bool,
+        /// For a shared port: the port to open it on here (default: the
+        /// same number, or any free one).
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
         #[command(flatten)]
         link: LinkArgs,
     },
@@ -78,6 +92,48 @@ enum Command {
         code: Vec<String>,
         #[command(flatten)]
         link: LinkArgs,
+    },
+    /// Share a local port (a web server, SSH...) with someone, end to end encrypted
+    #[command(after_help = "Without --to, prints a code for them; they run \
+        `cloak receive CODE` and get the port on their own localhost. With --to, \
+        your contact runs `cloak receive --from` with your name, and can come back \
+        while this keeps running. Only this one port is reachable, nothing else.")]
+    Share {
+        /// The port to share, like 8080 (or HOST:PORT, like 192.168.1.5:22).
+        port: String,
+        /// Share with this contact (see `cloak pair`) instead of with a code.
+        #[arg(long, value_name = "NAME")]
+        to: Option<String>,
+        #[command(flatten)]
+        link: LinkArgs,
+    },
+    /// Encrypt a file for contacts or with a passphrase, to send any way you like
+    #[command(
+        after_help = "The result is a standard age file (age-encryption.org): \
+        `cloak open` opens it, and so does the age tool. `--to me` seals it for \
+        yourself. Your age key, for people who use age, is in `cloak contacts`."
+    )]
+    Seal {
+        /// The file to seal (`-` for stdin).
+        file: String,
+        /// Who can open it: a contact, `me`, or an age key (age1...). Repeat
+        /// for several.
+        #[arg(long, value_name = "NAME|KEY", required_unless_present = "passphrase")]
+        to: Vec<String>,
+        /// Seal it with a passphrase instead (asked for, or $CLOAK_PASSPHRASE).
+        #[arg(short, long, conflicts_with = "to")]
+        passphrase: bool,
+        /// Where to write it (`-` for stdout). Default: FILE.age.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Open a file sealed for you (or with a passphrase)
+    Open {
+        /// The sealed file (`-` for stdin).
+        file: String,
+        /// Where to write it (`-` for stdout). Default: its name without .age.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Leave an end-to-end encrypted message for a contact
     #[command(
@@ -118,6 +174,10 @@ enum Command {
         /// Address to listen on.
         #[arg(long, env = "CLOAK_RELAY_LISTEN", default_value = "127.0.0.1:4000")]
         listen: String,
+        /// Most the mailboxes hold together, in MB (in memory); past it,
+        /// the oldest items are dropped.
+        #[arg(long, value_name = "MB", default_value_t = 1024)]
+        storage: u64,
     },
 }
 
@@ -208,15 +268,36 @@ async fn run(command: Command) -> Result<(), String> {
             link,
         } => send(&path, to.as_deref(), wait, &link).await,
         Command::Receive {
+            watch: true,
+            from,
+            output,
+            yes,
+            notify,
+            link,
+            ..
+        } => receive_watch(from, output, yes, notify, &link).await,
+        Command::Receive {
             code,
             from: Some(name),
             output,
             yes,
+            port,
             link,
+            ..
         } if code.is_empty() => {
             let (me, them) = (me()?, contact(&name)?);
             let link = link.link().await?;
-            if collect(&link, &me, &them, output.as_deref(), yes, false).await? > 0 {
+            // Opened first: nothing left meanwhile is missed.
+            let mut watcher = mailbox::Watcher::open(&link, &me, &them).await.ok();
+            if collect(
+                &link,
+                &me,
+                &them,
+                &mut Collect::files(output.as_deref(), yes),
+            )
+            .await?
+                > 0
+            {
                 return Ok(());
             }
             eprintln!("Waiting for {} to send (Ctrl-C to cancel)...", them.name);
@@ -227,11 +308,14 @@ async fn run(command: Command) -> Result<(), String> {
                     met = &mut meet => {
                         let (mut session, _) = met?;
                         let offer = crate::read_offer(&mut session).await?;
-                        return receive_offer(session, offer, output, yes).await;
+                        return receive_offer(session, offer, output, yes, port).await;
                     }
-                    // Left in the mailbox just as you started waiting.
-                    () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                        if collect(&link, &me, &them, output.as_deref(), yes, false).await? > 0 {
+                    // Left in the mailbox (they found nobody waiting).
+                    open = mailbox::changed(&mut watcher, mailbox::RECHECK) => {
+                        if !open {
+                            watcher = mailbox::Watcher::open(&link, &me, &them).await.ok();
+                        }
+                        if collect(&link, &me, &them, &mut Collect::files(output.as_deref(), yes)).await? > 0 {
                             return Ok(());
                         }
                     }
@@ -255,7 +339,13 @@ async fn run(command: Command) -> Result<(), String> {
             let link = link.link().await?;
             let mut got = 0;
             for them in &list.list {
-                got += collect(&link, &me, them, output.as_deref(), yes, false).await?;
+                got += collect(
+                    &link,
+                    &me,
+                    them,
+                    &mut Collect::files(output.as_deref(), yes),
+                )
+                .await?;
             }
             if got == 0 {
                 eprintln!(
@@ -282,25 +372,35 @@ async fn run(command: Command) -> Result<(), String> {
             let link = link.link().await?;
             mailbox::leave(&link, &me, &them, Content::Message(&text), &mut |_, _| {}).await?;
             eprintln!("Left for {}, end to end encrypted.", them.name);
+            eprintln!("{MAILBOX_NOTE}");
             Ok(())
         }
         Command::Receive {
             code,
             output,
             yes,
+            port,
             link,
             ..
-        } => receive(&code.join("-"), output, yes, &link).await,
+        } => receive(&code.join("-"), output, yes, port, &link).await,
+        Command::Share { port, to, link } => share(&port, to.as_deref(), &link).await,
         Command::Chat { code, link } if code.is_empty() => host_chat(&link).await,
         Command::Chat { code, link } => {
             let arg = code.join("-");
             match Code::parse(&arg) {
-                Ok(_) => receive(&arg, None, true, &link).await,
+                Ok(_) => receive(&arg, None, true, None, &link).await,
                 Err(e) if code.len() > 1 || arg.starts_with(|c: char| c.is_ascii_digit()) => Err(e),
                 Err(_) => contact_chat(&arg, &link).await,
             }
         }
         Command::Pair { code, name, link } => pair(&code.join("-"), name, &link).await,
+        Command::Seal {
+            file,
+            to,
+            passphrase,
+            output,
+        } => seal(&file, &to, passphrase, output),
+        Command::Open { file, output } => open_sealed(&file, output),
         Command::Contacts { action: None } => list_contacts(),
         Command::Contacts {
             action: Some(ContactsAction::Remove { name }),
@@ -313,7 +413,7 @@ async fn run(command: Command) -> Result<(), String> {
             eprintln!("Removed {name}.");
             Ok(())
         }
-        Command::Relay { listen } => {
+        Command::Relay { listen, storage } => {
             let listener = tokio::net::TcpListener::bind(&listen)
                 .await
                 .map_err(|e| format!("{listen}: {e}"))?;
@@ -321,7 +421,7 @@ async fn run(command: Command) -> Result<(), String> {
                 "cloak relay: listening on ws://{}",
                 listener.local_addr().map_err(|e| e.to_string())?
             );
-            crate::relay::serve(listener)
+            crate::relay::serve_with(listener, storage.saturating_mul(1 << 20))
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -401,10 +501,11 @@ async fn send(path: &str, to: Option<&str>, wait: bool, args: &LinkArgs) -> Resu
                     end_progress();
                     result?;
                     eprintln!(
-                        "{} isn't online, so it's waiting in their mailbox (end to end encrypted, kept 7 days) \
+                        "{} isn't online, so it's waiting in their mailbox (end to end encrypted) \
                          until they run `cloak receive`.",
                         them.name
                     );
+                    eprintln!("{MAILBOX_NOTE}");
                     return Ok(());
                 }
             }
@@ -458,12 +559,95 @@ async fn receive(
     code: &str,
     output: Option<PathBuf>,
     yes: bool,
+    port: Option<u16>,
     args: &LinkArgs,
 ) -> Result<(), String> {
     let code = Code::parse(code)?;
     let link = args.link().await?;
     let (session, offer) = link.join(&code).await?;
-    receive_offer(session, offer, output, yes).await
+    receive_offer(session, offer, output, yes, port).await
+}
+
+/// `cloak share`: offers a port, to a contact (again each time they come)
+/// or with a code (once).
+async fn share(port: &str, to: Option<&str>, args: &LinkArgs) -> Result<(), String> {
+    let (target, label) = match port.parse::<u16>() {
+        Ok(p) => (format!("127.0.0.1:{p}"), p.to_string()),
+        Err(_)
+            if port
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| p.parse::<u16>().is_ok()) =>
+        {
+            (port.to_string(), port.to_string())
+        }
+        Err(_) => return Err(format!("{port}: give a port, like 8080, or HOST:PORT")),
+    };
+    if tokio::net::TcpStream::connect(&target).await.is_err() {
+        eprintln!("(nothing answers on {target} yet: start it, the share is ready when you do)");
+    }
+    let link = args.link().await?;
+    let Some(name) = to else {
+        let (code, waiting) = link.open().await?;
+        eprintln!(
+            "Sharing {target}. On the other computer, run:\n\n    cloak receive {code}\n\nWaiting for them (Ctrl-C to cancel)..."
+        );
+        let mut session = waiting.establish().await?;
+        crate::offer_share(&mut session, &label).await?;
+        eprintln!("Connected, end to end encrypted. Ctrl-C stops sharing.");
+        let result = crate::share::run(session, Side::Sharer(target), &mut share_events()).await;
+        end_progress();
+        result?;
+        eprintln!("They left: the share is over.");
+        return Ok(());
+    };
+    let (me, them) = (me()?, contact(name)?);
+    eprintln!(
+        "Sharing {target} with {}: they run `cloak receive --from` with your name. \
+         Ctrl-C stops sharing.",
+        them.name
+    );
+    loop {
+        let mut session = match link.meet(&me, &them).await {
+            Ok((session, _)) => session,
+            Err(e) if e.contains("didn't come within") => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = crate::offer_share(&mut session, &label).await {
+            eprintln!("({}: {e})", them.name);
+            continue;
+        }
+        eprintln!("{} connected, end to end encrypted.", them.name);
+        let result =
+            crate::share::run(session, Side::Sharer(target.clone()), &mut share_events()).await;
+        end_progress();
+        match result {
+            Ok(()) => eprintln!("{} left; still sharing.", them.name),
+            Err(e) => eprintln!("({} left: {e}; still sharing)", them.name),
+        }
+    }
+}
+
+/// Shows a share's connections: a line kept up to date on a terminal.
+fn share_events() -> impl FnMut(ShareEvent) + Send {
+    let tty = io::stderr().is_terminal();
+    let mut last_refused = String::new();
+    move |e| match e {
+        ShareEvent::Opened(n) | ShareEvent::Closed(n) if tty => {
+            eprint!(
+                "\r\x1b[2K{n} connection{} open",
+                if n == 1 { "" } else { "s" }
+            );
+            let _ = io::stderr().flush();
+        }
+        ShareEvent::Refused(why) if why != last_refused => {
+            if tty {
+                eprint!("\r\x1b[2K");
+            }
+            eprintln!("couldn't connect to {why} (is it running?)");
+            last_refused = why;
+        }
+        _ => {}
+    }
 }
 
 async fn receive_offer(
@@ -471,7 +655,11 @@ async fn receive_offer(
     offer: crate::Offer,
     output: Option<PathBuf>,
     yes: bool,
+    port: Option<u16>,
 ) -> Result<(), String> {
+    if offer.what == What::Share {
+        return visit(session, &offer, yes, port).await;
+    }
     if offer.what == What::Chat {
         crate::accept_chat(&mut session).await?;
         return talk(
@@ -504,6 +692,52 @@ async fn receive_offer(
         }
         Target::Stdout => eprintln!("Received, checksum verified."),
     }
+    Ok(())
+}
+
+/// Opens a shared port here.
+async fn visit(
+    mut session: crate::Session,
+    offer: &crate::Offer,
+    yes: bool,
+    port: Option<u16>,
+) -> Result<(), String> {
+    let label = transfer::clean(&offer.name);
+    if !yes
+        && !confirm(&format!(
+            "The other side is sharing {label}. Open it on this computer?"
+        ))?
+    {
+        let _ = crate::decline(&mut session).await;
+        session.close().await;
+        return Err("declined".into());
+    }
+    let wanted = port.or_else(|| label.rsplit(':').next().and_then(|p| p.parse().ok()));
+    let listener = match wanted {
+        Some(p) => match tokio::net::TcpListener::bind(("127.0.0.1", p)).await {
+            Ok(l) => l,
+            Err(e) if port.is_some() => {
+                let _ = crate::decline(&mut session).await;
+                return Err(format!("port {p}: {e}"));
+            }
+            Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .map_err(|e| e.to_string())?,
+        },
+        None => tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(|e| e.to_string())?,
+    };
+    let here = listener.local_addr().map_err(|e| e.to_string())?.port();
+    crate::accept_chat(&mut session).await?;
+    eprintln!(
+        "Connected, end to end encrypted. {label} is open here as localhost:{here} \
+         (in a browser: http://localhost:{here}). Ctrl-C stops."
+    );
+    let result = crate::share::run(session, Side::Visitor(listener), &mut share_events()).await;
+    end_progress();
+    result?;
+    eprintln!("The share is over.");
     Ok(())
 }
 
@@ -564,6 +798,10 @@ fn contact(name: &str) -> Result<Contact, String> {
 fn list_contacts() -> Result<(), String> {
     let me = me()?;
     let list = Contacts::load(&store()?).map_err(|e| e.to_string())?;
+    eprintln!(
+        "Your key, for sealing with the age tool: {}",
+        crate::seal::recipient(me.public())
+    );
     if list.list.is_empty() {
         eprintln!("No contacts yet: pair with someone with `cloak pair`.");
         return Ok(());
@@ -580,6 +818,160 @@ fn list_contacts() -> Result<(), String> {
         println!("{:width$}  {}", c.name, safety_number(me.public(), &c.key));
     }
     Ok(())
+}
+
+/// `cloak seal`.
+fn seal(
+    file: &str,
+    to: &[String],
+    passphrase: bool,
+    output: Option<PathBuf>,
+) -> Result<(), String> {
+    let recipients = to
+        .iter()
+        .map(|t| {
+            if t.starts_with("age1") {
+                return Ok(t.clone());
+            }
+            let me_too = t == "me" && contact(t).is_err();
+            let key = if me_too {
+                *me()?.public()
+            } else {
+                contact(t)?.key
+            };
+            Ok(crate::seal::recipient(&key))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let pass = if passphrase {
+        Some(ask_passphrase(true)?)
+    } else {
+        None
+    };
+    let output = output.unwrap_or_else(|| {
+        if file == "-" {
+            PathBuf::from("-")
+        } else {
+            PathBuf::from(format!("{file}.age"))
+        }
+    });
+    if output.as_os_str() == "-" && io::stdout().is_terminal() {
+        return Err("not writing a sealed file to the terminal: give -o FILE".into());
+    }
+    let mut input = open_input(file)?;
+    write_output(&output, |w| match &pass {
+        Some(p) => crate::seal::seal_with_passphrase(p, &mut input, w),
+        None => crate::seal::seal_for(&recipients, &mut input, w),
+    })?;
+    if output.as_os_str() != "-" {
+        let who = if passphrase {
+            "with the passphrase".to_string()
+        } else {
+            format!("for {}", to.join(", "))
+        };
+        eprintln!(
+            "Sealed {who}: {}. Send it any way you like; `cloak open` opens it.",
+            output.display()
+        );
+    }
+    Ok(())
+}
+
+/// `cloak open`.
+fn open_sealed(file: &str, output: Option<PathBuf>) -> Result<(), String> {
+    let me = me()?;
+    let output = match output {
+        Some(o) => o,
+        None if file == "-" => PathBuf::from("-"),
+        None => match file.strip_suffix(".age") {
+            Some(name) if !name.is_empty() => PathBuf::from(name),
+            _ => return Err(format!("{file}: where to? Give -o FILE")),
+        },
+    };
+    let mut input = open_input(file)?;
+    let mut lock = None;
+    write_output(&output, |w| {
+        lock = Some(crate::seal::open(
+            &me,
+            &mut || ask_passphrase(false),
+            &mut input,
+            w,
+        )?);
+        Ok(())
+    })?;
+    if output.as_os_str() != "-" {
+        eprintln!("Opened: {}.", output.display());
+    }
+    Ok(())
+}
+
+fn open_input(file: &str) -> Result<Box<dyn io::Read>, String> {
+    if file == "-" {
+        return Ok(Box::new(io::stdin().lock()));
+    }
+    let f = std::fs::File::open(file).map_err(|e| format!("{file}: {e}"))?;
+    Ok(Box::new(io::BufReader::new(f)))
+}
+
+/// Writes to `output` (`-`: stdout) through a temporary file, so a failure
+/// leaves nothing half-written; never over an existing file.
+fn write_output(
+    output: &std::path::Path,
+    write: impl FnOnce(&mut dyn io::Write) -> Result<(), String>,
+) -> Result<(), String> {
+    if output.as_os_str() == "-" {
+        let mut out = io::stdout().lock();
+        write(&mut out)?;
+        return out.flush().map_err(|e| e.to_string());
+    }
+    if output.exists() {
+        return Err(format!(
+            "{} exists: give another name with -o",
+            output.display()
+        ));
+    }
+    let name = output
+        .file_name()
+        .ok_or_else(|| format!("{}: not a file name", output.display()))?;
+    let part = output.with_file_name(format!(".{}.cloak-part", name.to_string_lossy()));
+    let file = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+    let mut w = io::BufWriter::new(file);
+    let result = write(&mut w).and_then(|()| w.flush().map_err(|e| e.to_string()));
+    drop(w);
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    std::fs::rename(&part, output).map_err(|e| format!("{}: {e}", output.display()))
+}
+
+/// A passphrase from $CLOAK_PASSPHRASE or the terminal (twice, when
+/// choosing one).
+fn ask_passphrase(choosing: bool) -> Result<String, String> {
+    if let Ok(p) = std::env::var("CLOAK_PASSPHRASE") {
+        if p.is_empty() {
+            return Err("CLOAK_PASSPHRASE is empty".into());
+        }
+        return Ok(p);
+    }
+    let ask = |q: &str| {
+        rpassword::prompt_password(q)
+            .map_err(|e| format!("couldn't ask for the passphrase ({e}): set CLOAK_PASSPHRASE"))
+    };
+    let p = ask("Passphrase: ")?;
+    if p.is_empty() {
+        return Err("an empty passphrase".into());
+    }
+    if choosing {
+        if p.chars().count() < 8 {
+            eprintln!(
+                "(that's short: anyone with the file can try passphrases as fast as they like)"
+            );
+        }
+        if ask("Again: ")? != p {
+            return Err("the two passphrases differ".into());
+        }
+    }
+    Ok(p)
 }
 
 fn ask_name() -> Result<String, String> {
@@ -652,6 +1044,11 @@ async fn pair(code: &str, name: Option<String>, args: &LinkArgs) -> Result<(), S
     Ok(())
 }
 
+/// Printed when something is left in a mailbox.
+const MAILBOX_NOTE: &str = "Note: mailboxes are best effort. Items are kept up to 7 days, and if \
+    a mailbox or the relay runs out of room, the oldest items are dropped first. \
+    For something important, send it while they're online (--wait).";
+
 /// How long ago, roughly.
 fn ago(at: u64) -> String {
     let now = std::time::SystemTime::now()
@@ -670,14 +1067,45 @@ fn ago(at: u64) -> String {
 /// Collects what `them` left for you: messages are printed; files are
 /// saved (asking first, unless `yes`), or left for later with
 /// `messages_only`. Returns how many items it collected.
+/// How [`collect`] treats what it finds.
+struct Collect<'a> {
+    output: Option<&'a std::path::Path>,
+    yes: bool,
+    messages_only: bool,
+    /// While watching: items already asked about (not asked again), and
+    /// whether to show a desktop notification for each new one.
+    watching: Option<(&'a mut HashSet<String>, bool)>,
+}
+
+impl<'a> Collect<'a> {
+    fn files(output: Option<&'a std::path::Path>, yes: bool) -> Self {
+        Collect {
+            output,
+            yes,
+            messages_only: false,
+            watching: None,
+        }
+    }
+
+    fn messages() -> Self {
+        Collect {
+            output: None,
+            yes: true,
+            messages_only: true,
+            watching: None,
+        }
+    }
+}
+
 async fn collect(
     link: &Link,
     me: &Identity,
     them: &Contact,
-    output: Option<&std::path::Path>,
-    yes: bool,
-    messages_only: bool,
+    how: &mut Collect<'_>,
 ) -> Result<usize, String> {
+    let (output, yes, messages_only) = (how.output, how.yes, how.messages_only);
+    let notify = how.watching.as_ref().is_some_and(|(_, n)| *n);
+    let mut asked = how.watching.as_mut().map(|(a, _)| &mut **a);
     let mut left = 0;
     let mut choose = |h: &mailbox::Header| -> Result<Choice, String> {
         let offer = &h.offer;
@@ -687,6 +1115,25 @@ async fn collect(
         if messages_only || !matches!(offer.what, What::File | What::Folder | What::Stream) {
             left += 1;
             return Ok(Choice::Leave);
+        }
+        if let Some(asked) = asked.as_deref_mut() {
+            if asked.contains(&h.id) {
+                return Ok(Choice::Leave);
+            }
+            asked.insert(h.id.clone());
+            if notify {
+                desktop_notification(&format!("{} sent you {}", them.name, describe(offer)));
+            }
+            if !yes && !io::stdin().is_terminal() {
+                eprintln!(
+                    "{} left you {} {}: `cloak receive --from {}` saves it.",
+                    them.name,
+                    describe(offer),
+                    ago(h.at),
+                    them.name
+                );
+                return Ok(Choice::Leave);
+            }
         }
         let target = Target::for_offer(offer, output)?;
         let question = format!(
@@ -707,6 +1154,9 @@ async fn collect(
     end_progress();
     let collected = result?;
     for c in &collected {
+        if notify && c.data.is_some() {
+            desktop_notification(&format!("A message from {}", them.name));
+        }
         match (&c.data, &c.saved) {
             (Some(data), _) => println!(
                 "{} ({}): {}",
@@ -731,18 +1181,157 @@ async fn collect(
     Ok(collected.len())
 }
 
+/// `cloak receive --watch`: shows what contacts leave as it arrives.
+async fn receive_watch(
+    from: Option<String>,
+    output: Option<PathBuf>,
+    yes: bool,
+    notify: bool,
+    args: &LinkArgs,
+) -> Result<(), String> {
+    let me = me()?;
+    let contacts = match &from {
+        Some(name) => vec![contact(name)?],
+        None => Contacts::load(&store()?).map_err(|e| e.to_string())?.list,
+    };
+    if contacts.is_empty() {
+        return Err("no contacts to watch: pair with someone first (`cloak pair`)".into());
+    }
+    let link = args.link().await?;
+    let names: Vec<&str> = contacts.iter().map(|c| c.name.as_str()).collect();
+    eprintln!(
+        "Watching for messages and files from {} (Ctrl-C to stop)...",
+        names.join(", ")
+    );
+    let mut asked = HashSet::new();
+    let mut unreachable = false;
+    let mut watchers: Vec<Option<mailbox::Watcher>> = contacts.iter().map(|_| None).collect();
+    loop {
+        let mut failed = false;
+        // Opened before collecting: nothing left meanwhile is missed.
+        for (watcher, them) in watchers.iter_mut().zip(&contacts) {
+            if watcher.as_ref().is_some_and(|w| w.is_open()) {
+                continue;
+            }
+            *watcher = match mailbox::Watcher::open(&link, &me, them).await {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    if !unreachable && !failed {
+                        eprintln!("({e}: trying again)");
+                    }
+                    failed = true;
+                    None
+                }
+            };
+        }
+        for them in &contacts {
+            let mut how = Collect {
+                output: output.as_deref(),
+                yes,
+                messages_only: false,
+                watching: Some((&mut asked, notify)),
+            };
+            if let Err(e) = collect(&link, &me, them, &mut how).await {
+                if !unreachable && !failed {
+                    eprintln!("({e}: trying again)");
+                }
+                failed = true;
+            }
+        }
+        unreachable = failed;
+        // Until the relay says something arrived for any of them.
+        let open: Vec<_> = watchers
+            .iter_mut()
+            .flatten()
+            .map(|w| Box::pin(w.changed(mailbox::RECHECK)))
+            .collect();
+        if failed || open.is_empty() {
+            drop(open);
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        } else {
+            futures_util::future::select_all(open).await;
+        }
+    }
+}
+
+/// A desktop notification, if the system has a way (best effort).
+fn desktop_notification(text: &str) {
+    let mut cmd;
+    #[cfg(target_os = "macos")]
+    {
+        cmd = std::process::Command::new("osascript");
+        cmd.args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 1 of argv) with title \"cloak\"",
+            "-e",
+            "end run",
+            text,
+        ]);
+    }
+    #[cfg(windows)]
+    {
+        cmd = std::process::Command::new("powershell");
+        cmd.env("CLOAK_NOTE", text).args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $n = New-Object System.Windows.Forms.NotifyIcon; \
+             $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; \
+             $n.ShowBalloonTip(8000, 'cloak', $env:CLOAK_NOTE, 'Info'); Start-Sleep 9; $n.Dispose()",
+        ]);
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        cmd = std::process::Command::new("notify-send");
+        cmd.args(["--app-name=cloak", "cloak", text]);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    std::thread::spawn(move || {
+        let _ = cmd.status();
+    });
+}
+
 async fn contact_chat(name: &str, args: &LinkArgs) -> Result<(), String> {
     let (me, them) = (me()?, contact(name)?);
     let link = args.link().await?;
     // Messages left while you were away first; the chat goes ahead without.
-    if let Err(e) = collect(&link, &me, &them, None, true, true).await {
+    if let Err(e) = collect(&link, &me, &them, &mut Collect::messages()).await {
         eprintln!("(couldn't check for messages from {}: {e})", them.name);
     }
-    eprintln!(
-        "Waiting for {} to join the chat (Ctrl-C to cancel)...",
-        them.name
+    let note = format!(
+        "safety number {} · nothing is stored",
+        safety_number(me.public(), &them.key)
     );
-    let (mut session, leads) = link.meet(&me, &them).await?;
+    let met = link.meet_now(&me, &them).await?;
+    if met.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        let dir = store()?;
+        let offline = crate::chat_ui::Offline {
+            link: &link,
+            me: &me,
+            them: &them,
+            dir: &dir,
+        };
+        let note = format!(
+            "safety number {} · messages left while they're away stay in their mailbox up to 7 days",
+            safety_number(me.public(), &them.key)
+        );
+        return crate::chat_ui::run_offline(offline, &note).await;
+    }
+    let (mut session, leads) = match met {
+        Some(met) => met,
+        None => {
+            eprintln!(
+                "Waiting for {} to join the chat (Ctrl-C to cancel)...",
+                them.name
+            );
+            link.meet(&me, &them).await?
+        }
+    };
     if leads {
         crate::offer_chat(&mut session).await?;
     } else {
@@ -756,9 +1345,5 @@ async fn contact_chat(name: &str, args: &LinkArgs) -> Result<(), String> {
         }
         crate::accept_chat(&mut session).await?;
     }
-    let note = format!(
-        "safety number {} · nothing is stored",
-        safety_number(me.public(), &them.key)
-    );
     talk(session, &them.name, &note).await
 }

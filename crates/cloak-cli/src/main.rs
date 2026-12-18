@@ -22,10 +22,15 @@ One program
 End to end encrypted, with a short code or a contact
   send FILE|FOLDER|-   Send to someone; they run `cloak receive CODE`
   receive [CODE]       Receive with a code, or collect what contacts left you
+                       (--watch keeps watching, --notify shows notifications)
   chat [CODE|NAME]     Start a chat, or join one
   pair [CODE]          Pair once; then `send --to NAME`, `receive --from NAME`,
                        `chat NAME` need no code, and work while they're offline
   message NAME TEXT    Leave a message for a contact
+  share PORT           Share a local port (web server, SSH...); they open it
+                       with `cloak receive`
+  seal FILE --to NAME  Encrypt a file for contacts (or --passphrase), to send
+                       any way; `cloak open FILE.age` opens it
   contacts             Who you've paired with
   relay                Run your own relay for these
 
@@ -120,9 +125,8 @@ fn main() -> ExitCode {
         "tunnel" => cloak_tunnel::main_from(rest(2, "cloak tunnel"), &["tunnel"]),
         "run" | "socks" | "connect" => cloak_tunnel::main_from(rest(1, "cloak"), &["tunnel"]),
         "vpn" => cloak_vpn::main_from(rest(2, "cloak vpn"), &["vpn"]),
-        "send" | "receive" | "chat" | "pair" | "message" | "msg" | "contacts" | "relay" => {
-            cloak_send::main_from(rest(1, "cloak"))
-        }
+        "send" | "receive" | "chat" | "pair" | "message" | "msg" | "share" | "seal" | "open"
+        | "contacts" | "relay" => cloak_send::main_from(rest(1, "cloak")),
         c if VPN.contains(&c) => cloak_vpn::main_from(rest(1, "cloak"), &["vpn"]),
         "-V" | "--version" | "version" => {
             // Release builds say which channel they're from.

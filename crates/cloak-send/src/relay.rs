@@ -28,6 +28,11 @@
 //!   order, then the reply.
 //! - `{"op":"delete","id":ID}`.
 //! - Complete items are kept for [`KEEP`], unfinished ones for [`UNFINISHED`].
+//! - `/v1/box/<id>?watch` only listens: the relay sends `{"new":true}` on it
+//!   each time an item in that mailbox is complete.
+//! - Mailboxes are best effort: a full mailbox drops its oldest complete
+//!   items to make room for a new one, and when all mailboxes together
+//!   pass the relay's storage limit, the oldest items anywhere are dropped.
 
 use std::collections::HashMap;
 use std::io;
@@ -57,6 +62,9 @@ pub const ITEM_MAX: u64 = 32 << 20;
 /// Most a mailbox holds, in bytes and in items.
 pub const MAILBOX_MAX: u64 = 64 << 20;
 pub const MAILBOX_ITEMS: usize = 100;
+/// Most all of a `cloak relay`'s mailboxes hold together, by default (in
+/// memory); past it, the oldest items are dropped. The hosted relay's is 4 GB.
+pub const STORAGE_MAX: u64 = 1 << 30;
 /// How long a mailbox keeps an item.
 pub const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How long an item that's still being uploaded is kept.
@@ -105,8 +113,11 @@ struct Waiting {
 struct Hub {
     channels: Mutex<HashMap<u32, Waiting>>,
     mailboxes: Mutex<HashMap<String, Vec<Item>>>,
+    /// Woken when an item in that mailbox is complete.
+    watchers: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     next_id: AtomicU64,
     tap: Option<Tap>,
+    storage_max: u64,
 }
 
 /// An item in a mailbox.
@@ -125,13 +136,23 @@ pub type Tap = Arc<Mutex<Vec<u8>>>;
 /// Runs a relay on `listener` (plain WebSockets: put a TLS proxy in front
 /// of it for `wss://`).
 pub async fn serve(listener: TcpListener) -> io::Result<()> {
-    serve_tapped(listener, None).await
+    serve_with(listener, STORAGE_MAX).await
+}
+
+/// Like [`serve`], keeping at most `storage_max` bytes in mailboxes.
+pub async fn serve_with(listener: TcpListener, storage_max: u64) -> io::Result<()> {
+    run(listener, None, storage_max).await
 }
 
 #[doc(hidden)]
 pub async fn serve_tapped(listener: TcpListener, tap: Option<Tap>) -> io::Result<()> {
+    run(listener, tap, STORAGE_MAX).await
+}
+
+async fn run(listener: TcpListener, tap: Option<Tap>, storage_max: u64) -> io::Result<()> {
     let hub = Arc::new(Hub {
         tap,
+        storage_max,
         ..Hub::default()
     });
     loop {
@@ -159,11 +180,16 @@ async fn connection(hub: Arc<Hub>, stream: TcpStream) -> io::Result<()> {
         Open(u32, u64, oneshot::Receiver<Ws>),
         Join(oneshot::Sender<Ws>),
         Mailbox(String),
+        Watch(String),
     }
     let mut plan = None;
     let callback = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
         if let Some(id) = parse_mailbox(req.uri().path()) {
-            plan = Some(Plan::Mailbox(id));
+            plan = Some(if req.uri().query() == Some("watch") {
+                Plan::Watch(id)
+            } else {
+                Plan::Mailbox(id)
+            });
             return Ok(resp);
         }
         let (channel, role) = parse_path(req.uri().path()).ok_or_else(|| {
@@ -209,6 +235,7 @@ async fn connection(hub: Arc<Hub>, stream: TcpStream) -> io::Result<()> {
     };
     match plan {
         Some(Plan::Mailbox(id)) => mailbox(&hub, &id, ws).await,
+        Some(Plan::Watch(id)) => watch(&hub, &id, ws).await,
         Some(Plan::Join(sender)) => {
             if let Err(mut ws) = sender.send(ws) {
                 let _ = ws.close(None).await;
@@ -283,7 +310,16 @@ async fn mailbox(hub: &Hub, id: &str, mut ws: Ws) -> io::Result<()> {
                 },
                 Message::Text(text) => match serde_json::from_str::<Command>(&text) {
                     Err(_) => vec![reply_error("bad command")],
-                    Ok(c) => command(items, &c.op, &c.id),
+                    Ok(c) => {
+                        let replies = command(items, &c.op, &c.id);
+                        if c.op == "end" {
+                            evict(&mut boxes, hub.storage_max);
+                            if let Some(n) = hub.watchers.lock().unwrap().get(id) {
+                                n.notify_waiters();
+                            }
+                        }
+                        replies
+                    }
                 },
                 Message::Close(_) => break,
                 _ => vec![],
@@ -300,6 +336,81 @@ async fn mailbox(hub: &Hub, id: &str, mut ws: Ws) -> io::Result<()> {
     Ok(())
 }
 
+/// Tells a watcher each time an item in mailbox `id` is complete.
+async fn watch(hub: &Hub, id: &str, mut ws: Ws) -> io::Result<()> {
+    let notify = hub
+        .watchers
+        .lock()
+        .unwrap()
+        .entry(id.to_string())
+        .or_default()
+        .clone();
+    let result = async {
+        loop {
+            tokio::select! {
+                () = notify.notified() => {
+                    ws.send(Message::text(r#"{"new":true}"#)).await.map_err(io::Error::other)?;
+                }
+                msg = ws.next() => match msg {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ok(()),
+                    Some(Ok(_)) => {}
+                },
+            }
+        }
+    }
+    .await;
+    drop(notify);
+    let mut watchers = hub.watchers.lock().unwrap();
+    if watchers.get(id).is_some_and(|n| Arc::strong_count(n) == 1) {
+        watchers.remove(id);
+    }
+    result
+}
+
+/// Drops the oldest complete items, in any mailbox, until all of them
+/// together fit in `max`.
+fn evict(boxes: &mut HashMap<String, Vec<Item>>, max: u64) {
+    loop {
+        let total: u64 = boxes.values().flatten().map(|i| i.size).sum();
+        if total <= max {
+            return;
+        }
+        let oldest = boxes
+            .iter()
+            .flat_map(|(b, items)| {
+                items
+                    .iter()
+                    .filter(|i| i.done)
+                    .map(move |i| (i.created, b.clone(), i.id.clone()))
+            })
+            .min();
+        let Some((_, b, id)) = oldest else { return };
+        if let Some(items) = boxes.get_mut(&b) {
+            items.retain(|i| i.id != id);
+        }
+    }
+}
+
+/// Drops this mailbox's oldest complete items (never `keep`) until `need`
+/// more bytes, and one more item with `new_item`, fit. Whether they do.
+fn make_room(items: &mut Vec<Item>, need: u64, new_item: bool, keep: &str) -> bool {
+    loop {
+        let total: u64 = items.iter().map(|i| i.size).sum();
+        if (!new_item || items.len() < MAILBOX_ITEMS) && total + need <= MAILBOX_MAX {
+            return true;
+        }
+        let oldest = items
+            .iter()
+            .filter(|i| i.done && i.id != keep)
+            .min_by_key(|i| i.created)
+            .map(|i| i.id.clone());
+        match oldest {
+            Some(id) => items.retain(|i| i.id != id),
+            None => return false,
+        }
+    }
+}
+
 fn valid_item(id: &str) -> bool {
     id.len() == 32
         && id
@@ -312,15 +423,15 @@ fn chunk(items: &mut Vec<Item>, data: &[u8]) -> Result<(), String> {
         return Err("bad chunk".into());
     }
     let id: String = data[..16].iter().map(|b| format!("{b:02x}")).collect();
-    let total: u64 = items.iter().map(|i| i.size).sum();
-    let Some(item) = items.iter_mut().find(|i| i.id == id && !i.done) else {
+    let Some(size) = items.iter().find(|i| i.id == id && !i.done).map(|i| i.size) else {
         return Ok(()); // dropped earlier: already answered
     };
     let len = (data.len() - 16) as u64;
-    if item.size + len > ITEM_MAX || total + len > MAILBOX_MAX {
+    if size + len > ITEM_MAX || !make_room(items, len, false, &id) {
         items.retain(|i| i.id != id);
         return Err("too big for the mailbox".into());
     }
+    let item = items.iter_mut().find(|i| i.id == id).expect("still there");
     item.size += len;
     item.chunks.push(data[16..].to_vec());
     Ok(())
@@ -345,7 +456,7 @@ fn command(items: &mut Vec<Item>, op: &str, id: &str) -> Vec<Message> {
             if items.iter().any(|i| i.id == id) {
                 return vec![reply_error("that item exists")];
             }
-            if items.len() >= MAILBOX_ITEMS {
+            if !make_room(items, 0, true, id) {
                 return vec![reply_error("the mailbox is full")];
             }
             items.push(Item {
@@ -429,6 +540,50 @@ mod tests {
         assert_eq!(parse_path("/v1/x/send"), None);
         assert_eq!(parse_path("/v2/7/send"), None);
         assert_eq!(parse_path("/v1/7/other"), None);
+    }
+
+    fn item(id: &str, size: u64, done: bool, age: u64) -> Item {
+        Item {
+            id: id.into(),
+            chunks: vec![],
+            size,
+            done,
+            created: std::time::Instant::now() - Duration::from_secs(age),
+        }
+    }
+
+    #[test]
+    fn a_full_mailbox_drops_its_oldest() {
+        let mut items = vec![
+            item("old", 30 << 20, true, 30),
+            item("mid", 30 << 20, true, 20),
+            item("new", 0, false, 0),
+        ];
+        // 4 MB more doesn't fit in 64 MB: the oldest goes, not the upload.
+        assert!(make_room(&mut items, 8 << 20, false, "new"));
+        let ids: Vec<_> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["mid", "new"]);
+        // An upload can't push itself out.
+        let mut alone = vec![item("big", 60 << 20, false, 0)];
+        assert!(!make_room(&mut alone, 8 << 20, false, "big"));
+    }
+
+    #[test]
+    fn a_full_relay_drops_the_oldest_anywhere() {
+        let mut boxes = HashMap::new();
+        boxes.insert(
+            "a".to_string(),
+            vec![item("a1", 100, true, 50), item("a2", 100, true, 10)],
+        );
+        boxes.insert(
+            "b".to_string(),
+            vec![item("b1", 100, true, 30), item("up", 100, false, 60)],
+        );
+        evict(&mut boxes, 250);
+        let mut left: Vec<_> = boxes.values().flatten().map(|i| i.id.as_str()).collect();
+        left.sort();
+        // a1 (oldest complete) and then b1 go; unfinished uploads stay.
+        assert_eq!(left, ["a2", "up"]);
     }
 
     #[test]

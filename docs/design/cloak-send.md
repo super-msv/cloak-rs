@@ -81,6 +81,29 @@ private key the other saved; the lower key initiates.
 - The recipient deletes each item once it's saved, and remembers the IDs it
   has seen (for 8 days), so a relay can't hand the same item over twice.
 - Items are up to 32 MiB (64 MiB per mailbox, 100 items), kept 7 days.
+- Sharing a port (`share.rs`): after a `Share` offer, `Kind::Stream` frames
+  carry `[stream id u32][op][data]`, ops Open (visitor only), Data, Eof
+  (half-close) and Reset. The sharer connects only to the address it chose.
+  Up to 256 connections; a slow connection holds up the others (no per-stream
+  flow control yet).
+- Sealing (`seal.rs`): age files, X25519 recipients from contact keys
+  (bech32 `age1…`), or scrypt with a passphrase. Same static key as Noise;
+  the KDFs are domain-separated. Output goes to a temporary file, renamed
+  only once the whole thing authenticated.
+- Watching: `/v1/box/<id>?watch` is a socket that only listens; the relay
+  sends `{"new":true}` on it when an item there is complete. On Cloudflare it
+  hibernates while idle, so `cloak receive --watch`, offline chat and
+  `receive --from` cost nothing between arrivals (they recheck every
+  10 min anyway, and open the watch before collecting so nothing slips by).
+- Offline chat: `cloak chat NAME` connects at once if they're waiting
+  (`meet_now`); otherwise each line typed is a mailbox message, their
+  mailbox is watched, and `meet` runs meanwhile, so the chat goes
+  live as soon as they open it.
+- Best effort, so the hosted relay can't be filled up: a full mailbox drops
+  its oldest complete items to make room, and one more Durable Object
+  (`Quota`) counts every complete item in every mailbox; past 4 GB (the free
+  plan has 5 GB) it has the oldest items anywhere dropped. `cloak relay` does
+  the same in memory, 1 GB by default (`--storage`). Senders are told.
 - Trade-off: no forward secrecy. Someone who later gets the recipient's
   private key and kept the ciphertext could read the item. A ratchet would fix
   that at the cost of state on both sides; not worth it for occasional files

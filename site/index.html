@@ -292,14 +292,23 @@ Starting a chat. The other person runs:
 <span class="p">$</span> cloak receive --from alex              <span class="c"># sam</span>
 <span class="p">$</span> cloak chat sam
 <span class="p">$</span> cloak contacts   <span class="c"># names and safety numbers</span></pre></div>
-      <div class="panel c3" data-reveal="up" style="--d:.08s"><span class="tag">cloak message</span><h3>When they're offline</h3><p>If a contact isn't online, what you send waits in their mailbox on the relay, and the command returns. Up to 32 MB per item, kept 7 days. <code>--wait</code> waits for them instead.</p>
+      <div class="panel c3" data-reveal="up" style="--d:.08s"><span class="tag">cloak message</span><h3>When they're offline</h3><p>If a contact isn't online, what you send waits in their mailbox on the relay, and the command returns. <code>cloak chat sam</code> works the same way: type away, and it goes live when they join. Up to 32 MB per item, kept 7 days. Mailboxes are best effort: when one, or the relay, runs out of room, the oldest items are dropped first. <code>--wait</code> waits for them instead.</p>
 <pre class="snippet"><span class="p">$</span> cloak send plans.pdf --to sam
 <span class="p">$</span> cloak message sam <span class="s">"plans are in"</span>   <span class="c"># or: cloak msg</span>
 
 <span class="c"># sam, later</span>
 <span class="p">$</span> cloak receive               <span class="c"># from every contact</span>
+<span class="p">$</span> cloak receive --watch --notify   <span class="c"># as it arrives</span>
 <span class="p">$</span> cloak receive --from alex
 <span class="p">$</span> cloak chat alex             <span class="c"># waiting messages first</span></pre></div>
+      <div class="panel c3" data-reveal="up"><span class="tag">cloak share</span><h3>Share a port</h3><p>Show someone your dev server, or let them into SSH, without opening anything to the internet. They get it on their own localhost; only that one port is reachable.</p>
+<pre class="snippet"><span class="p">$</span> cloak share 3000 --to sam
+<span class="p">$</span> cloak receive --from alex   <span class="c"># sam: http://localhost:3000</span></pre></div>
+      <div class="panel c3" data-reveal="up" style="--d:.08s"><span class="tag">cloak receive --watch</span><h3>As it arrives</h3><p>Keep it running and messages and files show up the moment they land: the relay says so, nothing polls. <code>--notify</code> adds desktop notifications that say who, never what.</p>
+<pre class="snippet"><span class="p">$</span> cloak receive --watch --notify</pre></div>
+      <div class="panel c6" data-reveal="up"><span class="tag">cloak seal · cloak open</span><h3>Seal a file, send it any way</h3><p>For email, a USB stick or a shared folder: only the contacts you name (or whoever has the passphrase) can open it. Sealed files are standard <a href="https://age-encryption.org">age</a> files, so the age tool works with them too.</p>
+<pre class="snippet"><span class="p">$</span> cloak seal taxes.pdf --to sam    <span class="c"># taxes.pdf.age</span>
+<span class="p">$</span> cloak open taxes.pdf.age         <span class="c"># sam</span></pre></div>
       <div class="panel c4" data-reveal="up"><span class="tag">pip install cloak-requests</span><h3>Python</h3><p>The same in a few lines. Chat messages arrive as bytes.</p>
 <pre class="snippet"><span class="k">import</span> cloak
 cloak.send(<span class="s">"report.pdf"</span>, on_code=print)

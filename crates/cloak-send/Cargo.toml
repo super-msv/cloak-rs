@@ -1,6 +1,6 @@
 [package]
 name = "cloak-send"
-description = "End-to-end encrypted file transfer, chat and messages, with a short code or paired contacts, live or offline, through cloak's VPN tunnels"
+description = "End-to-end encrypted file transfer, chat, messages and port sharing, with a short code or paired contacts, live or offline, through cloak's VPN tunnels"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,7 +13,13 @@ categories = ["command-line-utilities", "cryptography", "network-programming"]
 [features]
 default = ["cli"]
 # The command line (`cloak send`, `receive`, `chat`, `relay`).
-cli = ["dep:clap", "cloak-reqwest/cli", "dep:tracing-subscriber", "dep:crossterm"]
+cli = [
+    "dep:clap",
+    "cloak-reqwest/cli",
+    "dep:tracing-subscriber",
+    "dep:crossterm",
+    "dep:rpassword",
+]
 
 [dependencies]
 bytes = "1.12.2"
@@ -36,6 +42,9 @@ tokio-rustls = "0.26.6"
 tokio-tungstenite = "0.30.0"
 tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
+age = { version = "0.13.0", default-features = false, features = ["legacy"] }
+bech32 = "0.12.0"
+rpassword = { version = "7.5.5", optional = true }
 
 [dev-dependencies]
 bytes = "1"

@@ -85,6 +85,8 @@ pub enum Kind {
     Bye = 8,
     /// A long-term public key, when pairing.
     Identity = 9,
+    /// Part of a shared port's traffic (see [`share`](crate::share)).
+    Stream = 10,
 }
 
 impl Kind {
@@ -99,6 +101,7 @@ impl Kind {
             7 => Kind::Text,
             8 => Kind::Bye,
             9 => Kind::Identity,
+            10 => Kind::Stream,
             _ => return None,
         })
     }
