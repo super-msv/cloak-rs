@@ -37,8 +37,7 @@ fn main() -> std::process::ExitCode {
                 .on_navigation(|_, url| {
                     matches!(
                         (url.scheme(), url.host_str()),
-                        ("tauri", Some("localhost"))
-                            | ("http" | "https", Some("tauri.localhost"))
+                        ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
                     )
                 })
                 .build(),

@@ -180,10 +180,80 @@ mod windows {
         let ok = unsafe {
             IsWellKnownSid(owner, WinLocalSystemSid) != 0
                 || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
-        };
+        } || an_administrator(owner);
         // SAFETY: allocated by GetNamedSecurityInfoW.
         unsafe { LocalFree(sd) };
         Ok(ok)
+    }
+
+    /// Whether `sid` is a member of the local Administrators group: what an
+    /// administrator makes (`cloak setup` run as one, a config edited in an
+    /// elevated editor) belongs to their own account, not to the group.
+    fn an_administrator(sid: PSID) -> bool {
+        use windows_sys::Win32::NetworkManagement::NetManagement::{
+            LOCALGROUP_MEMBERS_INFO_0, NetApiBufferFree, NetLocalGroupGetMembers,
+        };
+        use windows_sys::Win32::Security::{
+            CreateWellKnownSid, EqualSid, LookupAccountSidW, SID_NAME_USE,
+        };
+        // The group's name (it differs by language), from its SID.
+        let mut admins = [0u8; 68];
+        let mut size = admins.len() as u32;
+        let mut name = [0u16; 256];
+        let mut name_len = name.len() as u32;
+        let mut domain = [0u16; 256];
+        let mut domain_len = domain.len() as u32;
+        let mut kind: SID_NAME_USE = 0;
+        // SAFETY: buffers and their sizes as the calls expect.
+        let named = unsafe {
+            CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                std::ptr::null_mut(),
+                admins.as_mut_ptr().cast(),
+                &mut size,
+            ) != 0
+                && LookupAccountSidW(
+                    std::ptr::null(),
+                    admins.as_mut_ptr().cast(),
+                    name.as_mut_ptr(),
+                    &mut name_len,
+                    domain.as_mut_ptr(),
+                    &mut domain_len,
+                    &mut kind,
+                ) != 0
+        };
+        if !named {
+            return false;
+        }
+        let mut buf: *mut u8 = std::ptr::null_mut();
+        let (mut read, mut total, mut resume) = (0u32, 0u32, 0usize);
+        // SAFETY: a NUL-terminated name; the buffer is freed below.
+        let err = unsafe {
+            NetLocalGroupGetMembers(
+                std::ptr::null(),
+                name.as_ptr(),
+                0,
+                &mut buf,
+                u32::MAX,
+                &mut read,
+                &mut total,
+                &mut resume,
+            )
+        };
+        if err != 0 || buf.is_null() {
+            return false;
+        }
+        // SAFETY: `read` entries of level 0, as asked.
+        let members = unsafe {
+            std::slice::from_raw_parts(buf as *const LOCALGROUP_MEMBERS_INFO_0, read as usize)
+        };
+        // SAFETY: valid SIDs.
+        let found = members
+            .iter()
+            .any(|m| unsafe { EqualSid(m.lgrmi0_sid, sid) } != 0);
+        // SAFETY: allocated by NetLocalGroupGetMembers.
+        unsafe { NetApiBufferFree(buf.cast()) };
+        found
     }
 
     /// Refuses `path` and everything in it unless SYSTEM or Administrators
@@ -198,7 +268,7 @@ mod windows {
         }
         if !owned_by_admins(path)? {
             return Err(format!(
-                "{} doesn't belong to Administrators, so someone else may have changed it: \
+                "{} doesn't belong to an administrator, so someone else may have changed it: \
                  check it and remove it (or `takeown /a /r /f` it) as an administrator",
                 path.display()
             ));
