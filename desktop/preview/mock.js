@@ -11,7 +11,7 @@
   const id = () => Math.random().toString(16).slice(2);
   const msg = (o) => ({ id: id(), state: "", file: null, text: "", kind: "text", mine: false, from: "", ...o });
 
-  const sam = key("a1"), jo = key("b7"), rin = key("c3"), mo = key("d9");
+  const sam = key("a1"), jo = key("b7"), rin = key("c3"), mo = key("d9"), alex = key("e4");
   const history = {
     ["c:" + sam]: [
       msg({ at: now - 86400 * 2, from: "sam", text: "did the build go through?" }),
@@ -23,6 +23,13 @@
       msg({ at: now - 600, mine: true, from: "you", text: "on it now", state: "sent" }),
       msg({ at: now - 540, from: "sam", kind: "file", file: { name: "staging.toml", size: 2310, path: "/tmp/staging.toml", folder: false } }),
       msg({ at: now - 60, mine: true, from: "you", kind: "file", state: "sending", progress: 9_400_000, file: { name: "screen-recording.mp4", size: 24_800_000, path: "/tmp/rec.mp4", folder: false } }),
+    ],
+    ["c:" + alex]: [
+      msg({ at: now - 5400, from: "Alexandra", text: "Morning! I went through the whole migration plan last night and wrote up everything that worried me. Most of it is small, but the part about rotating the relay keys while people are offline needs a proper answer before we ship, otherwise anyone who was away for more than a week loses their queued messages without ever finding out." }),
+      msg({ at: now - 5300, from: "Alexandra", text: "https://example.invalid/a-really-long-link-without-any-spaces-that-should-wrap-somewhere-sensible-instead-of-overflowing" }),
+      msg({ at: now - 900, mine: true, from: "you", text: "Good catch. Let me think about it and come back to you this afternoon.", state: "waiting" }),
+      msg({ at: now - 840, mine: true, from: "you", text: "Also sending the draft now", state: "failed" }),
+      msg({ at: now - 830, mine: true, from: "you", kind: "file", state: "failed", file: { name: "migration-plan-draft-v7-final-final-really-final.pdf", size: 3_120_000, path: "/tmp/x.pdf", folder: false } }),
     ],
     ["c:" + jo]: [
       msg({ at: now - 86400 * 9, from: "jo", text: "here's the photo set" }),
@@ -41,6 +48,7 @@
     { id: "c:" + sam, kind: "contact", name: "sam", key: sam, safety: "41907 22815 63047 90126", unread: 0 },
     { id: "c:" + jo, kind: "contact", name: "jo", key: jo, safety: "12093 88412 50277 31908", unread: 0 },
     { id: "c:" + mo, kind: "contact", name: "mo", key: mo, safety: "77120 04519 38862 11407", unread: 0 },
+    { id: "c:" + alex, kind: "contact", name: "Alexandra Konstantinopoulou-Reyes", key: alex, safety: "50912 77341 09218 66420", unread: 3 },
     {
       id: "g:team", kind: "group", name: "team", unread: 2, members: [
         { name: "you", key: key("ee"), verified: true, me: true },
@@ -49,11 +57,11 @@
         { name: "rin (via sam)", key: rin, verified: false, me: false },
       ],
     },
-  ].map((c) => ({ ...c, last: (history[c.id] || []).slice(-1)[0] || null }));
+  ].map((c) => ({ ...c, last: (history[c.id] || []).slice(-1)[0] || null })).filter(() => !window.MOCK_EMPTY);
 
   const settings = { relay: "wss://relay.cloak-rs.com", vpn: true, notify: true, history: true, downloads: null };
   const emit = (name, payload) => (handlers[name] || []).forEach((f) => f({ payload }));
-  window.MOCK = { emit, history, sam, jo, rin, key, nextJob: () => nextJob };
+  window.MOCK = { emit, history, sam, jo, rin, alex, key, nextJob: () => nextJob };
 
   const answers = {
     overview: () => ({
@@ -63,7 +71,10 @@
     }),
     history: ({ conv }) => history[conv] || [],
     code_open: () => ({ id: nextJob++, code: "7-otter-tulip" }),
-    code_join: () => ({ id: nextJob++, what: window.MOCK_OFFER || "file", name: "plans-final.pdf", size: 2_412_000 }),
+    code_join: () => {
+      if (window.MOCK_JOIN_FAIL) throw "Nobody is waiting on that code. It may have been used already, or it expired.";
+      return { id: nextJob++, what: window.MOCK_OFFER || "file", name: window.MOCK_OFFER === "share" ? "3000" : "plans-final.pdf", size: 2_412_000 };
+    },
     share_to: () => nextJob++,
     share_visit: () => nextJob++,
     group_new: () => "g:team",

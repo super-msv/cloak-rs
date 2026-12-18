@@ -58,6 +58,22 @@ const SCENES = {
     trayPut(502, "Waiting for jo's port", "until they share one", true);
     toast("They're connected: port 3000 is shared.");
   },
+  long: () => openConv("c:" + MOCK.alex),
+  "long-react": () => {
+    openConv("c:" + MOCK.alex);
+    setTimeout(() => { const r = document.querySelector(".row"); r.classList.add("hovered"); placePicker(r, document.querySelector(".timeline")); }, 400);
+  },
+  "empty-rail": () => { window.MOCK_EMPTY = true; refresh().then(home); },
+  "search-none": () => { const s = document.getElementById("search"); s.value = "zed"; s.dispatchEvent(new Event("input")); },
+  "join-fail": () => { window.MOCK_JOIN_FAIL = true; join("4-wrong-code"); },
+  "scrolled": () => {
+    openConv("c:" + MOCK.sam);
+    setTimeout(() => { const t = document.querySelector(".timeline"); t.style.scrollBehavior = "auto"; t.scrollTop = 0; t.dispatchEvent(new Event("scroll")); }, 400);
+  },
+  toasts: () => {
+    toast("Copied the code");
+    toast("Couldn't reach the relay. Check your connection; cloak keeps trying.", true);
+  },
   error: () => {
     toast("Not sent: couldn't reach the relay", true);
     join("7-otter-tulip");

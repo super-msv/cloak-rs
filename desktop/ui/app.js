@@ -101,7 +101,7 @@ function size(n) {
 }
 
 function clock(at) {
-  return new Date(at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return new Date(at * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
 function dayName(at) {
@@ -125,9 +125,21 @@ function when(at) {
 }
 
 function toast(text, bad) {
-  const t = h("div", { class: "toast" + (bad ? " bad" : ""), text });
+  const t = h("div", { class: "toast" + (bad ? " bad" : ""), role: bad ? "alert" : "status" }, icon(bad ? "alert" : "info"), h("span", { text }));
+  const go = () => {
+    if (t.classList.contains("out")) return;
+    t.classList.add("out");
+    setTimeout(() => t.remove(), reduced ? 0 : 260);
+  };
+  t.addEventListener("click", go);
   document.getElementById("toasts").append(t);
-  setTimeout(() => { t.classList.add("out"); setTimeout(() => t.remove(), 300); }, bad ? 6500 : 3800);
+  setTimeout(go, bad ? 6500 : 3800);
+}
+
+// Our own constant strings may mark commands with `backticks`: those are
+// shown as code. Everything stays text nodes.
+function withCode(str) {
+  return str.split("`").map((part, i) => (i % 2 ? h("code", { text: part }) : part));
 }
 
 async function copy(text, what) {
@@ -153,6 +165,8 @@ const S = {
   jobs: new Map(),     // job ID -> listener
   tray: new Map(),     // long-running things shown in the rail
   rows: new Map(),     // message ID -> row element (open conversation)
+  badges: new Map(),   // conv ID -> unread count last shown (pops only when it changes)
+  trayEls: new Map(),  // tray ID -> its element, kept so updates don't replay the entrance
   last: null,          // last message shown (for grouping)
   filter: "",
 };
@@ -183,9 +197,14 @@ function renderRail() {
   const live = [...S.live.entries()].map(([id, l]) => ({ id, kind: "live", name: l.name, last: lastOf(id) }));
   const all = [...live, ...(S.ov ? S.ov.convs : [])].filter((c) => !q || c.name.toLowerCase().includes(q));
   all.sort((a, b) => (b.last ? b.last.at : 0) - (a.last ? a.last.at : 0) || a.name.localeCompare(b.name));
-  if (!all.length) {
+  if (!all.length && q) {
+    nav.append(h("div", { class: "convs-empty quiet", text: `Nothing matches “${S.filter.trim()}”.` }));
+  } else if (!all.length) {
     nav.append(h("div", { class: "convs-empty" },
-      q ? "Nobody by that name." : "Pair with someone to message them here, or send a file with a code from the home screen."));
+      h("div", { class: "glyph" }, icon("handshake")),
+      h("b", { text: "No conversations yet" }),
+      h("p", { text: "Pair with someone to message them any time. To send a file once, a code is enough." }),
+      h("button", { class: "btn small primary", onclick: () => codeOpen("pair") }, "Pair with someone")));
   }
   for (const c of all) {
     const unread = c.id !== S.open && c.unread > 0;
@@ -198,8 +217,9 @@ function renderRail() {
       h("div", { class: "name", text: c.kind === "group" ? c.name : c.name }),
       h("div", { class: "when", text: c.last ? when(c.last.at) : "" }),
       h("div", { class: "preview", text: preview(c.last) || subtitle(c) }),
-      unread ? h("div", { class: "badge", text: c.unread > 99 ? "99+" : c.unread }) : h("div"),
+      unread ? h("div", { class: "badge" + (S.badges.get(c.id) !== c.unread ? " pop" : ""), text: c.unread > 99 ? "99+" : c.unread }) : h("div"),
     );
+    S.badges.set(c.id, unread ? c.unread : 0);
     nav.append(el);
   }
   movePill(false);
@@ -255,12 +275,20 @@ function trayDrop(id) {
 
 function renderTray() {
   const box = document.getElementById("jobs");
-  box.replaceChildren(...[...S.tray.entries()].map(([id, t]) =>
-    h("div", { class: "job" },
-      h("i", { class: "dot" + (t.waiting ? " wait" : "") }),
-      h("div", { class: "what" }, h("b", { text: t.title }), t.detail),
-      h("button", { text: "Stop", onclick: () => { call("cancel", { id }); trayDrop(id); } }),
-    )));
+  for (const [id, el] of S.trayEls) if (!S.tray.has(id)) { el.remove(); S.trayEls.delete(id); }
+  for (const [id, t] of S.tray) {
+    let el = S.trayEls.get(id);
+    if (!el) {
+      el = h("div", { class: "job" }, h("i", { class: "dot" }), h("div", { class: "what" }, h("b"), h("span")),
+        h("button", { text: "Stop", "aria-label": "Stop: " + t.title, onclick: () => { call("cancel", { id }); trayDrop(id); } }));
+      S.trayEls.set(id, el);
+      box.append(el);
+    }
+    el.querySelector(".dot").className = "dot" + (t.waiting ? " wait" : "");
+    el.querySelector(".what b").textContent = t.title;
+    el.querySelector(".what span").textContent = t.detail || "";
+    el.querySelector(".what").title = `${t.title}\n${t.detail || ""}`;
+  }
 }
 
 // ---------------------------------------------------------------- home
@@ -285,19 +313,20 @@ function home() {
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") join(input.value); });
 
   const tile = (ic, title, text, fn) =>
-    h("button", { class: "action", onclick: fn }, icon(ic), h("b", { text: title }), h("span", { text }));
+    h("button", { class: "action", onclick: fn }, h("div", { class: "ai" }, icon(ic)), h("div", { class: "at" }, h("b", { text: title }), h("span", { text })));
   const view = h("section", { class: "home view-in" },
     h("div", { class: "home-inner" },
       h("h1", { text: "Send it privately" }),
       h("p", { class: "lede", text: "End-to-end encrypted files, messages and chat. The relay only ever sees ciphertext." }),
       field,
+      h("div", { class: "section-name", text: "Or start something" }),
       h("div", { class: "actions" },
-        tile("upload", "Send with a code", "Drop a file or folder here, or choose one.", () => pickAndSend()),
-        tile("chat", "Chat with a code", "Talk with anyone, nothing kept.", () => codeOpen("chat")),
-        tile("handshake", "Pair with someone", "Then message them any time.", () => codeOpen("pair")),
-        tile("users", "New group", "Several contacts at once.", newGroup),
-        tile("port", "Share a port", "Your dev server, on their localhost.", shareSheet),
-        tile("lock", "Seal a file", "For email or a USB stick.", sealSheet),
+        tile("upload", "Send with a code", "Drop a file here, or choose one", () => pickAndSend()),
+        tile("chat", "Chat with a code", "With anyone, nothing kept", () => codeOpen("chat")),
+        tile("handshake", "Pair with someone", "Then message them any time", () => codeOpen("pair")),
+        tile("users", "New group", "Several contacts at once", newGroup),
+        tile("port", "Share a port", "Your dev server, on their localhost", () => shareSheet()),
+        tile("lock", "Seal a file", "For email or a USB stick", sealSheet),
       ),
     ),
   );
@@ -324,8 +353,18 @@ async function openConv(id) {
   if (changed) movePill(true);
 
   const tl = h("div", { class: "timeline" }, h("div", { class: "spacer" }), intro(c));
+  const jump = h("button", { class: "jump", title: "Jump to the newest", "aria-label": "Jump to the newest message", tabindex: "-1",
+    onclick: () => { tl.scrollTop = tl.scrollHeight; } }, icon("send"));
   S.stuck = true;
-  tl.addEventListener("scroll", () => { S.stuck = tl.scrollHeight - tl.scrollTop - tl.clientHeight < 140; }, { passive: true });
+  tl.addEventListener("scroll", () => {
+    S.stuck = tl.scrollHeight - tl.scrollTop - tl.clientHeight < 140;
+    jump.classList.toggle("on", !S.stuck);
+    jump.tabIndex = S.stuck ? -1 : 0;
+  }, { passive: true });
+  tl.addEventListener("mouseover", (e) => {
+    const r = e.target.closest && e.target.closest(".row");
+    if (r && r !== tl.lastPicked) { tl.lastPicked = r; placePicker(r, tl); }
+  });
   const ta = h("textarea", { rows: 1, placeholder: placeholder(c), spellcheck: "true" });
   const send = h("button", { class: "send", "aria-label": "Send" }, icon("send"));
   const box = h("div", { class: "compose-box" },
@@ -363,7 +402,7 @@ async function openConv(id) {
   const live = S.live.get(id);
   if (live && live.ended) { ta.disabled = true; ta.placeholder = "This chat has ended"; }
 
-  const view = h("section", { class: "chat view-in" }, header(c), tl, h("div", { class: "composer" }, box, note(c)));
+  const view = h("section", { class: "chat view-in" }, header(c), h("div", { class: "tl-wrap" }, tl, jump), h("div", { class: "composer" }, box, note(c)));
   document.getElementById("main").replaceChildren(view);
 
   const msgs = c.kind === "live" ? (S.live.get(id).msgs || []) : await call("history", { conv: id });
@@ -427,7 +466,8 @@ function addRow(tl, m, c, animate) {
       if (!before.has(k)) changed.add(k);
     }
     const fresh = row(m, c, existing.classList.contains("first"), changed);
-    if (existing.classList.contains("hovered")) fresh.classList.add("hovered");
+    for (const k of ["hovered", "pick-above", "pick-below"]) if (existing.classList.contains(k)) fresh.classList.add(k);
+    if (!existing.classList.contains("last")) fresh.classList.remove("last");
     existing.replaceWith(fresh);
     S.rows.set(m.id, fresh);
     return;
@@ -559,8 +599,20 @@ function stick() {
   if (tl && S.stuck) tl.scrollTop = tl.scrollHeight;
 }
 
+// The reaction picker sits beside a message when there's room, otherwise
+// above it, or below it when the message is at the top of the view.
+function placePicker(r, tl) {
+  const p = r.querySelector(".picker");
+  if (!p) return;
+  r.classList.remove("pick-above", "pick-below");
+  const box = tl.getBoundingClientRect(), b = r.getBoundingClientRect(), w = p.offsetWidth;
+  const fits = r.classList.contains("mine") ? b.left - 6 - w >= box.left + 8 : b.right + 6 + w <= box.right - 8;
+  if (fits) return;
+  r.classList.add(b.top - box.top >= p.offsetHeight + 16 ? "pick-above" : "pick-below");
+}
+
 function row(m, c, first, fresh) {
-  const el = h("div", { class: "row last" + (m.mine ? " mine" : "") + (first ? " first" : ""), style: hues(m.from) });
+  const el = h("div", { class: "row last" + (m.mine ? " mine" : "") + (first ? " first" : "") + (m.state === "failed" ? " failed" : "") + (m.state === "waiting" ? " waiting" : ""), style: hues(m.from) });
   if (first && !m.mine && (c.kind === "group")) el.append(h("div", { class: "from", text: m.from }));
   if (m.kind === "file" && m.file && m.file.path && MEDIA.test(m.file.path) && m.state !== "failed") el.append(mediaCard(m));
   else if (m.kind === "file") el.append(fileCard(m));
@@ -571,9 +623,9 @@ function row(m, c, first, fresh) {
   const meta = h("div", { class: "meta" }, clock(m.at));
   if (m.mine) {
     if (m.state === "sending") meta.append(icon("clock"));
-    else if (m.state === "waiting") meta.append(" waiting for them to come online");
-    else if (m.state === "failed") meta.append(h("span", { class: "failed" }, "Not sent"));
-    else meta.append(icon("check"));
+    else if (m.state === "waiting") meta.append(h("span", { text: c.kind === "group" ? "Waiting for them to come online" : `Waiting for ${c.name} to come online` }));
+    else if (m.state === "failed") meta.append(h("span", { class: "failed" }, icon("alert"), "Not sent"));
+    else meta.append(icon("check", "sent-mark"));
   }
   el.append(meta);
   return el;
@@ -640,27 +692,56 @@ function onMsg({ conv: id, msg, unread }) {
 
 function sheet(build, opts = {}) {
   const layer = h("div", { class: "layer" });
-  const card = h("div", { class: "sheet" + (opts.wide ? " wide" : ""), role: "dialog", "aria-modal": "true" });
+  const card = h("div", { class: "sheet" + (opts.wide ? " wide" : ""), role: "dialog", "aria-modal": "true", tabindex: "-1" });
+  // Enter on the sheet itself (nothing inside focused) presses its main button.
+  card.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.target !== card) return;
+    const b = card.querySelector(".foot .btn.primary, .foot .btn.solid");
+    if (b) { e.preventDefault(); b.click(); }
+  });
   const close = () => {
     if (layer.classList.contains("closing")) return;
     layer.classList.add("closing");
     document.removeEventListener("keydown", esc);
+    window.removeEventListener("resize", fits);
     if (opts.onclose) opts.onclose();
     setTimeout(() => layer.remove(), reduced ? 0 : 200);
   };
   const esc = (e) => { if (e.key === "Escape") close(); };
   document.addEventListener("keydown", esc);
   layer.append(h("div", { class: "backdrop", onclick: close }), card);
+  let glide = 0;
+  // The footer only gets a backdrop when the sheet is too tall for the window.
+  // (Measured from layout, which the stage's entrance transform doesn't affect.)
+  const fits = () => {
+    const st = card.querySelector(".stage");
+    card.classList.toggle("scrolls", !!st && st.offsetTop + st.offsetHeight > card.clientHeight + 1);
+  };
+  window.addEventListener("resize", fits);
   const api = {
     close,
     card,
     show(...kids) {
+      // Between stages the sheet glides to its new height instead of jumping.
+      const from = card.childElementCount ? card.offsetHeight : 0;
+      clearTimeout(glide);
+      card.classList.remove("gliding");
+      card.style.height = "";
       card.replaceChildren(
         h("button", { class: "icon-btn x", "aria-label": "Close", onclick: close }, icon("x")),
         h("div", { class: "stage" }, ...kids),
       );
-      const f = card.querySelector("input:not([type=hidden]), textarea, .btn.primary");
-      if (f) setTimeout(() => f.focus(), 40);
+      const to = card.offsetHeight;
+      fits();
+      if (from && !reduced && Math.abs(to - from) > 2) {
+        card.style.height = from + "px";
+        card.offsetHeight; // start from the old height
+        card.classList.add("gliding");
+        card.style.height = to + "px";
+        glide = setTimeout(() => { card.classList.remove("gliding"); card.style.height = ""; }, 400);
+      }
+      const f = opts.focus !== false && [...card.querySelectorAll("input:not([type=hidden]):not([readonly]), textarea")].find((x) => x.offsetParent);
+      setTimeout(() => (f || card).focus({ preventScroll: true }), 40);
     },
   };
   document.body.append(layer);
@@ -669,7 +750,7 @@ function sheet(build, opts = {}) {
 }
 
 function errLine(text) {
-  return h("div", { class: "err", role: "alert", text });
+  return h("div", { class: "err", role: "alert" }, icon("alert"), h("span", { text }));
 }
 
 function codeView(code) {
@@ -774,16 +855,18 @@ function onOpenEvent(s, kind, ev, done, code, args) {
 
 function transferEvent(s, ev, done, title, name) {
   if (ev.state === "connected") {
-    s.show(h("h2", { text: title }), h("p", { class: "lede", text: name || "" }),
-      h("div", { class: "progress" }, h("i")), h("div", { class: "stat" }, h("span", { class: "s-done", text: "Starting" }), h("span", { class: "s-total" })));
+    s.show(h("h2", { text: title }),
+      name ? h("div", { class: "offer" }, h("div", { class: "ficon" }, icon("file")), h("div", {}, h("b", { text: name }), h("span", { text: "Connected, end-to-end encrypted" }))) : null,
+      h("div", { class: "progress" }, h("i")), h("div", { class: "stat" }, h("span", { class: "s-done", text: "Starting" }), h("span", { class: "s-total pct" })));
   }
   if (ev.state === "progress") {
     const bar = s.card.querySelector(".progress i");
     if (!bar) transferEvent(s, { state: "connected" }, done, title, name);
     const b = s.card.querySelector(".progress i");
-    if (ev.total) b.style.width = Math.min(100, (100 * ev.done) / ev.total) + "%";
-    s.card.querySelector(".s-done").textContent = size(ev.done);
-    s.card.querySelector(".s-total").textContent = ev.total ? size(ev.total) : "";
+    const pct = ev.total ? Math.min(100, (100 * ev.done) / ev.total) : 0;
+    if (ev.total) b.style.width = pct + "%";
+    s.card.querySelector(".s-done").textContent = ev.total ? `${size(ev.done)} of ${size(ev.total)}` : size(ev.done);
+    s.card.querySelector(".s-total").textContent = ev.total ? Math.floor(pct) + "%" : "";
   }
   if (ev.state === "done") {
     done.value = true;
@@ -817,7 +900,8 @@ function pairEvent(s, ev, done) {
     doneMark(),
     h("h2", { text: ev.known ? `That's ${ev.known} again` : "Paired" }),
     h("p", { class: "lede", text: "Check that they see the same safety number. If it differs, someone is in between: don't save." }),
-    safetyView(ev.safety),
+    h("div", { class: "safety-box" }, safetyView(ev.safety),
+      h("div", { class: "help" }, icon("shield"), h("span", { text: "Read it out to each other, in person or on a call." }))),
     h("div", { class: "field", style: "margin-top:18px" }, h("label", { text: "What to call them" }), input, err),
     h("div", { class: "foot" }, h("button", { class: "btn ghost", text: "Don't save", onclick: s.close }), h("button", { class: "btn primary", text: "Save contact", onclick: save })),
   );
@@ -893,7 +977,7 @@ function acceptEvent(s, r, ev) {
     s.show(h("h2", { text: "That didn't work" }), errLine(ev.error), h("div", { class: "foot" }, h("button", { class: "btn", text: "Close", onclick: s.close })));
     return;
   }
-  if (["file", "folder", "stream"].includes(r.what)) return transferEvent(s, ev, {}, r.name, r.name);
+  if (["file", "folder", "stream"].includes(r.what)) return transferEvent(s, ev, {}, "Receiving", r.name);
   if (r.what === "chat" && ev.state === "chat") { startLive(ev.id, ev.conv, "Chat on a code"); s.close(); }
   if (r.what === "pair") pairEvent(s, ev, {});
   if (r.what === "share") {
@@ -926,7 +1010,7 @@ function endLive(id) {
 
 // ---------------------------------------------------------------- group + contact sheets
 
-function contactChips(selected, exclude = []) {
+function contactChips(selected, exclude = [], onchange) {
   const box = h("div", { class: "chips" });
   for (const c of contacts()) {
     if (exclude.includes(c.key)) continue;
@@ -934,6 +1018,7 @@ function contactChips(selected, exclude = []) {
     chip.addEventListener("click", () => {
       if (selected.has(c.name)) selected.delete(c.name); else selected.add(c.name);
       chip.setAttribute("aria-pressed", selected.has(c.name) ? "true" : "false");
+      if (onchange) onchange(selected);
     });
     box.append(chip);
   }
@@ -969,25 +1054,25 @@ function groupSheet(c) {
       const list = h("div", { class: "list" }, ...g.members.map((m) => h("div", { class: "li" },
         avatar({ name: m.name, key: m.key }, "sm"),
         h("div", { class: "txt" }, h("b", { text: m.me ? "You" : m.name }),
-          m.me ? h("span", { text: "" }) : m.verified ? h("span", { class: "ok" }, icon("shield"), "Paired with you") : h("span", { class: "warn", text: "Not paired with you: added by someone else" })),
-        !m.me ? h("button", { class: "btn small ghost danger", text: "Remove", onclick: async (e) => {
+          m.me ? null : m.verified ? h("span", { class: "ok" }, icon("shield"), "Paired with you") : h("span", { class: "warn", text: "Not paired with you: added by someone else" })),
+        m.me ? h("span", { class: "tag", text: "This device" }) : h("button", { class: "btn small ghost danger ghost-act", text: "Remove", "aria-label": `Remove ${m.name}`, onclick: async (e) => {
           e.currentTarget.disabled = true;
           try { await call("group_remove", { group: g.name, keys: [m.key] }); await refresh(); render(); toast(`Removed ${m.name}. The group has new keys.`); }
           catch (x) { toast(x.message, true); }
-        } }) : null)));
+        } }))));
       const chosen = new Set();
-      const addBox = contactChips(chosen, g.members.map((m) => m.key));
-      const add = h("button", { class: "btn small", text: "Add", onclick: async () => {
+      const add = h("button", { class: "btn small", text: "Add", disabled: true, onclick: async () => {
         if (!chosen.size) return;
         try { await call("group_add", { group: g.name, members: [...chosen] }); await refresh(); render(); }
         catch (x) { toast(x.message, true); }
       } });
+      const addBox = contactChips(chosen, g.members.map((m) => m.key), (sel) => { add.disabled = !sel.size; });
       s.show(h("h2", { text: "@" + g.name }),
         h("p", { class: "lede", text: `${g.members.length} members. Anyone not paired with you was introduced by whoever added them.` }),
         list,
-        addBox.childElementCount ? h("div", { class: "field" }, h("label", { text: "Add contacts" }), addBox, h("div", {}, add)) : null,
+        addBox.childElementCount ? h("div", { class: "field" }, h("label", { text: "Add contacts" }), (addBox.append(add), addBox)) : null,
         h("div", { class: "foot" },
-          h("button", { class: "btn danger left", text: "Leave group", onclick: async () => {
+          h("button", { class: "btn ghost danger left", text: "Leave group", onclick: async () => {
             if (!confirm(`Leave @${g.name}? You'll stop getting its messages.`)) return;
             try { await call("group_leave", { group: g.name }); s.close(); await refresh(); home(); }
             catch (x) { toast(x.message, true); }
@@ -1003,9 +1088,10 @@ function contactSheet(c) {
     const name = h("input", { class: "input", value: c.name, maxlength: 32 });
     const err = h("div");
     s.show(
-      h("div", { style: "display:flex;gap:14px;align-items:center;margin-bottom:16px" }, avatar(c, "lg"), h("div", {}, h("h2", { text: c.name }), h("div", { class: "help", text: "Paired contact" }))),
-      h("div", { class: "field" }, h("label", { text: "Safety number" }), safetyView(c.safety),
-        h("div", { class: "help", text: "The same on both sides if nobody is in between. Compare it in person or on a call." })),
+      h("div", { class: "head-row" }, avatar(c, "lg"), h("div", {}, h("h2", { text: c.name }), h("div", { class: "help", text: "Paired contact, end-to-end encrypted" }))),
+      h("div", { class: "field" }, h("label", { text: "Safety number" }),
+        h("div", { class: "safety-box" }, safetyView(c.safety),
+          h("div", { class: "help" }, icon("shield"), h("span", { text: "The same on both sides if nobody is in between. Compare it in person or on a call." })))),
       h("div", { class: "field" }, h("label", { text: "Name" }), name, err),
       h("div", { class: "field" }, h("label", { text: "Their shared port" }),
         h("div", {}, h("button", { class: "btn small", onclick: async () => {
@@ -1022,7 +1108,7 @@ function contactSheet(c) {
         } }, icon("port"), "Connect to it")),
         h("div", { class: "help", text: `When ${c.name} shares a port with you, this opens it on your localhost.` })),
       h("div", { class: "foot" },
-        h("button", { class: "btn danger left", text: "Remove contact", onclick: async () => {
+        h("button", { class: "btn ghost danger left", text: "Remove contact", onclick: async () => {
           if (!confirm(`Remove ${c.name}? You'd need to pair again to message them.`)) return;
           await call("contact_remove", { key: c.key }); s.close(); await refresh(); home();
         } }),
@@ -1061,7 +1147,7 @@ function shareSheet(to) {
     const sel = new Set(typeof to === "string" ? [to] : []);
     const body = h("div");
     const draw = () => body.replaceChildren(mode === "contact"
-      ? h("div", { class: "field" }, h("label", { text: "With" }), contactChips(sel), h("div", { class: "help", text: "They open it in cloak, or with `cloak receive --from` you. It keeps running so they can come back." }))
+      ? h("div", { class: "field" }, h("label", { text: "With" }), contactChips(sel), h("div", { class: "help", style: "margin-top:4px" }, ...withCode("They open it in cloak, or with `cloak receive --from` you. It keeps running so they can come back.")))
       : h("p", { class: "help", text: "You'll get a code to give them. Anyone with it can reach this one port, nothing else." }));
     const go = async () => {
       if (!port.value.trim()) { port.focus(); return; }
@@ -1183,7 +1269,7 @@ function settingsSheet() {
     const toggle = (key, title, text) => {
       const t = h("button", { class: "toggle", role: "switch", "aria-checked": st[key] ? "true" : "false", "aria-label": title });
       t.addEventListener("click", () => { st[key] = !st[key]; t.setAttribute("aria-checked", st[key] ? "true" : "false"); save(); });
-      return h("div", { class: "switch" }, h("div", { class: "txt" }, h("b", { text: title }), h("span", { text })), t);
+      return h("div", { class: "switch" }, h("div", { class: "txt" }, h("b", { text: title }), h("span", {}, ...withCode(text))), t);
     };
     const relay = h("input", { class: "input", value: st.relay, spellcheck: "false" });
     relay.addEventListener("change", () => { st.relay = relay.value.trim(); save(); });
@@ -1191,36 +1277,42 @@ function settingsSheet() {
       ? "Hides your address from the relay, using the VPN you set up with `cloak setup`."
       : "Set up a VPN first with `cloak setup`: until then the relay sees your address (never your content).";
     s.show(h("h2", { text: "Settings" }),
-      toggle("vpn", "Connect through your VPN", vpnText),
-      toggle("notify", "Notifications", "Say who sent something when the window is in the background, never what."),
-      toggle("history", "Keep history on this device", "Off: conversations are forgotten when you quit."),
-      h("div", { class: "field", style: "margin-top:16px" }, h("label", { text: "Save received files in" }),
-        h("div", { style: "display:flex;gap:8px" }, h("input", { class: "input", value: S.ov.downloads, readonly: true }),
+      h("div", { class: "section", text: "Privacy" }),
+      h("div", { class: "panel" },
+        toggle("vpn", "Connect through your VPN", vpnText),
+        toggle("notify", "Notifications", "Say who sent something when the window is in the background, never what."),
+        toggle("history", "Keep history on this device", "Off: conversations are forgotten when you quit.")),
+      h("div", { class: "section", text: "Files and network" }),
+      h("div", { class: "field" }, h("label", { text: "Save received files in" }),
+        h("div", { style: "display:flex;gap:8px" }, h("input", { class: "input", value: S.ov.downloads, readonly: true, title: S.ov.downloads }),
           h("button", { class: "btn", text: "Change", onclick: async () => {
             const d = await T.dialog.open({ directory: true });
             if (d) { st.downloads = d; await save(); s.close(); settingsSheet(); }
           } }))),
       h("div", { class: "field" }, h("label", { text: "Relay" }), relay),
+      h("div", { class: "section", text: "Your identity" }),
       h("div", { class: "field" }, h("label", { text: "Your age key" }),
         h("div", { style: "display:flex;gap:8px" }, h("input", { class: "input", value: S.ov.me.age, readonly: true, style: "font-family:var(--mono);font-size:12px" }),
-          h("button", { class: "btn", onclick: () => copy(S.ov.me.age, "your key") }, icon("copy"))),
+          h("button", { class: "btn", title: "Copy your key", "aria-label": "Copy your key", onclick: () => copy(S.ov.me.age, "your key") }, icon("copy"))),
         h("div", { class: "help", text: "Anyone can seal files for you with it, using cloak or the age tool." })),
+      h("div", { class: "field" }, h("label", { text: "Devices" }),
+        h("div", {}, h("button", { class: "btn small", onclick: () => { s.close(); devicesSheet(); } }, icon("devices"), "Link another device")),
+        h("div", { class: "help", text: S.ov.me.linked ? "This identity is linked to more than one device." : "Use this identity on another computer too." })),
       h("div", { class: "foot" },
-        h("button", { class: "btn ghost left", onclick: () => { s.close(); devicesSheet(); } }, icon("devices"), "Devices"),
-        h("button", { class: "btn danger", text: "Clear history", onclick: async () => {
+        h("span", { class: "help left", text: `cloak ${S.ov.version}` }),
+        h("button", { class: "btn ghost danger", text: "Clear history", onclick: async () => {
           if (!confirm("Clear every conversation's history on this device?")) return;
           await call("clear_history"); s.close(); await refresh(); home();
         } }),
-        h("button", { class: "btn primary", text: "Done", onclick: s.close })),
-      h("div", { class: "help", style: "margin-top:14px;text-align:right", text: `cloak ${S.ov.version}` }));
-  }, { wide: true });
+        h("button", { class: "btn primary", text: "Done", onclick: s.close })));
+  }, { wide: true, focus: false });
 }
 
 function newMenu() {
   sheet((s) => {
     const item = (ic, title, text, fn) => h("button", { class: "li", style: "width:100%;text-align:left", onclick: () => { s.close(); fn(); } },
-      h("div", { class: "avatar sm", style: "--h1:190;--h2:250" }, icon(ic)), h("div", { class: "txt" }, h("b", { text: title }), h("span", { text })));
-    s.show(h("h2", { text: "New" }), h("div", { class: "list", style: "margin-top:12px" },
+      h("div", { class: "ai" }, icon(ic)), h("div", { class: "txt" }, h("b", { text: title }), h("span", { text })));
+    s.show(h("h2", { text: "Start something" }), h("div", { class: "list", style: "margin-bottom:0" },
       item("handshake", "Pair with someone", "Swap keys with a code, once", () => codeOpen("pair")),
       item("users", "New group", "Several contacts at once", newGroup),
       item("chat", "Chat with a code", "With anyone, nothing kept", () => codeOpen("chat")),

@@ -5,7 +5,7 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?an output folder}; shift
 mkdir -p "$out"
-[ $# -gt 0 ] || set -- home chat group empty code progress sent pair offer offer-share offer-device live new-group group-info contact share seal settings devices new drop tray
+[ $# -gt 0 ] || set -- home chat react group empty code progress sent pair offer offer-share offer-device live new-group group-info contact share seal settings devices new drop tray lightbox long long-react empty-rail search-none join-fail scrolled toasts
 profile=$(mktemp -d)
 for scene in "$@"; do
   google-chrome-stable --headless=new --disable-gpu --no-first-run --no-default-browser-check \
