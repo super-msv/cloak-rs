@@ -28,6 +28,7 @@ function h(tag, props, ...kids) {
 
 const PATHS = {
   plus: '<path d="M12 5v14M5 12h14"/>',
+  back: '<path d="M15 6l-6 6 6 6"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
   send: '<path d="M5 12h14M13 6l6 6-6 6"/>',
   clip: '<path d="m21.4 11.6-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/>',
@@ -1743,6 +1744,7 @@ function host(e) { return e.port ? `${e.host}:${e.port}` : e.host; }
 
 function vpnView() {
   leaving();
+  if (S.open !== "vpn") S.vpn.configure = false;
   S.open = "vpn";
   renderRail();
   renderVpnEntry();
@@ -1807,32 +1809,40 @@ function drawVpn() {
   if (!view || S.open !== "vpn") return;
   const info = S.vpn.info;
   const state = info ? info.state : "off";
-  const head = h("header", { class: "chat-head" },
-    h("div", { class: "avatar vpn-glyph" + (state === "on" ? " live" : "") }, icon("shield")),
-    h("div", { class: "who" }, h("h2", { text: "System VPN" }), h("div", { class: "sub", id: "vpn-sub", text: vpnSub(info) })));
-  if (state === "on") {
-    const stop = h("button", { class: "btn small", onclick: () => vpnStop(stop) }, icon("power"), h("span", { text: "Turn off" }));
-    head.append(stop);
+  // Its settings are a page of their own, opened with Configure; on or
+  // off, the same settings (off, they're kept for when it starts).
+  const configuring = S.vpn.configure && info && state !== "locked";
+  const tab = configuring ? S.vpn.tab || "hosts" : "overview";
+  const head = h("header", { class: "chat-head" });
+  if (configuring) {
+    head.append(
+      h("button", { class: "icon-btn back", title: "Back", "aria-label": "Back to the VPN", onclick: () => { S.vpn.configure = false; drawVpn(); } }, icon("back")),
+      h("div", { class: "who" }, h("h2", { text: "VPN settings" }),
+        h("div", { class: "sub", text: state === "on" ? "Changes apply now" : "The VPN is off: changes are kept for when you turn it on" })));
+  } else {
+    head.append(
+      h("div", { class: "avatar vpn-glyph" + (state === "on" ? " live" : "") }, icon("shield")),
+      h("div", { class: "who" }, h("h2", { text: "System VPN" }), h("div", { class: "sub", id: "vpn-sub", text: vpnSub(info) })));
+    if (info && state !== "locked") head.append(h("button", { class: "btn small ghost", onclick: () => { S.vpn.configure = true; drawVpn(); } }, icon("gear"), h("span", { text: "Configure" })));
+    if (state === "on") {
+      const stop = h("button", { class: "btn small", onclick: () => vpnStop(stop) }, icon("power"), h("span", { text: "Turn off" }));
+      head.append(stop);
+    }
   }
   const body = h("div", { class: "vpn-body" });
-  const tab = S.vpn.tab || "overview";
   if (!info) body.append(h("div", { class: "vpn-hero" }, h("p", { class: "lede", text: "The VPN can't be reached from here." })));
   else if (state === "locked") body.append(vpnLocked(info), vpnProviders(info));
-  else {
-    // On or off, the same settings: off, they're kept for when it starts.
+  else if (!configuring) {
+    if (state === "on") body.append(vpnControls(info), vpnTraffic());
+    else body.append(vpnOff(info), vpnProviders(info));
+  } else {
     body.append(h("div", { class: "vtabs" }, segmented(VPN_TABS, tab, (v) => { S.vpn.tab = v; drawVpn(); })));
     const st = state === "on" ? info.status || {} : S.vpn.off;
-    if (tab === "overview") {
-      if (state === "on") body.append(vpnControls(info), vpnTraffic());
-      else body.append(vpnOff(info), vpnProviders(info));
-    } else if (!st) body.append(h("div", { class: "pending" }, icon("alert"), h("span", { text: S.vpn.offErr || "Loading…" })));
-    else {
-      if (st.off) body.append(h("p", { class: "help offnote", text: "The VPN is off. Changes here are kept and used when you turn it on." }));
-      if (tab === "hosts") body.append(hostsTab(st));
-      else if (tab === "lists") body.append(listsTab(st));
-      else if (tab === "rules") body.append(rulesTab(st));
-      else body.append(advancedTab(st, info));
-    }
+    if (!st) body.append(h("div", { class: "pending" }, icon("alert"), h("span", { text: S.vpn.offErr || "Loading…" })));
+    else if (tab === "hosts") body.append(hostsTab(st));
+    else if (tab === "lists") body.append(listsTab(st));
+    else if (tab === "rules") body.append(rulesTab(st));
+    else body.append(advancedTab(st, info));
   }
   const was = view.querySelector(".vpn-body");
   const top = was && was.dataset.tab === (S.vpn.tab || "overview") ? was.scrollTop : 0;
@@ -2151,7 +2161,7 @@ function vpnSetup(info) {
 
 // ---------------------------------------------------------------- VPN settings: hosts, blocklists, rules, advanced
 
-const VPN_TABS = [["overview", "Overview"], ["hosts", "Hosts"], ["lists", "Blocklists"], ["rules", "Rules"], ["advanced", "Advanced"]];
+const VPN_TABS = [["hosts", "Hosts"], ["lists", "Blocklists"], ["rules", "Rules"], ["advanced", "Advanced"]];
 
 function fromFile(text) {
   return h("span", { class: "tag", title: "Set in " + (S.vpn.info && S.vpn.info.config_path) + ", which needs an administrator to change", text: text || "config file" });
