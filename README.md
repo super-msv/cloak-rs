@@ -920,12 +920,22 @@ the chat goes live the moment sam runs `cloak chat alex`.
 - Each sending device numbers what it leaves for you. If a number never
   arrives (the relay dropped it, or holds it back), `cloak receive`, the chat
   and the desktop app say "some messages may be missing".
-- Each item is a one-way Noise `K` message from the sender's key to the
+- Each item is a one-way Noise message from the sender's key to the
   recipient's, so only the recipient can read it, and it's from the sender.
   A checksum covers the content, and items collected once are never accepted
-  again. Unlike a live chat, items have no forward secrecy: whoever steals
-  your key later can read what's still waiting for you, and could forge
-  items to you.
+  again.
+- **Forward secrecy, with prekeys.** Each of you leaves the other a few
+  one-time keys (and one that changes weekly) in a mailbox only the two of
+  you can find; `cloak pair` leaves the first ones, and checking for mail
+  keeps them topped up. Each item is sent to one of them as well as to your
+  long-term key, with an ML-KEM-768 (post-quantum) key mixed in, and once
+  you've collected it the one-time key is deleted: someone who steals your
+  device later can't read it from a recording, and a stolen key alone
+  can't forge items to you. When there are none (you haven't checked for
+  mail in over a week, or use one identity on several devices), items go to
+  your long-term key alone, as before: no forward secrecy, not
+  post-quantum. The desktop app and `cloak receive` can't tell you which
+  yet; the library can (`forward_secret`).
 - Items are up to 32 MB, and the relay deletes them after 7 days (or once
   collected). Bigger things need you both online.
 - **Mailboxes are best effort.** A mailbox holds up to 64 MB (100 items): a
@@ -937,9 +947,10 @@ the chat goes live the moment sam runs `cloak chat alex`.
   day. `cloak
   send` and `cloak message` say so when they leave something; for anything
   that matters, send it live (`--wait`).
-- Unlike a live transfer, an item has no forward secrecy: whoever later gets
-  the recipient's private key, and kept a copy of the ciphertext, could read
-  it.
+- Group items use the group's keys for the current membership: someone who
+  steals a member's device can read the group's items from that membership
+  (still on the relay or recorded), and from one that ended less than 8 days
+  before, but not older ones.
 
 The library, `cloak-send`, does the same in your own program (see its docs).
 

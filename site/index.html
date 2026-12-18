@@ -330,10 +330,10 @@ cloak.contacts()</pre></div>
     </div>
     <div class="mon-notes">
       <div><b>Code to key</b>SPAKE2 turns the short code into a strong key. A wrong code fails right away; someone guessing gets one try.</div>
-      <div><b>Noise handshakes</b>NNpsk0 for codes, KK for contacts, one-way K for mailbox items, all with ChaCha20-Poly1305. Standard libraries (snow, spake2), no home-made crypto.</div>
+      <div><b>Noise handshakes</b>NNpsk0 for codes, KK for contacts, one-way Kpsk0 (or K) for mailbox items, all with ChaCha20-Poly1305, and ML-KEM-768 mixed in for post-quantum keys. Standard libraries (snow, spake2, ml-kem), no home-made crypto.</div>
       <div><b>Ciphertext only</b>The relay only ever sees encrypted bytes. It's reached through cloak's VPN when one is set up; without one, cloak connects directly and says so.</div>
       <div><b>Private mailboxes</b>A mailbox's name comes from the two contacts' shared X25519 secret, so only they can find it, and only the recipient can read what's in it.</div>
-      <div><b>One caveat</b>Unlike live transfers, items left in a mailbox have no forward secrecy: someone who later gets the recipient's private key, and kept the ciphertext, could read them.</div>
+      <div><b>Prekeys</b>Mailbox items go to one-time keys the recipient left, deleted once the item is collected, so a key stolen later can't read a recording. Without any (the recipient hasn't checked for mail in a week, or is on several devices), they go to the long-term key alone, with no forward secrecy.</div>
       <div><b>Your own relay</b>The hosted relay at <code>relay.cloak-rs.com</code> is free to use. Or run <code>cloak relay</code> and point clients at it with <code>--relay ws://host:port</code> or <code>CLOAK_RELAY</code>.</div>
     </div>
   </div>

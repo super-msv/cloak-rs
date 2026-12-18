@@ -35,6 +35,7 @@ pub mod mailbox;
 pub mod net;
 pub mod pad;
 mod pq;
+mod prekey;
 pub mod reaction;
 pub mod relay;
 pub mod seal;
