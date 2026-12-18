@@ -1,0 +1,22 @@
+# Weekly update pull requests: the pinned workflow actions (it moves the
+# commit SHA and its version comment together) and the Rust dependencies of
+# each workspace.
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directories: ["/", "/desktop", "/relay-worker"]
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]

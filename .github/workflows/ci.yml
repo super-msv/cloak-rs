@@ -12,6 +12,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   # A plain clone rather than actions/checkout: it detects the repository's
   # SHA-256 object format by itself.
@@ -45,6 +48,27 @@ jobs:
             echo "::error title=cargo test::${msg}"
             exit 1
           fi
+
+  # Known vulnerabilities, licenses, banned crates and crate sources (see
+  # deny.toml), for all three workspaces.
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        run: eval "$CLONE"
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Check
+        run: |
+          status=0
+          for m in Cargo.toml desktop/Cargo.toml relay-worker/Cargo.toml; do
+            echo "== $m"
+            cargo deny --manifest-path "$m" check --hide-inclusion-graph || status=1
+          done
+          exit $status
 
   # The desktop app (its own workspace: the GUI libraries stay out of the
   # command-line builds).

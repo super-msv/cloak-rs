@@ -115,7 +115,8 @@ Ready-to-run `cloak` for each system, in two channels:
 
 Each archive holds the `cloak` program (plus `wintun.dll`, the WireGuard
 project's signed network driver, on Windows), with a `.sha256` file next to
-it on the release page. Unpack it somewhere on your `PATH`.
+it on the release page ([how to check a download](#check-a-download)).
+Unpack it somewhere on your `PATH`.
 
 - **macOS**: the binaries aren't notarized yet, so remove the download
   quarantine once: `xattr -d com.apple.quarantine cloak`.
@@ -125,6 +126,39 @@ it on the release page. Unpack it somewhere on your `PATH`.
 
 `cloak --version` says which channel a binary is from. Then run
 `cloak setup` (next section).
+
+### Check a download
+
+Every file on a release page, the desktop installers included, is built by
+[`release.yml`](.github/workflows/release.yml) on GitHub's runners, which
+records a signed build provenance attestation for it: which repository,
+workflow and commit it was built from. With the
+[GitHub CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify cloak-linux-x86_64.tar.gz --repo super-msv/cloak-rs
+```
+
+Each release also has `SHA256SUMS`, the checksums of all its files. Check
+the files you downloaded against it (macOS: `shasum -a 256 -c`):
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+`SHA256SUMS` itself is signed with [Sigstore](https://www.sigstore.dev/),
+without a long-lived key: the signature in `SHA256SUMS.sigstore.json` names
+the workflow that made it. With [cosign](https://docs.sigstore.dev/cosign/system_config/installation/):
+
+```sh
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/super-msv/cloak-rs/\.github/workflows/release\.yml@refs/(tags/v.*|heads/main)$'
+```
+
+Release builds aim to be reproducible: `--locked` dependencies,
+build paths replaced by fixed ones (`/build`, `/cargo`), no symbols, no
+incremental state, and archive times taken from the commit.
 
 ## Install with Cargo
 
@@ -1092,6 +1126,14 @@ settings on crates.io.
 Both workflows check that the tag matches the version. Then the crates whose
 version isn't on crates.io yet are published in dependency order (so a
 release that stopped halfway can be run again), and the wheels go to PyPI.
+
+The binaries and desktop installers go to the GitHub release by
+[`release.yml`](.github/workflows/release.yml), with `SHA256SUMS`, its
+signature and an attestation per file ([Check a download](#check-a-download)).
+Its build jobs can only read the repository; a separate job holds the write
+permissions and uploads. CI also runs `cargo deny check` (`deny.toml`) for
+known vulnerabilities, licenses and crate sources, and every workflow action
+is pinned to a commit, updated weekly by Dependabot.
 
 The hosted relay (`relay-worker/`) deploys separately, by
 [`relay.yml`](.github/workflows/relay.yml), whenever it changes on `main`.
