@@ -2,6 +2,17 @@
 "use strict";
 
 const SCENES = {
+  cyberwave: () => { applyTheme("cyberwave"); openConv("g:team"); setTimeout(() => openThread("draftmsg"), 300); },
+  "cyberwave-home": () => applyTheme("cyberwave"),
+  "cyberwave-vpn": () => { applyTheme("cyberwave"); setTimeout(() => vpnView(), 100); },
+  diva: () => { applyTheme("diva"); openConv("c:" + MOCK.sam); },
+  "diva-home": () => applyTheme("diva"),
+  terminal: () => { applyTheme("terminal"); openConv("g:team"); },
+  deepsea: () => { applyTheme("deepsea"); openConv("c:" + MOCK.sam); },
+  ember: () => { applyTheme("ember"); setTimeout(() => vpnView(), 100); },
+  lavender: () => { applyTheme("lavender"); openConv("g:team"); },
+  mint: () => { applyTheme("mint"); openConv("c:" + MOCK.sam); },
+  "theme-picker": () => settingsSheet(),
   home: () => {},
   thread: () => { openConv("g:team"); setTimeout(() => openThread("draftmsg"), 300); },
   vpn: () => setTimeout(() => vpnView(), 100),

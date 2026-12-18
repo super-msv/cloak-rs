@@ -89,9 +89,144 @@
   --mine-ink: #fff; --code-ink: #fff; --code-v: #fff; --err-ink: #ffb3b3; --knob: #fff;
   --line: rgba(255, 255, 255, 0.28); --line-hi: rgba(255, 255, 255, 0.5);
 }
-/* Daylight: the night's glows become plain ink. */
-[data-theme="daylight"] .code .w, [data-theme="daylight"] .code .w.v { text-shadow: none; }
-[data-theme="daylight"] .conv.on .name, [data-theme="daylight"] .conv .name { color: var(--ink); }
+[data-theme="cyberwave"] {
+  --cyan: 0, 236, 255; --blue: 120, 110, 255; --violet: 255, 46, 214; --rose: 255, 60, 140; --teal: 0, 255, 200; --acid: 250, 230, 40;
+  --void: #000; --stage: #030208; --s0: #07040f; --s1: #0b0618; --s2: #150a2a; --s3: #22103e;
+  --ink: #e8e6ff; --soft: #b3a6e6; --mute: #7a6aa8; --haze: 190, 140, 255;
+  --on-accent: #00080c; --s1-rgb: 11, 6, 24; --stage-rgb: 3, 2, 8; --glass: 20, 8, 40; --bad-glass: 50, 4, 30;
+  --well: 0, 0, 0; --well-a: 0.55; --scrim: 0, 0, 0; --sheet-top: #120826; --sheet: #070312;
+  --mine-ink: #f6fdff; --code-ink: #eafcff; --code-v: #ffe6fb; --knob: #e8e6ff;
+  --display: "JetBrains Mono", ui-monospace, monospace;
+}
+[data-theme="diva"] {
+  color-scheme: light;
+  --cyan: 236, 36, 140; --blue: 255, 110, 180; --violet: 180, 70, 255; --rose: 225, 29, 72; --teal: 219, 39, 119; --acid: 234, 88, 12;
+  --void: #ffe1f0; --stage: #fff5fa; --s0: #ffeef7; --s1: #ffffff; --s2: #ffe4f1; --s3: #ffd3e8;
+  --ink: #4a0d2e; --soft: #a0457a; --mute: #c98aab; --haze: 214, 80, 150;
+  --ink-hi: #3a0622; --on-accent: #fff; --s1-rgb: 255, 255, 255; --stage-rgb: 255, 245, 250;
+  --glass: 255, 255, 255; --bad-glass: 255, 228, 236; --well: 214, 80, 150; --well-a: 0.06; --scrim: 90, 10, 50;
+  --sheet-top: #ffffff; --sheet: #fff5fa; --mine-ink: #5a0a35; --code-ink: #4a0d2e; --code-v: #9d174d;
+  --err-ink: #9f1239; --knob: #fff; --hi: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+}
+[data-theme="terminal"] {
+  --cyan: 57, 255, 20; --blue: 120, 255, 120; --violet: 190, 255, 120; --rose: 255, 80, 60; --teal: 57, 255, 20; --acid: 230, 255, 60;
+  --void: #000; --stage: #020602; --s0: #030a03; --s1: #051005; --s2: #0a1a0a; --s3: #112611;
+  --ink: #b8ffb0; --soft: #6fd36a; --mute: #3f8f3c; --haze: 90, 220, 90;
+  --on-accent: #001400; --s1-rgb: 5, 16, 5; --stage-rgb: 2, 6, 2; --glass: 8, 24, 8; --bad-glass: 40, 8, 4;
+  --well: 0, 0, 0; --well-a: 0.5; --scrim: 0, 0, 0; --sheet-top: #0a170a; --sheet: #040b04;
+  --mine-ink: #d8ffd2; --code-ink: #d8ffd2; --code-v: #e8ffb0; --knob: #b8ffb0;
+  --display: "JetBrains Mono", ui-monospace, monospace; --body: "JetBrains Mono", ui-monospace, monospace;
+}
+[data-theme="deepsea"] {
+  --cyan: 64, 224, 255; --blue: 40, 120, 255; --violet: 110, 90, 255; --rose: 255, 100, 150; --teal: 80, 255, 210; --acid: 255, 220, 120;
+  --void: #010714; --stage: #020b1f; --s0: #04102a; --s1: #061532; --s2: #0a1f45; --s3: #102a5a;
+  --ink: #e2f4ff; --soft: #8fb3d6; --mute: #5a7ea3; --haze: 120, 170, 230;
+  --on-accent: #001521; --s1-rgb: 6, 21, 50; --stage-rgb: 2, 11, 31; --glass: 10, 30, 64; --bad-glass: 50, 14, 40;
+  --well: 0, 4, 14; --scrim: 0, 3, 10; --sheet-top: #0c2350; --sheet: #061636;
+  --mine-ink: #effbff; --code-ink: #ebfaff; --code-v: #eeeaff; --knob: #cfe3f5;
+}
+[data-theme="ember"] {
+  --cyan: 255, 128, 32; --blue: 255, 80, 60; --violet: 255, 180, 60; --rose: 255, 70, 90; --teal: 255, 196, 80; --acid: 255, 220, 80;
+  --void: #0a0807; --stage: #110d0b; --s0: #161110; --s1: #1b1513; --s2: #261d1a; --s3: #332724;
+  --ink: #fff1e6; --soft: #c9a894; --mute: #8f7363; --haze: 210, 170, 150;
+  --on-accent: #1c0800; --s1-rgb: 27, 21, 19; --stage-rgb: 17, 13, 11; --glass: 40, 30, 26; --bad-glass: 60, 16, 16;
+  --well: 6, 4, 3; --scrim: 5, 3, 2; --sheet-top: #2a201c; --sheet: #1a1412;
+  --mine-ink: #fff6ee; --code-ink: #fff4ea; --code-v: #fff0d6; --knob: #ead8cc;
+}
+[data-theme="lavender"] {
+  color-scheme: light;
+  --cyan: 124, 58, 237; --blue: 99, 102, 241; --violet: 192, 38, 211; --rose: 225, 29, 72; --teal: 13, 148, 136; --acid: 202, 138, 4;
+  --void: #ece6fb; --stage: #f7f4fe; --s0: #f1ecfd; --s1: #ffffff; --s2: #ebe4fb; --s3: #ddd3f7;
+  --ink: #241640; --soft: #5f4d85; --mute: #9688b6; --haze: 100, 80, 160;
+  --ink-hi: #170c2e; --on-accent: #fff; --s1-rgb: 255, 255, 255; --stage-rgb: 247, 244, 254;
+  --glass: 255, 255, 255; --bad-glass: 255, 236, 241; --well: 100, 80, 160; --well-a: 0.05; --scrim: 40, 25, 80;
+  --sheet-top: #ffffff; --sheet: #f7f4fe; --mine-ink: #2a1060; --code-ink: #241640; --code-v: #6b21a8;
+  --err-ink: #9f1239; --knob: #fff; --hi: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+[data-theme="mint"] {
+  color-scheme: light;
+  --cyan: 5, 150, 105; --blue: 14, 165, 233; --violet: 20, 184, 166; --rose: 225, 29, 72; --teal: 5, 150, 105; --acid: 202, 138, 4;
+  --void: #e1f5ec; --stage: #f3fbf7; --s0: #eaf7f1; --s1: #ffffff; --s2: #e2f3eb; --s3: #cfeadd;
+  --ink: #0f2e23; --soft: #3f6b5a; --mute: #7fa595; --haze: 40, 120, 90;
+  --ink-hi: #072018; --on-accent: #fff; --s1-rgb: 255, 255, 255; --stage-rgb: 243, 251, 247;
+  --glass: 255, 255, 255; --bad-glass: 255, 236, 241; --well: 40, 120, 90; --well-a: 0.05; --scrim: 10, 50, 35;
+  --sheet-top: #ffffff; --sheet: #f3fbf7; --mine-ink: #053b2a; --code-ink: #0f2e23; --code-v: #0f766e;
+  --err-ink: #9f1239; --knob: #fff; --hi: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+/* Light themes: the night's glows become plain ink. */
+[data-tone="light"] .code .w, [data-tone="light"] .code .w.v { text-shadow: none; }
+[data-tone="light"] .conv.on .name, [data-tone="light"] .conv .name { color: var(--ink); }
+
+/* Cyberwave: the commercials. A neon floor, scanlines, split-colour type. */
+[data-theme="cyberwave"] #main { position: relative; }
+[data-theme="cyberwave"] #main::before {
+  content: ""; position: absolute; left: -50%; right: -50%; bottom: 0; height: 46%; pointer-events: none; z-index: 0;
+  background:
+    repeating-linear-gradient(90deg, rgba(255, 46, 214, 0.4) 0 1px, transparent 1px 64px),
+    repeating-linear-gradient(0deg, rgba(255, 46, 214, 0.4) 0 1px, transparent 1px 44px);
+  transform: perspective(320px) rotateX(62deg); transform-origin: bottom;
+  -webkit-mask-image: linear-gradient(to top, #000 0, transparent 92%); mask-image: linear-gradient(to top, #000 0, transparent 92%);
+  animation: floor 2.6s linear infinite;
+}
+@keyframes floor { to { background-position: 0 0, 0 44px; } }
+[data-theme="cyberwave"] #main > * { position: relative; z-index: 1; }
+[data-theme="cyberwave"] body::after {
+  content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 999;
+  background: repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.18) 0 1px, transparent 1px 3px);
+  mix-blend-mode: multiply;
+}
+[data-theme="cyberwave"] .home h1, [data-theme="cyberwave"] .chat-head h2, [data-theme="cyberwave"] .sheet h2, [data-theme="cyberwave"] .vpn-hero h1, [data-theme="cyberwave"] .brand {
+  text-transform: uppercase; letter-spacing: 0.02em;
+  background: linear-gradient(90deg, rgb(0, 236, 255), rgb(168, 85, 247), rgb(255, 46, 214));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(-1.5px 0 0 rgba(255, 46, 214, 0.55)) drop-shadow(1.5px 0 0 rgba(0, 236, 255, 0.55)) drop-shadow(0 0 12px rgba(168, 85, 247, 0.45));
+}
+[data-theme="cyberwave"] .home h1 { font-size: 40px; }
+[data-theme="cyberwave"] .row.mine .bubble {
+  background: linear-gradient(120deg, rgba(0, 236, 255, 0.2), rgba(255, 46, 214, 0.24));
+  border-color: rgba(255, 46, 214, 0.5); box-shadow: 0 0 18px rgba(255, 46, 214, 0.25), inset 0 0 12px rgba(0, 236, 255, 0.12);
+}
+[data-theme="cyberwave"] .row:not(.mine) .bubble { border-color: rgba(0, 236, 255, 0.28); box-shadow: 0 0 14px rgba(0, 236, 255, 0.12); }
+[data-theme="cyberwave"] .chat-head, [data-theme="cyberwave"] .rail { border-color: rgba(255, 46, 214, 0.35); }
+[data-theme="cyberwave"] .rail { box-shadow: inset -1px 0 18px rgba(255, 46, 214, 0.12); }
+[data-theme="cyberwave"] .sheet { border-color: rgba(0, 236, 255, 0.4); box-shadow: 0 0 60px rgba(255, 46, 214, 0.25), 0 30px 80px #000; }
+[data-theme="cyberwave"] .sheet::before, [data-theme="cyberwave"] .sheet::after {
+  content: ""; position: absolute; width: 18px; height: 18px; border: 2px solid rgb(0, 236, 255); pointer-events: none;
+}
+[data-theme="cyberwave"] .sheet::before { top: 10px; left: 10px; border-right: 0; border-bottom: 0; }
+[data-theme="cyberwave"] .sheet::after { bottom: 10px; right: 10px; border-left: 0; border-top: 0; border-color: rgb(255, 46, 214); }
+[data-theme="cyberwave"] .btn.primary, [data-theme="cyberwave"] .send.ready {
+  background: linear-gradient(90deg, rgb(0, 236, 255), rgb(255, 46, 214)); color: #05000a; box-shadow: 0 0 22px rgba(255, 46, 214, 0.5);
+}
+[data-theme="cyberwave"] .power { border-color: rgba(255, 46, 214, 0.6); box-shadow: 0 0 0 10px rgba(255, 46, 214, 0.06), 0 0 60px rgba(255, 46, 214, 0.35), 0 0 30px rgba(0, 236, 255, 0.3); }
+[data-theme="cyberwave"] .vstat b { text-shadow: 0 0 12px currentColor; }
+[data-theme="cyberwave"] .avatar { box-shadow: 0 0 0 1px rgba(0, 236, 255, 0.5), 0 0 12px rgba(168, 85, 247, 0.4); }
+@media (prefers-reduced-motion: reduce) { [data-theme="cyberwave"] #main::before { animation: none; } }
+
+/* Diva: glossy pink, with a little sparkle. */
+[data-theme="diva"] .row.mine .bubble { background: linear-gradient(135deg, #ffc2e0, #ffb0d4 60%, #f9a8ff); border-color: #ff8cc6; box-shadow: 0 4px 14px rgba(236, 36, 140, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.7); }
+[data-theme="diva"] .row:not(.mine) .bubble { background: #fff; border-color: #ffd0e6; box-shadow: 0 3px 10px rgba(214, 80, 150, 0.08); }
+[data-theme="diva"] .brand::after { content: "✦"; color: rgb(236, 36, 140); font-size: 13px; margin-left: -4px; align-self: flex-start; animation: twinkle 2.4s ease-in-out infinite; }
+@keyframes twinkle { 50% { opacity: 0.35; transform: scale(0.7) rotate(20deg); } }
+[data-theme="diva"] .btn.primary, [data-theme="diva"] .send.ready { background: linear-gradient(135deg, #ff4fa3, #ec248c 55%, #c04bff); box-shadow: 0 4px 16px rgba(236, 36, 140, 0.35); }
+[data-theme="diva"] .home h1 { background: linear-gradient(90deg, #ec248c, #c04bff); -webkit-background-clip: text; background-clip: text; color: transparent; }
+[data-theme="diva"] .toggle[aria-checked="true"] { background: linear-gradient(90deg, #ff6fb5, #ec248c); }
+
+/* Terminal: everything in the one font, a blinking cursor where you type. */
+[data-theme="terminal"] .bubble, [data-theme="terminal"] .file, [data-theme="terminal"] .sheet, [data-theme="terminal"] .compose-box, [data-theme="terminal"] .panel, [data-theme="terminal"] .btn, [data-theme="terminal"] .input { border-radius: 4px !important; }
+[data-theme="terminal"] .avatar { border-radius: 6px; }
+[data-theme="terminal"] .row.mine .bubble { background: rgba(57, 255, 20, 0.1); border-color: rgba(57, 255, 20, 0.45); }
+[data-theme="terminal"] .chat-head h2::before, [data-theme="terminal"] .home h1::before { content: "> "; color: rgb(57, 255, 20); }
+[data-theme="terminal"] * { text-shadow: 0 0 6px rgba(57, 255, 20, 0.18); }
+[data-theme="terminal"] textarea, [data-theme="terminal"] input { caret-color: rgb(57, 255, 20); caret-shape: block; }
+
+/* Deep sea: things glow like they're alive. */
+[data-theme="deepsea"] .home::before { background: radial-gradient(60% 50% at 50% 110%, rgba(64, 224, 255, 0.14), transparent 70%); }
+[data-theme="deepsea"] .row.mine .bubble { box-shadow: 0 0 20px rgba(64, 224, 255, 0.18); }
+
+/* Ember: warm light from below. */
+[data-theme="ember"] #main { background: radial-gradient(120% 60% at 50% 120%, rgba(255, 110, 30, 0.12), transparent 70%); }
 html.theming, html.theming * { transition: background-color 280ms var(--ease), border-color 280ms var(--ease), color 280ms var(--ease) !important; }
 
 * { box-sizing: border-box; }
@@ -812,7 +947,7 @@ body.resizing .split-handle:not(.on)::after { background: var(--line); box-shado
 mark { background: rgba(var(--acid), 0.22); color: var(--ink); border-radius: 3px; padding: 0 1px; }
 
 /* ------------------------------------------------------------------ settings: themes */
-.themes { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 6px; }
+.themes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 6px; }
 .theme { display: flex; flex-direction: column; gap: 7px; align-items: center; font-size: 12.5px; color: var(--soft); }
 .theme .swatch {
   width: 100%; aspect-ratio: 1.45; border-radius: 12px; padding: 9px; display: flex; flex-direction: column; gap: 5px;
@@ -1004,3 +1139,11 @@ mark { background: rgba(var(--acid), 0.22); color: var(--ink); border-radius: 3p
 .pending svg { color: rgb(var(--acid)); width: 17px; height: 17px; }
 .pending span { flex: 1; }
 .linkish.quiet { color: var(--mute); font-size: 12.5px; margin-top: 6px; }
+[data-theme="cyberwave"] #main::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: 30%; height: 2px; pointer-events: none; z-index: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 46, 214, 0.7), rgba(0, 236, 255, 0.7), transparent);
+  box-shadow: 0 0 24px 6px rgba(255, 46, 214, 0.25); opacity: 0.6;
+}
+[data-theme="diva"] .brand img { filter: hue-rotate(95deg) saturate(1.3); }
+[data-theme="terminal"] .brand img { filter: hue-rotate(250deg) saturate(1.4) brightness(1.1); }
+[data-theme="terminal"] .avatar:not(.vpn-glyph) { background: rgba(57, 255, 20, 0.12); color: rgb(57, 255, 20); box-shadow: inset 0 0 0 1px rgba(57, 255, 20, 0.4); }

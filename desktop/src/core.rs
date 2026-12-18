@@ -51,7 +51,7 @@ pub struct Settings {
     pub history: bool,
     /// Where received files go (the Downloads folder if unset).
     pub downloads: Option<PathBuf>,
-    /// The look: "night", "dusk", "aurora", "daylight" or "paper".
+    /// The look: one of the themes in the settings ("night" by default).
     pub theme: String,
     /// Keep running in the tray (and receiving) when the window closes.
     pub tray: bool,

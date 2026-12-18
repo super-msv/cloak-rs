@@ -1651,11 +1651,19 @@ async function saveSetting(patch) {
 
 const THEMES = [
   ["night", "Night", "#090718", "#17143a", "#00ecff", "#a855f7"],
+  ["cyberwave", "Cyberwave", "#030208", "#150a2a", "#00ecff", "#ff2ed6"],
+  ["diva", "Diva", "#fff5fa", "#ffe4f1", "#ff4fa3", "#c04bff"],
   ["dusk", "Dusk", "#120818", "#281533", "#ffa866", "#d65cb6"],
   ["aurora", "Aurora", "#041312", "#0d2a26", "#48f0aa", "#788cff"],
+  ["deepsea", "Deep Sea", "#020b1f", "#0a1f45", "#40e0ff", "#6e5aff"],
+  ["ember", "Ember", "#110d0b", "#261d1a", "#ff8020", "#ffb43c"],
+  ["terminal", "Terminal", "#020602", "#0a1a0a", "#39ff14", "#beff78"],
   ["daylight", "Daylight", "#f8f9fc", "#eceef7", "#265ceb", "#7c3aed"],
+  ["lavender", "Lavender", "#f7f4fe", "#ebe4fb", "#7c3aed", "#c026d3"],
+  ["mint", "Mint", "#f3fbf7", "#e2f3eb", "#059669", "#0ea5e9"],
   ["contrast", "Contrast", "#000000", "#1c1c1c", "#ffde00", "#ffffff"],
 ];
+const LIGHT = new Set(["daylight", "diva", "lavender", "mint"]);
 
 function applyTheme(t, animate) {
   const root = document.documentElement;
@@ -1666,6 +1674,7 @@ function applyTheme(t, animate) {
     setTimeout(() => root.classList.remove("theming"), 320);
   }
   if (name === "night") delete root.dataset.theme; else root.dataset.theme = name;
+  if (LIGHT.has(name)) root.dataset.tone = "light"; else delete root.dataset.tone;
 }
 
 function themePicker() {
