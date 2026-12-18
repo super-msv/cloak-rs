@@ -173,8 +173,10 @@
 [data-theme="cyberwave"] #main > * { position: relative; z-index: 1; }
 [data-theme="cyberwave"] body::after {
   content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 999;
-  background: repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.18) 0 1px, transparent 1px 3px);
-  mix-blend-mode: multiply;
+  /* Whole-pixel lines on their own layer: no blend mode to redo while the
+     floor moves, and a pitch that stays put at 125% and 150% scaling. */
+  background: repeating-linear-gradient(180deg, rgba(0, 0, 0, 0.14) 0 2px, transparent 2px 4px);
+  transform: translateZ(0); will-change: transform; contain: strict;
 }
 [data-theme="cyberwave"] .home h1, [data-theme="cyberwave"] .chat-head h2, [data-theme="cyberwave"] .sheet h2, [data-theme="cyberwave"] .vpn-hero h1, [data-theme="cyberwave"] .brand {
   text-transform: uppercase; letter-spacing: 0.02em;
