@@ -114,3 +114,54 @@ jobs:
             shasum -a 256 ${{ matrix.file }} > ${{ matrix.file }}.sha256
       - name: Upload
         run: gh release upload "${{ needs.prepare.outputs.tag }}" ${{ matrix.file }} ${{ matrix.file }}.sha256 --clobber
+
+  # The desktop app (desktop/, Tauri), unsigned for now: a .deb and an
+  # AppImage for Linux, a .dmg per Mac, an installer for Windows.
+  desktop:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, bundles: "deb,appimage", name: linux-x86_64 }
+          - { os: macos-15-intel, target: aarch64-apple-darwin, bundles: dmg, name: macos-arm64 }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, bundles: dmg, name: macos-x86_64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, bundles: nsis, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        run: git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" .
+      - name: Tools
+        run: |
+          rustup target add ${{ matrix.target }}
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev \
+              libayatana-appindicator3-dev patchelf gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+          fi
+          cargo install tauri-cli --version "^2" --locked
+      - name: Build
+        working-directory: desktop
+        run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+      - name: Package
+        run: |
+          b=desktop/target/${{ matrix.target }}/release/bundle
+          n=cloak-desktop-${{ matrix.name }}
+          files=()
+          for pair in "deb/*.deb:$n.deb" "appimage/*.AppImage:$n.AppImage" "dmg/*.dmg:$n.dmg" "nsis/*-setup.exe:$n-setup.exe"; do
+            pattern=${pair%%:*}; out=${pair##*:}
+            for f in $b/$pattern; do
+              [ -f "$f" ] || continue
+              cp "$f" "$out"
+              sha256sum "$out" 2>/dev/null > "$out.sha256" || shasum -a 256 "$out" > "$out.sha256"
+              files+=("$out" "$out.sha256")
+            done
+          done
+          [ ${#files[@]} -gt 0 ] || { echo "nothing was built"; exit 1; }
+          echo "FILES=${files[*]}" >> "$GITHUB_ENV"
+      - name: Upload
+        run: gh release upload "${{ needs.prepare.outputs.tag }}" $FILES --clobber
