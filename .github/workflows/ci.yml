@@ -6,6 +6,9 @@ name: CI
 on:
   push:
     branches: [main]
+  # Dependabot's updates (and anyone's) are checked before they're merged:
+  # with a read-only token, never `pull_request_target`.
+  pull_request:
   workflow_dispatch:
 
 concurrency:

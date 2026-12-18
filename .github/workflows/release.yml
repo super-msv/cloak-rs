@@ -51,6 +51,9 @@ jobs:
     steps:
       - name: Channel
         id: channel
+        env:
+          # The commit's own date, so a rebuild of it is the same build.
+          COMMIT_TIME: ${{ github.event.head_commit.timestamp }}
         run: |
           short=${GITHUB_SHA:0:7}
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
@@ -58,7 +61,8 @@ jobs:
             echo "build=stable, $short" >> "$GITHUB_OUTPUT"
           else
             echo "tag=nightly" >> "$GITHUB_OUTPUT"
-            echo "build=nightly $(date -u +%Y-%m-%d), $short" >> "$GITHUB_OUTPUT"
+            day=$(date -u -d "$COMMIT_TIME" +%Y-%m-%d 2>/dev/null || date -u +%Y-%m-%d)
+            echo "build=nightly $day, $short" >> "$GITHUB_OUTPUT"
           fi
       - name: Release
         env:
