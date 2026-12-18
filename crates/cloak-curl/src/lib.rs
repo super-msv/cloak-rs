@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use cloak_reqwest::Client;
-use cloak_reqwest::cli::VpnArgs;
+use cloak_reqwest::cli::{TorArgs, VpnArgs};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, redirect};
 use tokio::io::AsyncWriteExt;
@@ -113,6 +113,8 @@ struct Args {
     compressed: bool,
     #[command(flatten)]
     vpn: VpnArgs,
+    #[command(flatten)]
+    tor: TorArgs,
 }
 
 /// A failure, with curl's exit code for it.
@@ -129,6 +131,9 @@ impl Failure {
         }
     }
 }
+
+/// Set when connections go over Tor, so errors name the right culprit.
+static TOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl From<reqwest::Error> for Failure {
     fn from(e: reqwest::Error) -> Self {
@@ -152,27 +157,28 @@ impl From<reqwest::Error> for Failure {
             source = s.source();
         }
         // The local proxy's reply code says which side failed.
-        let verdicts = [
+        let tor = TOR.load(std::sync::atomic::Ordering::Relaxed);
+        let (unreachable, working, resolved) = if tor {
             (
-                "SOCKS error: network unreachable",
-                97,
+                "Tor problem: couldn't connect to the Tor network",
+                "Tor is working",
+                "looked up by the Tor exit",
+            )
+        } else {
+            (
                 "VPN problem: no working VPN tunnel could be established",
-            ),
-            (
-                "SOCKS error: host unreachable",
-                6,
-                "could not resolve host: the name doesn't exist (looked up through the VPN)",
-            ),
-            (
-                "SOCKS error: connection refused",
-                7,
-                "the destination refused the connection (the VPN is working)",
-            ),
-            (
-                "SOCKS error: ttl expired",
-                28,
-                "the destination did not respond (the VPN is working)",
-            ),
+                "the VPN is working",
+                "looked up through the VPN",
+            )
+        };
+        let refused = format!("the destination refused the connection ({working})");
+        let silent = format!("the destination did not respond ({working})");
+        let unresolved = format!("could not resolve host: the name doesn't exist ({resolved})");
+        let verdicts = [
+            ("SOCKS error: network unreachable", 97, unreachable),
+            ("SOCKS error: host unreachable", 6, unresolved.as_str()),
+            ("SOCKS error: connection refused", 7, refused.as_str()),
+            ("SOCKS error: ttl expired", 28, silent.as_str()),
         ];
         for (needle, code, verdict) in verdicts {
             if message.contains(needle) {
@@ -233,6 +239,7 @@ pub fn main_from(args: Vec<std::ffi::OsString>) -> ExitCode {
 }
 
 async fn run(args: Args) -> Result<(), Failure> {
+    TOR.store(args.tor.enabled(), std::sync::atomic::Ordering::Relaxed);
     if args.output.is_some() && args.urls.len() > 1 {
         return Err(Failure::new(2, "-o can only be used with a single URL"));
     }
@@ -266,7 +273,10 @@ async fn run(args: Args) -> Result<(), Failure> {
 }
 
 async fn build_client(args: &Args) -> Result<Client, Failure> {
-    let mut builder = args.vpn.builder().map_err(|e| Failure::new(2, e))?;
+    let mut builder = args
+        .tor
+        .builder(&args.vpn)
+        .map_err(|e| Failure::new(2, e))?;
 
     let (insecure, compressed, location, max_redirs) = (
         args.insecure,

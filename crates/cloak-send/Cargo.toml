@@ -20,6 +20,8 @@ cli = [
     "dep:crossterm",
     "dep:rpassword",
 ]
+# `--tor`: reach the relay over Tor (Arti), instead of a VPN or through it.
+tor = ["cloak-reqwest/tor"]
 
 [dependencies]
 bytes = "1.12.2"

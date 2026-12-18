@@ -43,6 +43,8 @@ pub mod provider;
 pub mod setup;
 mod socks;
 pub mod strategy;
+#[cfg(feature = "tor")]
+pub mod tor;
 mod tunnel;
 pub mod vault;
 

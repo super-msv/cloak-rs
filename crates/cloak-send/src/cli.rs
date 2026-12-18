@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
-use cloak_reqwest::cli::VpnArgs;
+use cloak_reqwest::cli::{TorArgs, VpnArgs};
 
 use crate::chat::{self, Event};
 use crate::contacts::{Contact, Contacts, Identity, safety_number, valid_name};
@@ -273,6 +273,8 @@ struct LinkArgs {
     verbose: bool,
     #[command(flatten)]
     vpn: VpnArgs,
+    #[command(flatten)]
+    tor: TorArgs,
 }
 
 impl LinkArgs {
@@ -287,11 +289,16 @@ impl LinkArgs {
                 .try_init()
                 .ok();
         }
+        if self.direct && self.tor.enabled() {
+            return Err("--direct and --tor don't go together: pick one".into());
+        }
         if self.direct {
             return Ok(Link::new(relay, Route::Direct));
         }
-        let builder = match self.vpn.builder() {
+        let builder = match self.tor.builder(&self.vpn) {
             Ok(b) => b,
+            // Asked for Tor over the VPN: never fall back to a direct link.
+            Err(e) if self.tor.enabled() => return Err(e),
             Err(e) if e.starts_with("no VPN configured") && cloak_reqwest::envfile::locked() => {
                 return Err(
                     "your VPN settings couldn't be decrypted (see the warnings above), \

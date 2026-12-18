@@ -106,7 +106,7 @@ impl std::fmt::Display for ConnectError {
 /// How to reach the relay.
 #[derive(Clone)]
 pub enum Route {
-    /// Through cloak's VPN tunnels.
+    /// Through cloak's VPN tunnels (or over Tor, if the connector does).
     Vpn(Arc<cloak_reqwest::Connector>),
     Direct,
 }

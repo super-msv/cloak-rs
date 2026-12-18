@@ -14,6 +14,11 @@ categories = ["command-line-utilities", "network-programming"]
 name = "cloak"
 path = "src/main.rs"
 
+[features]
+default = ["tor"]
+# `--tor` for curl, tunnel, socks, connect and send (Arti, the Rust Tor client).
+tor = ["cloak-curl/tor", "cloak-tunnel/tor", "cloak-send/tor"]
+
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 cloak-reqwest = { workspace = true, features = ["cli"] }

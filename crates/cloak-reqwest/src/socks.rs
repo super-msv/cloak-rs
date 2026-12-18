@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use crate::pool::Pool;
+use crate::Connector;
 use crate::tunnel::Host;
 
 /// A local SOCKS5 proxy whose connections go out through VPN tunnels; see
@@ -52,7 +52,7 @@ impl SocksServer {
     }
 
     pub(crate) async fn start(
-        pool: Arc<Pool>,
+        connector: Connector,
         addr: SocketAddr,
         auth: Option<SocksAuth>,
     ) -> io::Result<SocksServer> {
@@ -65,10 +65,10 @@ impl SocksServer {
                 let Ok((socket, _)) = listener.accept().await else {
                     continue;
                 };
-                let pool = pool.clone();
+                let connector = connector.clone();
                 let auth = auth.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = serve(socket, &pool, auth.as_ref().as_ref()).await {
+                    if let Err(e) = serve(socket, &connector, auth.as_ref().as_ref()).await {
                         tracing::debug!(error = %e, "proxied connection ended");
                     }
                 });
@@ -95,7 +95,11 @@ fn protocol_error(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-async fn serve(mut socket: TcpStream, pool: &Pool, auth: Option<&SocksAuth>) -> io::Result<()> {
+async fn serve(
+    mut socket: TcpStream,
+    connector: &Connector,
+    auth: Option<&SocksAuth>,
+) -> io::Result<()> {
     socket.set_nodelay(true)?;
 
     // Greeting: username/password (method 2) when auth is set, else none (0).
@@ -157,7 +161,7 @@ async fn serve(mut socket: TcpStream, pool: &Pool, auth: Option<&SocksAuth>) -> 
         return Err(protocol_error("only CONNECT is supported"));
     }
 
-    let stream = match pool.connect(host, port).await {
+    let stream = match connector.connect_host(host, port).await {
         Ok(stream) => stream,
         Err(e) => {
             let code = match e.kind() {
