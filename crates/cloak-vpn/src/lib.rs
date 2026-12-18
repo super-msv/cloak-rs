@@ -5,6 +5,7 @@
 pub mod config;
 pub mod control;
 pub mod daemon;
+mod folders;
 pub mod ipc;
 pub mod monitor;
 pub mod procinfo;
@@ -341,6 +342,8 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
 #[cfg(windows)]
 fn run_as_service() -> Result<(), String> {
     service::run_service(|| {
+        // Before writing anything there (the log, as SYSTEM).
+        folders::secure_program_data(&Config::load(&config_path())?)?;
         let dir = runtime_dir();
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(file) = std::fs::File::create(dir.join("log")) {
@@ -493,7 +496,9 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
                 ServiceAction::Install => {
                     need_root()?;
                     let path = config_path();
-                    Config::load(&path)?;
+                    let _config = Config::load(&path)?;
+                    #[cfg(windows)]
+                    folders::secure_program_data(&_config)?;
                     if control::is_up(&runtime_dir()).await && !service::installed() {
                         return Err(
                             "cloak-vpn is already running: stop it with `cloak down` first, \
@@ -666,11 +671,11 @@ struct Extra {
 /// The vault key for `--key-from`: one line of hex from a file, a pipe, or
 /// standard input (`-`).
 fn read_key(from: &std::path::Path) -> Result<cloak_reqwest::vault::Key, String> {
-    let mut line = String::new();
+    let mut line = cloak_reqwest::vault::Zeroizing::new(String::new());
     let read = if from == std::path::Path::new("-") {
         io::stdin().read_line(&mut line).map(|_| ())
     } else {
-        std::fs::read_to_string(from).map(|t| line = t)
+        std::fs::read_to_string(from).map(|t| *line = t)
     };
     read.map_err(|e| format!("--key-from {}: {e}", from.display()))?;
     cloak_reqwest::vault::unhex(&line)
@@ -685,6 +690,8 @@ async fn start_background(
 ) -> Result<(), String> {
     need_root()?;
     let config = Config::load(&config_path())?;
+    #[cfg(windows)]
+    folders::secure_program_data(&config)?;
     let dir = config.network.runtime_dir.clone();
     if control::request(&dir, &Request::Status).await.is_ok() {
         return Err("already running (`cloak-vpn status`)".into());
@@ -729,7 +736,7 @@ async fn start_background(
     if let (Some(k), Some(mut stdin)) = (&extra.key, child.stdin.take()) {
         use std::io::Write;
         stdin
-            .write_all(format!("{}\n", cloak_reqwest::vault::hex(k)).as_bytes())
+            .write_all(cloak_reqwest::vault::key_line(k).as_bytes())
             .map_err(|e| format!("handing over the key: {e}"))?;
     }
     eprint!("starting cloak-vpn…");
@@ -785,6 +792,10 @@ async fn up(
 
     need_root()?;
     let mut config = Config::load(&config_path())?;
+    #[cfg(windows)]
+    folders::secure_program_data(&config)?;
+    #[cfg(unix)]
+    folders::private_dir(&config.block.cache_dir)?;
     if let Some(d) = default {
         config.default = d;
         config.validate().map_err(|e| format!("--default: {e}"))?;

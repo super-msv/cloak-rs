@@ -162,6 +162,9 @@ after 10 minutes, and stores only encrypted mailbox items, for at most 7 days.
   on the free plan: past its daily limits it refuses connections until the
   next day rather than costing anything.
 - Anyone can run their own: `cloak relay`, then `cloak send --relay host:port`.
+  It gives a connection 10 seconds to finish its handshake, and takes at most
+  64 at once from one address (a TLS proxy on the same machine only counts
+  towards the total) and 4096 in all.
 - Connections to the relay go through the VPN tunnel when one is set up, and
   directly otherwise, with a one-line note saying so.
 

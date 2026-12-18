@@ -27,6 +27,8 @@ use std::sync::Mutex;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+/// Wipes what it holds when dropped: for keys and their text.
+pub use zeroize::Zeroizing;
 
 /// What an encrypted file starts with.
 pub const MAGIC: &[u8] = b"CLOAKV1\n";
@@ -127,7 +129,7 @@ fn find(dir: &Path) -> io::Result<Option<Key>> {
     {
         return Ok(Some(k));
     }
-    match std::fs::read_to_string(dir.join(KEY_FILE)) {
+    match std::fs::read_to_string(dir.join(KEY_FILE)).map(Zeroizing::new) {
         Ok(text) => unhex(&text).map(Some).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -150,7 +152,7 @@ fn make(dir: &Path) -> io::Result<Key> {
     {
         return Ok(k);
     }
-    write_private(&dir.join(KEY_FILE), hex(&k).as_bytes())?;
+    write_private(&dir.join(KEY_FILE), hex_key(&k).as_bytes())?;
     Ok(k)
 }
 
@@ -170,7 +172,7 @@ fn keychain_get(dir: &Path) -> keyring::Result<Option<Key>> {
     if unsafe { libc::geteuid() } == 0 {
         return Ok(None);
     }
-    match keychain_entry(dir)?.get_password() {
+    match keychain_entry(dir)?.get_password().map(Zeroizing::new) {
         Ok(text) => Ok(unhex(&text)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(e),
@@ -185,7 +187,7 @@ fn keychain_set(dir: &Path, k: &Key) -> keyring::Result<()> {
             "root has no keychain".into(),
         ));
     }
-    keychain_entry(dir)?.set_password(&hex(k))
+    keychain_entry(dir)?.set_password(&hex_key(k))
 }
 
 fn locked(path: &Path) -> io::Error {
@@ -312,14 +314,17 @@ fn secret_files(dir: &Path) -> Vec<PathBuf> {
 /// Whether anything in `dir` is encrypted already: then its key exists
 /// somewhere, and a new one would split the folder in two.
 fn any_sealed(dir: &Path) -> bool {
-    secret_files(dir).iter().filter(|f| root_of(f) == dir).any(|f| {
-        use std::io::Read;
-        let mut head = [0u8; MAGIC.len()];
-        std::fs::File::open(f)
-            .and_then(|mut file| file.read_exact(&mut head))
-            .is_ok()
-            && is_sealed(&head)
-    })
+    secret_files(dir)
+        .iter()
+        .filter(|f| root_of(f) == dir)
+        .any(|f| {
+            use std::io::Read;
+            let mut head = [0u8; MAGIC.len()];
+            std::fs::File::open(f)
+                .and_then(|mut file| file.read_exact(&mut head))
+                .is_ok()
+                && is_sealed(&head)
+        })
 }
 
 /// Writes a file only its owner can read (and, on Windows, SYSTEM and
@@ -382,6 +387,18 @@ fn restrict(path: &Path) -> io::Result<()> {
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A key as hex, wiped from memory when dropped.
+pub fn hex_key(k: &Key) -> Zeroizing<String> {
+    Zeroizing::new(hex(k))
+}
+
+/// A key as the line `--key-from` reads.
+pub fn key_line(k: &Key) -> Zeroizing<String> {
+    let mut line = hex_key(k);
+    line.push('\n');
+    line
 }
 
 pub fn unhex(text: &str) -> Option<Key> {

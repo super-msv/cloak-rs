@@ -194,12 +194,29 @@ fn dragged_path(text: &str) -> Option<PathBuf> {
 }
 
 /// The parts of a wg-quick file setup needs, without resolving anything.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Default, PartialEq)]
 pub struct Conf {
     pub private_key: Option<String>,
     pub addresses: Vec<String>,
     pub preshared_key: Option<String>,
     pub endpoint: Option<String>,
+}
+
+/// Shows whether a secret is there, never the secret itself.
+fn redacted(v: &Option<String>) -> Option<&'static str> {
+    v.as_ref().map(|_| "<redacted>")
+}
+
+// By hand, so the keys never reach a log or panic message.
+impl std::fmt::Debug for Conf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conf")
+            .field("private_key", &redacted(&self.private_key))
+            .field("addresses", &self.addresses)
+            .field("preshared_key", &redacted(&self.preshared_key))
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
 }
 
 pub fn parse_conf(text: &str) -> Conf {
@@ -417,7 +434,7 @@ pub fn providers() -> Vec<ProviderInfo> {
 }
 
 /// What a form gives for one provider.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Clone, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct Answers {
     /// A downloaded WireGuard config's text.
@@ -433,6 +450,22 @@ pub struct Answers {
     pub password: Option<String>,
     /// Only servers in these countries, like "ch,se".
     pub countries: Option<String>,
+}
+
+// By hand, so the secrets never reach a log or panic message.
+impl std::fmt::Debug for Answers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answers")
+            .field("conf", &redacted(&self.conf))
+            .field("private_key", &redacted(&self.private_key))
+            .field("address", &self.address)
+            .field("preshared_key", &redacted(&self.preshared_key))
+            .field("token", &redacted(&self.token))
+            .field("user", &self.user)
+            .field("password", &redacted(&self.password))
+            .field("countries", &self.countries)
+            .finish()
+    }
 }
 
 fn given(v: &Option<String>) -> Option<String> {
@@ -713,6 +746,25 @@ mod tests {
 
     const KEY: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
     const PSK: &str = "HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw=";
+
+    #[test]
+    fn debug_hides_secrets() {
+        let a = Answers {
+            private_key: Some(KEY.into()),
+            preshared_key: Some(PSK.into()),
+            token: Some("tok-secret".into()),
+            user: Some("p123".into()),
+            password: Some("hunter2".into()),
+            ..Answers::default()
+        };
+        let shown = format!("{a:?}");
+        for secret in [KEY, PSK, "tok-secret", "hunter2"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert!(shown.contains("p123"));
+        let conf = parse_conf(&format!("[Interface]\nPrivateKey = {KEY}\n"));
+        assert!(!format!("{conf:?}").contains(KEY));
+    }
 
     #[test]
     fn saves_from_a_form() {

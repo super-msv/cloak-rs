@@ -507,7 +507,9 @@ sudo cloak-vpn down      # back to normal
 
 On Windows, run the same commands without `sudo` from an Administrator
 terminal; settings and credentials live in `%ProgramData%\cloak` instead of
-`/etc/cloak`. On macOS the paths are as on Linux, with logs in
+`/etc/cloak`. cloak-vpn makes that folder (and its `state`, `run` and `cache`
+folders) changeable only by administrators, and refuses to start if anything
+in it belongs to someone else. On macOS the paths are as on Linux, with logs in
 `/var/run/cloak-vpn/log`.
 
 Out of the box, with no configuration file, everything goes through the VPN
@@ -533,7 +535,9 @@ sudo cloak service uninstall   # stops that
 This registers the `cloak` program you run it from (keep it where it is)
 with the system's service manager: a systemd unit on Linux, a launchd daemon
 on macOS, a Windows service on Windows (from an Administrator terminal, no
-`sudo`). On Linux, [`contrib/cloak-vpn.service`](contrib/cloak-vpn.service)
+`sudo`). On Windows it first copies `cloak.exe` and `wintun.dll` to
+`%ProgramFiles%\cloak`, where only administrators can change them, and
+registers that copy; run `cloak service install` again after updating. On Linux, [`contrib/cloak-vpn.service`](contrib/cloak-vpn.service)
 is a unit to adapt by hand if you prefer.
 
 The settings live in `/etc/cloak/vpn.toml`. `cloak-vpn config-example` prints
@@ -611,7 +615,9 @@ does every subdomain of it. It's on by default with `ads` and `threats`.
 | `google`, `facebook`, `amazon`, `microsoft`, `apple` | That whole company, every service of it ([jmdugan/blocklists](https://github.com/jmdugan/blocklists)). `gafam`: all five |
 
 Any URL of a domain list or hosts file, or a local file, works too. Lists are
-downloaded through the VPN, refreshed daily and kept in `/var/cache/cloak`.
+downloaded through the VPN, refreshed daily and kept in `/var/cache/cloak`
+(`/Library/Application Support/cloak-vpn/cache` on macOS), a folder only root
+can use; cloak-vpn refuses one that others could change.
 
 ### Changing things while it runs
 

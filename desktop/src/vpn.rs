@@ -316,7 +316,7 @@ async fn start_elevated(
         // A pipe's buffer takes it at once; it's read once pkexec lets the
         // VPN start (and dropped with the pipe if it never does).
         use std::io::Write;
-        let _ = stdin.write_all(format!("{}\n", cloak_reqwest::vault::hex(&k)).as_bytes());
+        let _ = stdin.write_all(cloak_reqwest::vault::key_line(&k).as_bytes());
     }
     // Waits for the password prompt, then for the tunnels.
     for _ in 0..1800 {
@@ -440,8 +440,7 @@ impl KeyPipe {
                     .open(&p)
                 {
                     Ok(mut f) => {
-                        let _ = f
-                            .write_all(format!("{}\n", cloak_reqwest::vault::hex(&key)).as_bytes());
+                        let _ = f.write_all(cloak_reqwest::vault::key_line(&key).as_bytes());
                         return;
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(50)),

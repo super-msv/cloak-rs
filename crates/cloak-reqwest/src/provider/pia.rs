@@ -128,6 +128,7 @@ impl Pia {
 fn add_key_client(servers: &[(Region, Server)]) -> Result<reqwest::Client> {
     let ca = reqwest::Certificate::from_pem(CA.as_bytes())?;
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .tls_certs_only([ca])
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15));
