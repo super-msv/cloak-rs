@@ -67,6 +67,7 @@ Techlore's chart and how to set each one up.
   - [monitor](#monitor)
   - [How cloak-vpn works](#how-cloak-vpn-works)
 - [Send files and chat, end to end encrypted](#send-files-and-chat-end-to-end-encrypted)
+  - [The desktop app](#the-desktop-app)
 - [Choosing servers](#choosing-servers)
 - [When something fails](#when-something-fails)
 - [Using the library](#using-the-library)
@@ -750,6 +751,8 @@ $ cloak receive                      # jo: alex added you to @team, then what's 
 You add your own contacts. Members someone else added show as "sam (via
 alex)" until you pair with them yourself: you have their key from alex, so
 `cloak group show team` marks them until you've compared safety numbers.
+Reactions (an emoji on a message, from the desktop app) show up in `cloak
+receive` as "sam reacted 👍".
 Each member signs what they send, so nobody in the group can pose as
 another. `cloak group remove team jo` gives the group new keys: jo can't
 read what comes next. `cloak group add`, `cloak group leave` and `cloak
@@ -819,6 +822,30 @@ the chat goes live the moment sam runs `cloak chat alex`.
   it.
 
 The library, `cloak-send`, does the same in your own program (see its docs).
+
+### The desktop app
+
+`desktop/` is the same thing in a window, on the same identity, contacts
+and groups as the `cloak` command (they share its settings folder):
+conversations with contacts and groups, pictures and videos shown in place,
+reactions, drag and drop to send, codes for files, chats and pairing,
+sharing a port, sealing files, linking devices, and desktop notifications
+that name the sender, never the content. It reaches the relay through your
+VPN when you've set one up with `cloak setup`.
+
+There are no prebuilt packages yet: build it with Rust and
+[Tauri](https://tauri.app)'s command (`cargo install tauri-cli`). On Linux
+it needs WebKitGTK (`libwebkit2gtk-4.1-dev` on Debian and Ubuntu,
+`webkit2gtk-4.1` on Arch).
+
+```console
+$ cd desktop && cargo tauri build      # unsigned for now
+```
+
+The app keeps message history on your device (`desktop-history.json` in
+the settings folder, readable only by you; turn it off in Settings). Run
+the app or `cloak receive` for one identity, not both at once: whichever
+collects a mailbox item first gets it.
 
 ## Choosing servers
 

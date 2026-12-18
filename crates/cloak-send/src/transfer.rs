@@ -32,6 +32,8 @@ pub enum What {
     Device,
     /// A group's state and a member's key, left in a mailbox.
     Group,
+    /// An emoji on a message (see [`crate::reaction`]).
+    Reaction,
 }
 
 /// The sender's first message.
@@ -333,6 +335,7 @@ impl Target {
             (What::Message, _) => return Err("that's a message, not a file".into()),
             (What::Share, _) => return Err("that's a shared port, not a file".into()),
             (What::Group, _) => return Err("that's a group update, not a file".into()),
+            (What::Reaction, _) => return Err("that's a reaction, not a file".into()),
             (What::Device, _) => {
                 return Err("that's for linking a device: use `cloak devices link`".into());
             }

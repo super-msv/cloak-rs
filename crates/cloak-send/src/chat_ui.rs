@@ -722,6 +722,15 @@ impl Ui {
     async fn show_group(&mut self, g: &GroupChat<'_>) -> io::Result<()> {
         let got = crate::group::collect(g.link, g.dir, g.me, Some(&g.name), true).await;
         for item in got.unwrap_or_default() {
+            if item.header.offer.what == What::Reaction {
+                if let Some(r) = crate::reaction::Reaction::parse(&item.content) {
+                    self.status(
+                        &clean(&format!("{} {}", item.from, r.describe())),
+                        Paint::Dim,
+                    )?;
+                }
+                continue;
+            }
             let text = clean(&String::from_utf8_lossy(&item.content));
             self.message_at(Who::Member(item.from), &text, Some(item.header.at))?;
         }
@@ -732,15 +741,22 @@ impl Ui {
     /// at the next).
     async fn show_left(&mut self, o: &Offline<'_>) -> io::Result<()> {
         let mut choose = |h: &mailbox::Header| {
-            Ok(if h.offer.what == What::Message {
-                Choice::Memory(mailbox::CONTENT_MAX)
-            } else {
-                Choice::Leave
+            Ok(match h.offer.what {
+                What::Message => Choice::Memory(mailbox::CONTENT_MAX),
+                What::Reaction => Choice::Memory(4096),
+                _ => Choice::Leave,
             })
         };
         let got = mailbox::collect(o.link, o.me, o.them, o.dir, &mut choose, &mut |_, _| {}).await;
         for item in got.unwrap_or_default() {
             if let Some(data) = item.data {
+                if item.header.offer.what == What::Reaction {
+                    if let Some(r) = crate::reaction::Reaction::parse(&data) {
+                        let line = format!("{} {}", o.them.name, r.describe());
+                        self.status(&clean(&line), Paint::Dim)?;
+                    }
+                    continue;
+                }
                 let text = clean(&String::from_utf8_lossy(&data));
                 self.message_at(Who::Peer, &text, Some(item.header.at))?;
             }

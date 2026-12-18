@@ -95,6 +95,18 @@ pub struct Msg {
     /// Bytes so far, while sending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<u64>,
+    /// Emoji people put on it.
+    #[serde(default)]
+    pub reactions: Vec<Reacted>,
+}
+
+/// Someone's reaction to a message.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Reacted {
+    /// Their key (hex).
+    pub key: String,
+    pub name: String,
+    pub emoji: String,
 }
 
 impl Msg {
@@ -109,6 +121,7 @@ impl Msg {
             file: None,
             state: String::new(),
             progress: None,
+            reactions: Vec::new(),
         }
     }
 
@@ -364,10 +377,45 @@ impl Core {
         if msg.progress.is_none() && !conv.starts_with("x:") {
             self.save_history();
         }
+        self.allow_media(&msg);
         let _ = self.app.emit(
             "msg",
             serde_json::json!({ "conv": conv, "msg": msg, "unread": unread }),
         );
+    }
+
+    /// Sets (or with an empty emoji, takes back) someone's reaction to a
+    /// message. Returns the message if it's there.
+    pub fn react(&self, conv: &str, id: &str, key: &str, name: &str, emoji: &str) -> Option<Msg> {
+        let msg = {
+            let mut h = self.history.lock().unwrap();
+            let m = h
+                .convs
+                .get_mut(conv)?
+                .msgs
+                .iter_mut()
+                .find(|m| m.id == id)?;
+            m.reactions.retain(|r| r.key != key);
+            if !emoji.is_empty() {
+                m.reactions.push(Reacted {
+                    key: key.into(),
+                    name: name.into(),
+                    emoji: emoji.into(),
+                });
+            }
+            m.clone()
+        };
+        self.post(conv, msg.clone(), false);
+        Some(msg)
+    }
+
+    /// Lets the window show this message's picture or video.
+    pub fn allow_media(&self, msg: &Msg) {
+        if let Some(path) = msg.file.as_ref().and_then(|f| f.path.as_deref())
+            && is_media(path)
+        {
+            let _ = self.app.asset_protocol_scope().allow_file(path);
+        }
     }
 
     pub fn messages(&self, conv: &str) -> Vec<Msg> {
@@ -503,6 +551,28 @@ fn part_of(path: &Path) -> PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     path.with_file_name(format!(".{name}.cloak-part"))
+}
+
+/// Pictures and videos the window shows in place.
+pub fn is_media(path: &str) -> bool {
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some(
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "avif"
+                | "bmp"
+                | "mp4"
+                | "webm"
+                | "mov"
+                | "m4v"
+                | "ogv"
+        )
+    )
 }
 
 /// A conversation's ID for a contact.

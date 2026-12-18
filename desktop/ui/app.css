@@ -264,6 +264,60 @@ main > section { grid-area: 1 / 1; min-height: 0; min-width: 0; }
 .file .bar.wait i { width: 30% !important; animation: slide 1.6s ease-in-out infinite; }
 .file .fbtns { grid-column: 1 / -1; display: flex; gap: 6px; margin-top: 8px; }
 
+.row { position: relative; }
+.media {
+  position: relative; border-radius: 18px; overflow: hidden; background: var(--s2); border: 1px solid var(--line);
+  min-width: 140px; min-height: 100px; max-width: min(380px, 100%);
+}
+.row.mine .media { border-color: rgba(var(--cyan), 0.26); }
+.media img, .media video { display: block; max-width: 100%; max-height: 380px; width: auto; height: auto; }
+.media img { cursor: zoom-in; opacity: 0; transform: scale(1.02); transition: opacity 360ms var(--ease), transform 520ms var(--ease); }
+.media.loaded { min-height: 0; min-width: 0; }
+.media.loaded img { opacity: 1; transform: none; }
+.media .bar { position: absolute; left: 10px; right: 10px; bottom: 10px; height: 4px; border-radius: 4px; background: rgba(5, 4, 12, 0.6); overflow: hidden; }
+.media .bar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, rgb(var(--cyan)), rgb(var(--blue))); transition: width 300ms var(--ease); }
+.media .bar.wait i { width: 30% !important; animation: slide 1.6s ease-in-out infinite; }
+.media-tools { position: absolute; top: 8px; right: 8px; opacity: 0; transition: opacity 200ms; }
+.media-tools .icon-btn { background: rgba(5, 4, 12, 0.62); color: #fff; backdrop-filter: blur(8px); }
+.media:hover .media-tools { opacity: 1; }
+
+.picker {
+  position: absolute; top: -14px; z-index: 3; display: flex; gap: 1px; padding: 4px; border-radius: 22px;
+  background: #1b1744; border: 1px solid var(--line-hi); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  opacity: 0; transform: translateY(6px) scale(0.9); pointer-events: none;
+  transition: opacity 160ms var(--ease), transform 280ms var(--spring);
+}
+.row:not(.mine) .picker { left: calc(100% + 6px); transform-origin: left bottom; }
+.row.mine .picker { right: calc(100% + 6px); transform-origin: right bottom; }
+.row:hover .picker, .row.hovered .picker, .picker:focus-within { opacity: 1; transform: none; pointer-events: auto; }
+.emo { width: 18px; height: 18px; display: block; flex: none; }
+span.emo { width: auto; height: auto; font-size: 15px; line-height: 1; }
+.picker .emo { width: 21px; height: 21px; }
+.react .emo { width: 16px; height: 16px; }
+.picker button { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; transition: transform 240ms var(--spring), background 160ms; }
+.picker button:hover { transform: scale(1.28) translateY(-2px); background: var(--s3); }
+.picker button.on { background: rgba(var(--cyan), 0.2); }
+.reacts { display: flex; flex-wrap: wrap; gap: 4px; margin: -7px 10px 4px; position: relative; z-index: 1; }
+.react {
+  height: 26px; padding: 0 8px; border-radius: 13px; display: inline-flex; align-items: center; gap: 5px;
+  background: var(--s3); border: 1px solid var(--line-hi); font-size: 14px;
+  transition: transform 200ms var(--spring), background 200ms, border-color 200ms;
+}
+.react:hover { transform: scale(1.08); }
+.react.mine { background: rgba(var(--cyan), 0.16); border-color: rgba(var(--cyan), 0.5); }
+.react b { font: 600 11.5px/1 var(--body); color: var(--soft); }
+.react.mine b { color: #bff9ff; }
+.react.new { animation: pop 460ms var(--spring); }
+
+.lightbox {
+  position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; padding: 40px;
+  background: rgba(3, 2, 10, 0.88); backdrop-filter: blur(10px); animation: fade 220ms var(--ease); cursor: zoom-out;
+}
+.lightbox img { max-width: 100%; max-height: calc(100vh - 110px); border-radius: 14px; box-shadow: 0 30px 90px rgba(0, 0, 0, 0.6); animation: zoom-in 380ms var(--spring); }
+.lightbox .lb-name { position: absolute; bottom: 22px; left: 0; right: 0; text-align: center; color: var(--soft); font-size: 13px; }
+.lightbox.out { animation: fade 200ms var(--ease) reverse forwards; }
+@keyframes zoom-in { from { transform: scale(0.9); opacity: 0; } }
+
 .composer { padding: 10px 18px 18px; }
 .compose-box {
   display: flex; align-items: flex-end; gap: 6px; padding: 6px; border-radius: 20px;

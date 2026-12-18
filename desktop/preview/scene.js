@@ -3,7 +3,17 @@
 
 const SCENES = {
   home: () => {},
+  glyphs: () => {
+    const row = h("div", { style: "display:flex;gap:28px;padding:60px;background:#17143a;border-radius:24px" },
+      ...EMOJI.map((e) => { const g = emoji(e); g.style.cssText = "width:96px;height:96px"; return g; }));
+    document.getElementById("main").replaceChildren(h("div", { style: "display:grid;place-items:center" }, row));
+  },
   chat: () => openConv("c:" + MOCK.sam),
+  react: () => {
+    openConv("c:" + MOCK.sam);
+    setTimeout(() => { const rows = document.querySelectorAll(".row"); rows[rows.length - 3].classList.add("hovered"); }, 400);
+  },
+  lightbox: () => { openConv("c:" + MOCK.sam); setTimeout(() => lightbox("sample-city.jpg", "night-shift.jpg"), 300); },
   group: () => openConv("g:team"),
   empty: () => openConv("c:" + MOCK.key("d9")),
   code: () => codeOpen("files", { paths: ["/home/you/plans-final.pdf"] }),

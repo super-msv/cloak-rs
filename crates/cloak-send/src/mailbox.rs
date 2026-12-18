@@ -42,6 +42,10 @@ const OVERHEAD: u64 = 64 * 1024;
 /// Largest content an item can carry.
 pub const CONTENT_MAX: u64 = relay::ITEM_MAX - OVERHEAD - (relay::ITEM_MAX / FRAME_MAX as u64) * 17;
 
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -82,6 +86,8 @@ pub enum Content<'a> {
     Message(&'a str),
     /// A group's state and the sender's key for it (see [`crate::group`]).
     Group(&'a [u8]),
+    /// A reaction (see [`crate::reaction`]).
+    Reaction(&'a crate::reaction::Reaction),
 }
 
 /// A connection to a mailbox.
@@ -190,6 +196,19 @@ pub async fn leave(
     content: Content<'_>,
     progress: Progress<'_>,
 ) -> Result<(), String> {
+    leave_as(link, me, to, content, None, progress).await
+}
+
+/// Like [`leave`], with the item's ID chosen by the caller (letters and
+/// digits, up to 64), so it can be referred to later (by a reaction).
+pub async fn leave_as(
+    link: &Link,
+    me: &Identity,
+    to: &Contact,
+    content: Content<'_>,
+    id: Option<&str>,
+    progress: Progress<'_>,
+) -> Result<(), String> {
     let too_big = || {
         format!(
             "too big to leave in a mailbox (at most {} MB): send it while they're online",
@@ -220,12 +239,29 @@ pub async fn leave(
                 },
                 Box::pin(std::io::Cursor::new(data.to_vec())),
             ),
+            Content::Reaction(r) => {
+                let data = r.to_bytes();
+                (
+                    Offer {
+                        what: What::Reaction,
+                        name: String::new(),
+                        size: Some(data.len() as u64),
+                        resume: false,
+                    },
+                    Box::pin(std::io::Cursor::new(data)),
+                )
+            }
         };
     if offer.size.is_some_and(|s| s > CONTENT_MAX) {
         return Err(too_big());
     }
+    let id = match id {
+        Some(id) if valid_id(id) => id.to_string(),
+        Some(_) => return Err("an item ID is letters and digits, up to 64".into()),
+        None => hex(&rand::random::<[u8; 16]>()),
+    };
     let header = Header {
-        id: hex(&rand::random::<[u8; 16]>()),
+        id,
         at: now(),
         offer,
     };

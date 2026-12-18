@@ -99,7 +99,11 @@ pub fn overview(core: Shared) -> Res<Value> {
 
 #[tauri::command]
 pub fn history(core: Shared, conv: String) -> Vec<Msg> {
-    core.messages(&conv)
+    let msgs = core.messages(&conv);
+    for m in &msgs {
+        core.allow_media(m);
+    }
+    msgs
 }
 
 #[tauri::command]
@@ -187,10 +191,13 @@ pub async fn send_text(core: Shared<'_>, conv: String, text: String) -> Res<()> 
             let me = core.me();
             match &target {
                 To::Contact(c) => {
-                    mailbox::leave(&link, &me, c, Content::Message(&text), &mut |_, _| {}).await
+                    let content = Content::Message(&text);
+                    mailbox::leave_as(&link, &me, c, content, Some(&msg.id), &mut |_, _| {}).await
                 }
                 To::Group(g) => {
-                    group::post(&link, &core.dir, g, What::Message, "", text.as_bytes()).await
+                    let data = text.as_bytes();
+                    group::post_as(&link, &core.dir, g, What::Message, "", data, Some(&msg.id))
+                        .await
                 }
             }
         }
@@ -279,7 +286,8 @@ async fn send_one(
                 ));
             }
             let data = tokio::fs::read(p).await.map_err(|e| e.to_string())?;
-            group::post(&link, &core.dir, g, What::File, &offer.name, &data).await
+            let id = Some(msg.id.as_str());
+            group::post_as(&link, &core.dir, g, What::File, &offer.name, &data, id).await
         }
         To::Contact(c) => {
             // Live if they're waiting for it right now.
@@ -290,7 +298,9 @@ async fn send_one(
             }
             let fits = offer.size.is_some_and(|s| s <= mailbox::CONTENT_MAX);
             if fits || offer.what == What::Folder {
-                match mailbox::leave(&link, &me, c, Content::Source(source), &mut progress).await {
+                let content = Content::Source(source);
+                let id = Some(msg.id.as_str());
+                match mailbox::leave_as(&link, &me, c, content, id, &mut progress).await {
                     Ok(()) => return Ok(()),
                     Err(e) if !e.starts_with("too big") => return Err(e),
                     Err(_) => {}
@@ -321,6 +331,56 @@ fn chat_line(core: &Core, job: &str, text: String) -> Res<()> {
     core.post(&format!("x:{id}"), msg, false);
     tx.try_send(text)
         .map_err(|_| "the chat has ended".to_string())
+}
+
+/// Puts your emoji on a message (an empty one takes it back), and tells
+/// the others.
+#[tauri::command]
+pub async fn react(core: Shared<'_>, conv: String, id: String, emoji: String) -> Res<()> {
+    let reaction = cloak_send::reaction::Reaction::new(&id, &emoji)?;
+    let target = to(&core, &conv)?;
+    let me = core.me();
+    core.react(&conv, &id, &hex(me.public()), "you", &emoji)
+        .ok_or("that message is gone")?;
+    let link = core.link().await?;
+    match &target {
+        To::Contact(c) => {
+            mailbox::leave(&link, &me, c, Content::Reaction(&reaction), &mut |_, _| {}).await
+        }
+        To::Group(g) => {
+            let data = reaction.to_bytes();
+            group::post(&link, &core.dir, g, What::Reaction, "", &data).await
+        }
+    }
+}
+
+/// Keeps a pasted picture as a file (to send it): its path. The body is
+/// the picture; the `name` header its file name.
+#[tauri::command]
+pub fn save_paste(core: Shared, request: tauri::ipc::Request) -> Res<String> {
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("no picture".into());
+    };
+    let name = request
+        .headers()
+        .get("name")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("pasted.png");
+    let ext = match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()) {
+        Some(e) if ["png", "jpg", "jpeg", "gif", "webp"].contains(&e.as_str()) => e,
+        _ => "png".into(),
+    };
+    let dir = core.dir.join("pasted");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = chrono_name();
+    let path = free_path(dir.join(format!("picture-{stamp}.{ext}")));
+    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+fn chrono_name() -> String {
+    let secs = crate::core::now();
+    format!("{secs}")
 }
 
 // ------------------------------------------------------------------ jobs
@@ -555,6 +615,7 @@ fn what_name(w: &What) -> &'static str {
         What::Share => "share",
         What::Device => "device",
         What::Group => "group",
+        What::Reaction => "reaction",
     }
 }
 

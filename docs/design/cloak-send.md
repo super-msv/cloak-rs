@@ -111,6 +111,11 @@ private key the other saved; the lower key initiates.
   no secret; a member who leaves sends a leave notice and every remaining
   member starts a new epoch on its own (the higher one wins). Older epochs
   are read for 8 days after they end.
+- Reactions (`reaction.rs`): an item of kind `Reaction` whose content is
+  `{"to": ID, "emoji": E}`, pointing at a message by its header ID (the
+  sender may choose that ID, letters and digits, so both sides know it). An
+  empty emoji takes a reaction back. Older versions can't read the kind and
+  drop the item.
 - Resuming: offers of files carry `resume: true`. A receiver with an
   unfinished `.NAME.cloak-part` sends `{"from": n, "sha256": ...}` in its
   Accept; the sender hashes its own first n bytes and answers with a

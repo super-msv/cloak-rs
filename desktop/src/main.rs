@@ -59,6 +59,8 @@ fn main() {
             commands::share_visit,
             commands::seal,
             commands::unseal,
+            commands::react,
+            commands::save_paste,
         ])
         .run(tauri::generate_context!())
         .expect("cloak's window");

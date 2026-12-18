@@ -324,6 +324,8 @@ async function openConv(id) {
   if (changed) movePill(true);
 
   const tl = h("div", { class: "timeline" }, h("div", { class: "spacer" }), intro(c));
+  S.stuck = true;
+  tl.addEventListener("scroll", () => { S.stuck = tl.scrollHeight - tl.scrollTop - tl.clientHeight < 140; }, { passive: true });
   const ta = h("textarea", { rows: 1, placeholder: placeholder(c), spellcheck: "true" });
   const send = h("button", { class: "send", "aria-label": "Send" }, icon("send"));
   const box = h("div", { class: "compose-box" },
@@ -342,6 +344,18 @@ async function openConv(id) {
     catch (e) { toast(e.message, true); }
   };
   ta.addEventListener("input", grow);
+  ta.addEventListener("paste", async (e) => {
+    const pics = [...((e.clipboardData && e.clipboardData.files) || [])].filter((f) => f.type.startsWith("image/"));
+    if (!pics.length || c.kind === "live") return;
+    e.preventDefault();
+    for (const f of pics) {
+      try {
+        const data = new Uint8Array(await f.arrayBuffer());
+        const path = await invoke("save_paste", data, { headers: { name: f.name || "pasted.png" } });
+        sendFiles(id, [path]);
+      } catch (x) { toast(String(x), true); }
+    }
+  });
   ta.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
   });
@@ -405,7 +419,15 @@ function intro(c) {
 function addRow(tl, m, c, animate) {
   const existing = S.rows.get(m.id);
   if (existing) {
-    const fresh = row(m, c, existing.classList.contains("first"));
+    const before = new Set([...existing.querySelectorAll(".react")].map((p) => p.dataset.k));
+    const after = new Set((m.reactions || []).map((r) => r.emoji));
+    const changed = new Set();
+    for (const e of after) {
+      const k = e + (m.reactions || []).filter((r) => r.emoji === e).length;
+      if (!before.has(k)) changed.add(k);
+    }
+    const fresh = row(m, c, existing.classList.contains("first"), changed);
+    if (existing.classList.contains("hovered")) fresh.classList.add("hovered");
     existing.replaceWith(fresh);
     S.rows.set(m.id, fresh);
     return;
@@ -431,11 +453,121 @@ function addRow(tl, m, c, animate) {
   S.last = m;
 }
 
-function row(m, c, first) {
+const MEDIA = /\.(png|jpe?g|gif|webp|avif|bmp|mp4|webm|mov|m4v|ogv)$/i;
+const VIDEO = /\.(mp4|webm|mov|m4v|ogv)$/i;
+const EMOJI = ["❤️", "👍", "😂", "😮", "😢", "🔥"];
+
+// The reactions as our own glyphs: they look the same everywhere, emoji
+// font or not. (On the wire they're ordinary emoji.)
+const INK = "#2b1d00";
+const FACE = '<circle cx="12" cy="12" r="10" fill="#fad628"/><circle cx="12" cy="12" r="10" fill="none" stroke="#e0a400" stroke-opacity=".5"/>';
+const GLYPHS = {
+  "❤️": '<path d="M12 20.6s-8.4-4.9-8.4-11.1A4.6 4.6 0 0 1 12 6.8a4.6 4.6 0 0 1 8.4 2.7c0 6.2-8.4 11.1-8.4 11.1z" fill="#fb5078"/><path d="M7.1 8.4a2.6 2.6 0 0 1 2.4-1.3" stroke="#fff" stroke-opacity=".65" stroke-width="1.5" fill="none" stroke-linecap="round"/>',
+  "👍": '<path d="M3.5 11a1 1 0 0 1 1-1H7v10H4.5a1 1 0 0 1-1-1z" fill="#e0a400"/><path d="M8.5 10 11.4 3.9a1.9 1.9 0 0 1 3.5 1.3L14.2 9h4.3a2 2 0 0 1 2 2.4l-1.3 6.9a2 2 0 0 1-2 1.7H8.5z" fill="#fad628"/>',
+  "😂": FACE + `<path d="M6.8 9.6q1.6-1.8 3.2 0M14 9.6q1.6-1.8 3.2 0" stroke="${INK}" stroke-width="1.6" fill="none" stroke-linecap="round"/><path d="M6.4 13.2h11.2a5.6 5.6 0 0 1-11.2 0z" fill="${INK}"/><path d="M9.2 17.4a4.6 4.6 0 0 0 5.6 0 3 3 0 0 0-5.6 0z" fill="#fb5078"/><path d="M3.6 10.6c-1.2 1.8-1.6 3-.7 3.7.9.7 2 0 1.9-1.3zM20.4 10.6c1.2 1.8 1.6 3 .7 3.7-.9.7-2 0-1.9-1.3z" fill="#00ecff"/>`,
+  "😮": FACE + `<circle cx="8.6" cy="9.6" r="1.4" fill="${INK}"/><circle cx="15.4" cy="9.6" r="1.4" fill="${INK}"/><ellipse cx="12" cy="15.6" rx="2.5" ry="3.1" fill="${INK}"/>`,
+  "😢": FACE + `<circle cx="8.6" cy="10" r="1.3" fill="${INK}"/><circle cx="15.4" cy="10" r="1.3" fill="${INK}"/><path d="M8.6 17q3.4-3 6.8 0" stroke="${INK}" stroke-width="1.6" fill="none" stroke-linecap="round"/><path d="M16.2 12.2c-1 1.6-1.4 2.7-.6 3.3.8.6 1.9 0 1.8-1.1z" fill="#00ecff"/>`,
+  "🔥": '<path d="M12 2.4c.7 3.3 5.8 5.9 5.8 11.3a5.8 5.8 0 0 1-11.6 0c0-2.7 1.5-4.4 2.8-5.5.1 1.7.7 2.8 1.8 3.3C10.2 8.7 11 5.3 12 2.4z" fill="#ff5a36"/><path d="M12 11.6c.4 1.7 2.8 2.7 2.8 5a2.8 2.8 0 0 1-5.6 0c0-1.4.8-2.2 1.4-2.7.1.8.4 1.3.9 1.5 0-1.3.2-2.5.5-3.8z" fill="#fad628"/>',
+};
+
+function emoji(e) {
+  const g = GLYPHS[e];
+  if (!g) return h("span", { class: "emo", text: e });
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("viewBox", "0 0 24 24");
+  s.setAttribute("class", "emo");
+  s.setAttribute("aria-hidden", "true");
+  s.innerHTML = g; // our own constants
+  return s;
+}
+
+function canReact(m, c) {
+  return (c.kind === "contact" || c.kind === "group") && m.kind !== "system" && !["sending", "waiting", "failed"].includes(m.state);
+}
+
+function myReaction(m) {
+  const r = (m.reactions || []).find((x) => S.ov && x.key === S.ov.me.key);
+  return r ? r.emoji : "";
+}
+
+async function react(m, emoji) {
+  const now = myReaction(m);
+  try { await call("react", { conv: S.open, id: m.id, emoji: now === emoji ? "" : emoji }); }
+  catch (e) { toast(e.message, true); }
+}
+
+function reactions(m, fresh) {
+  const by = new Map();
+  for (const r of m.reactions || []) {
+    const e = by.get(r.emoji) || { names: [], mine: false };
+    e.names.push(r.name);
+    if (S.ov && r.key === S.ov.me.key) e.mine = true;
+    by.set(r.emoji, e);
+  }
+  if (!by.size) return null;
+  return h("div", { class: "reacts" }, ...[...by.entries()].map(([emoji, e]) =>
+    h("button", {
+      class: "react" + (e.mine ? " mine" : "") + (fresh && fresh.has(emoji + e.names.length) ? " new" : ""),
+      "data-k": emoji + e.names.length,
+      title: e.names.join(", "),
+      "aria-label": emoji,
+      onclick: () => react(m, emoji),
+    }, globalThis.emoji(emoji), e.names.length > 1 ? h("b", { text: e.names.length }) : null)));
+}
+
+function picker(m) {
+  const mine = myReaction(m);
+  return h("div", { class: "picker", role: "toolbar", "aria-label": "React" },
+    ...EMOJI.map((e) => h("button", { class: e === mine ? "on" : "", "aria-label": "React " + e, onclick: () => react(m, e) }, emoji(e))));
+}
+
+function mediaCard(m) {
+  const f = m.file;
+  const src = T.core.convertFileSrc(f.path);
+  const box = h("div", { class: "media" });
+  if (VIDEO.test(f.path)) {
+    box.classList.add("loaded");
+    box.append(h("video", { src, controls: true, preload: "metadata", playsinline: true }));
+  } else {
+    const img = h("img", { src, alt: f.name, draggable: "false", onclick: () => lightbox(src, f.name) });
+    img.addEventListener("load", () => { box.classList.add("loaded"); stick(); });
+    img.addEventListener("error", () => box.replaceWith(fileCard(m)));
+    box.append(img);
+  }
+  if (m.state === "sending" || m.state === "waiting") {
+    const bar = h("div", { class: "bar" + (m.state === "waiting" || !f.size ? " wait" : "") }, h("i"));
+    if (m.progress != null && f.size) bar.firstChild.style.width = Math.min(100, (100 * m.progress) / f.size) + "%";
+    box.append(bar);
+  } else {
+    box.append(h("div", { class: "media-tools" },
+      h("button", { class: "icon-btn", title: "Show in folder", "aria-label": "Show in folder", onclick: () => call("reveal", { path: f.path }) }, icon("folder"))));
+  }
+  return box;
+}
+
+function lightbox(src, name) {
+  const close = () => { lb.classList.add("out"); document.removeEventListener("keydown", esc); setTimeout(() => lb.remove(), reduced ? 0 : 220); };
+  const esc = (e) => { if (e.key === "Escape") close(); };
+  const lb = h("div", { class: "lightbox", onclick: close }, h("img", { src, alt: name }), h("div", { class: "lb-name", text: name }));
+  document.addEventListener("keydown", esc);
+  document.body.append(lb);
+}
+
+// Keeps the newest message in view while pictures load, if it was.
+function stick() {
+  const tl = document.querySelector(".timeline");
+  if (tl && S.stuck) tl.scrollTop = tl.scrollHeight;
+}
+
+function row(m, c, first, fresh) {
   const el = h("div", { class: "row last" + (m.mine ? " mine" : "") + (first ? " first" : ""), style: hues(m.from) });
   if (first && !m.mine && (c.kind === "group")) el.append(h("div", { class: "from", text: m.from }));
-  if (m.kind === "file") el.append(fileCard(m));
-  else el.append(h("div", { class: "bubble", text: m.text }));
+  if (m.kind === "file" && m.file && m.file.path && MEDIA.test(m.file.path) && m.state !== "failed") el.append(mediaCard(m));
+  else if (m.kind === "file") el.append(fileCard(m));
+  else el.append(h("div", { class: "bubble", text: m.text, ondblclick: () => canReact(m, c) && react(m, "❤️") }));
+  if (canReact(m, c)) el.append(picker(m));
+  const r = reactions(m, fresh);
+  if (r) el.append(r);
   const meta = h("div", { class: "meta" }, clock(m.at));
   if (m.mine) {
     if (m.state === "sending") meta.append(icon("clock"));
@@ -489,7 +621,7 @@ function onMsg({ conv: id, msg, unread }) {
   if (S.open === id) {
     const tl = document.querySelector(".timeline");
     if (tl) {
-      const near = tl.scrollHeight - tl.scrollTop - tl.clientHeight < 140;
+      const near = S.stuck;
       addRow(tl, msg, conv(id), true);
       if (near || msg.mine) tl.scrollTop = tl.scrollHeight;
     }

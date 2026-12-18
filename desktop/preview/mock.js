@@ -18,7 +18,8 @@
       msg({ at: now - 86400 * 2 + 40, mine: true, from: "you", text: "yes, all green. sending you the logs", state: "sent" }),
       msg({ at: now - 86400 * 2 + 70, mine: true, from: "you", kind: "file", state: "sent", file: { name: "build-2025-12-16.log", size: 482113, path: "/tmp/build.log", folder: false } }),
       msg({ at: now - 3600 * 3, from: "sam", text: "Thanks. One more thing: can you look at the staging config before Thursday? The relay timeout looks too short to me." }),
-      msg({ at: now - 3600 * 3 + 20, from: "sam", text: "no rush" }),
+      msg({ at: now - 3600 * 3 + 20, from: "sam", text: "no rush", reactions: [{ key: "ee".repeat(32), name: "you", emoji: "👍" }] }),
+      msg({ at: now - 3600 * 2, from: "sam", kind: "file", file: { name: "night-shift.jpg", size: 412_000, path: "sample-city.jpg", folder: false }, reactions: [{ key: "ee".repeat(32), name: "you", emoji: "❤️" }] }),
       msg({ at: now - 600, mine: true, from: "you", text: "on it now", state: "sent" }),
       msg({ at: now - 540, from: "sam", kind: "file", file: { name: "staging.toml", size: 2310, path: "/tmp/staging.toml", folder: false } }),
       msg({ at: now - 60, mine: true, from: "you", kind: "file", state: "sending", progress: 9_400_000, file: { name: "screen-recording.mp4", size: 24_800_000, path: "/tmp/rec.mp4", folder: false } }),
@@ -31,7 +32,7 @@
       msg({ at: now - 7000, from: "sam", text: "hi all 👋" }),
       msg({ at: now - 6900, from: "rin (via sam)", text: "hey! sam added me, nice to meet you both" }),
       msg({ at: now - 6800, mine: true, from: "you", text: "welcome rin. standup at 10 tomorrow?", state: "sent" }),
-      msg({ at: now - 6700, from: "jo", text: "works for me" }),
+      msg({ at: now - 6700, from: "jo", text: "works for me", reactions: [{ key: "a1".repeat(32), name: "sam", emoji: "👍" }, { key: "ee".repeat(32), name: "you", emoji: "👍" }, { key: "c3".repeat(32), name: "rin (via sam)", emoji: "🙏" }] }),
       msg({ at: now - 6650, from: "jo", text: "I'll bring the draft" }),
       msg({ at: now - 300, from: "rin (via sam)", kind: "file", file: { name: "roadmap-q1.pdf", size: 1_840_000, path: "/tmp/roadmap.pdf", folder: false } }),
     ],
@@ -68,10 +69,18 @@
     group_new: () => "g:team",
     seal: ({ paths }) => paths.map((p) => p + ".age"),
     unseal: () => { throw "passphrase"; },
+    react: ({ conv, id: mid, emoji }) => {
+      const m = (history[conv] || []).find((x) => x.id === mid);
+      if (!m) return;
+      m.reactions = (m.reactions || []).filter((r) => r.key !== "ee".repeat(32));
+      if (emoji) m.reactions.push({ key: "ee".repeat(32), name: "you", emoji });
+      emit("msg", { conv, msg: { ...m }, unread: false });
+    },
   };
 
   window.__TAURI__ = {
     core: {
+      convertFileSrc: (p) => p,
       invoke: async (cmd, args) => {
         const f = answers[cmd];
         if (!f) return null;

@@ -8,6 +8,7 @@ use std::time::Duration;
 use cloak_send::contacts::{Contact, Identity};
 use cloak_send::group::{self, Change, Groups};
 use cloak_send::mailbox::{self, Choice, Collected, Header, Watcher};
+use cloak_send::reaction::Reaction;
 use cloak_send::transfer::Target;
 use cloak_send::{Link, What};
 use tauri::Emitter;
@@ -114,6 +115,7 @@ async fn collect(core: &Core, link: &Link, me: &Identity, from: &Contact) -> Res
     let mut choose = |h: &Header| -> Result<Choice, String> {
         Ok(match h.offer.what {
             What::Message | What::Group => Choice::Memory(mailbox::CONTENT_MAX),
+            What::Reaction => Choice::Memory(4096),
             What::File | What::Folder | What::Stream => {
                 Choice::Save(target_in(&downloads, &h.offer))
             }
@@ -136,6 +138,13 @@ async fn collect(core: &Core, link: &Link, me: &Identity, from: &Contact) -> Res
         from.name.clone()
     };
     for item in rest {
+        if item.header.offer.what == What::Reaction {
+            let r = item.data.as_deref().and_then(Reaction::parse);
+            if let Some(r) = r {
+                reacted(core, &conv, &r, &hex(&from.key), &name);
+            }
+            continue;
+        }
         let msg = to_msg(&item, &name);
         let note = match msg.kind.as_str() {
             "file" => format!("{name} sent you a file"),
@@ -178,6 +187,15 @@ fn to_msg(item: &Collected, from: &str) -> Msg {
     msg
 }
 
+fn reacted(core: &Core, conv: &str, r: &Reaction, key: &str, name: &str) {
+    if let Some(m) = core.react(conv, &r.to, key, name, &r.emoji)
+        && m.mine
+        && !r.emoji.is_empty()
+    {
+        core.notify(&format!("{name} reacted {}", r.emoji));
+    }
+}
+
 /// A group change, shown in the group (or as a toast, when you're out).
 pub fn group_change(core: &Core, c: &Change) {
     let (name, text) = match c {
@@ -212,6 +230,12 @@ async fn collect_groups(core: &Core, link: &Link, me: &Identity) -> Result<(), S
     let downloads = core.downloads();
     for p in posts {
         let conv = format!("g:{}", p.group_id);
+        if p.header.offer.what == What::Reaction {
+            if let Some(r) = Reaction::parse(&p.content) {
+                reacted(core, &conv, &r, &hex(&p.from_key), &p.from);
+            }
+            continue;
+        }
         let mut msg;
         if p.header.offer.what == What::Message {
             msg = Msg::new("text", false, &p.from);

@@ -32,6 +32,7 @@ pub mod contacts;
 pub mod group;
 pub mod mailbox;
 pub mod net;
+pub mod reaction;
 pub mod relay;
 pub mod seal;
 pub mod session;

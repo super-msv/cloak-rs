@@ -811,6 +811,25 @@ pub async fn post(
     name: &str,
     content: &[u8],
 ) -> Result<(), String> {
+    post_as(link, dir, group, what, name, content, None).await
+}
+
+/// Like [`post`], with the item's ID chosen by the caller (see
+/// [`mailbox::leave_as`]).
+pub async fn post_as(
+    link: &Link,
+    dir: &Path,
+    group: &Group,
+    what: What,
+    name: &str,
+    content: &[u8],
+    id: Option<&str>,
+) -> Result<(), String> {
+    let id = match id {
+        Some(id) if mailbox::valid_id(id) => id.to_string(),
+        Some(_) => return Err("an item ID is letters and digits, up to 64".into()),
+        None => hex(&rand::random::<[u8; 16]>()),
+    };
     if content.len() as u64 > mailbox::CONTENT_MAX {
         return Err(format!(
             "too big for a group (at most {} MB)",
@@ -818,7 +837,7 @@ pub async fn post(
         ));
     }
     let header = Header {
-        id: hex(&rand::random::<[u8; 16]>()),
+        id,
         at: now(),
         offer: Offer {
             what,
@@ -878,7 +897,8 @@ pub async fn collect(
                 let frames = b.get(&item).await?;
                 match open(g, e, &frames) {
                     Ok(Some((_, header, _)))
-                        if messages_only && header.offer.what != What::Message => {}
+                        if messages_only
+                            && !matches!(header.offer.what, What::Message | What::Reaction) => {}
                     Ok(Some((key, header, content))) => {
                         seen.add(&mark)?;
                         let stale = header.at + relay::KEEP.as_secs() + 86_400 < now();

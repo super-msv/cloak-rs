@@ -1319,6 +1319,9 @@ async fn collect(
         if offer.what == What::Group {
             return Ok(Choice::Memory(1 << 20));
         }
+        if offer.what == What::Reaction {
+            return Ok(Choice::Memory(4096));
+        }
         if offer.what == What::Message {
             return Ok(Choice::Memory(mailbox::CONTENT_MAX));
         }
@@ -1375,6 +1378,11 @@ async fn collect(
             desktop_notification(&format!("A message from {}", them.name));
         }
         match (&c.data, &c.saved) {
+            (Some(data), _) if c.header.offer.what == What::Reaction => {
+                if let Some(r) = crate::reaction::Reaction::parse(data) {
+                    println!("{} {} ({})", them.name, r.describe(), ago(c.header.at));
+                }
+            }
             (Some(data), _) => println!(
                 "{} ({}): {}",
                 them.name,
@@ -1410,6 +1418,12 @@ async fn collect_groups(
     let posts = crate::group::collect(link, &store()?, me, only, false).await?;
     for p in &posts {
         let when = ago(p.header.at);
+        if p.header.offer.what == What::Reaction {
+            if let Some(r) = crate::reaction::Reaction::parse(&p.content) {
+                println!("{} {} in @{} ({when})", p.from, r.describe(), p.group);
+            }
+            continue;
+        }
         if p.header.offer.what == What::Message {
             println!(
                 "{} in @{} ({when}): {}",
