@@ -1014,7 +1014,7 @@ dependencies = [
  "cloak-send",
  "cloak-tunnel",
  "cloak-vpn",
- "rand 0.9.5",
+ "rand 0.10.5",
  "reqwest",
  "serde_json",
  "smoltcp",
@@ -1028,7 +1028,7 @@ dependencies = [
  "boringtun",
  "clap",
  "cloak-reqwest",
- "rand 0.9.5",
+ "rand 0.10.5",
  "reqwest",
  "smoltcp",
  "tokio",
@@ -1089,7 +1089,7 @@ dependencies = [
  "futures-io",
  "keyring",
  "libc",
- "rand 0.9.5",
+ "rand 0.10.5",
  "reqwest",
  "rustls",
  "serde",
@@ -1119,7 +1119,7 @@ dependencies = [
  "futures-util",
  "hkdf 0.13.0",
  "ml-kem",
- "rand 0.9.5",
+ "rand 0.10.5",
  "rpassword",
  "rustls",
  "rustls-platform-verifier",
@@ -1149,7 +1149,7 @@ dependencies = [
  "cloak-reqwest",
  "libc",
  "nix 0.30.1",
- "rand 0.9.5",
+ "rand 0.10.5",
  "smoltcp",
  "tokio",
  "tracing",
@@ -1167,7 +1167,7 @@ dependencies = [
  "cloak-reqwest",
  "crossterm",
  "libc",
- "rand 0.9.5",
+ "rand 0.10.5",
  "reqwest",
  "serde",
  "serde_json",
@@ -4749,16 +4749,6 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
-dependencies = [
- "rand_chacha 0.9.0",
- "rand_core 0.9.5",
-]
-
-[[package]]
-name = "rand"
 version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
@@ -4780,16 +4770,6 @@ dependencies = [
 
 [[package]]
 name = "rand_chacha"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
-dependencies = [
- "ppv-lite86",
- "rand_core 0.9.5",
-]
-
-[[package]]
-name = "rand_chacha"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e6af7f3e25ded52c41df4e0b1af2d047e45896c2f3281792ed68a1c243daedb"
@@ -4805,15 +4785,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 dependencies = [
  "getrandom 0.2.17",
-]
-
-[[package]]
-name = "rand_core"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
-dependencies = [
- "getrandom 0.3.4",
 ]
 
 [[package]]
