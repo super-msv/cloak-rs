@@ -49,7 +49,7 @@ age = { version = "0.13.0", default-features = false, features = ["legacy"] }
 bech32 = "0.12.0"
 rpassword = { version = "7.5.5", optional = true }
 ed25519-dalek = "2.2.0"
-chacha20poly1305 = "0.10.1"
+chacha20poly1305 = "0.11.0"
 ml-kem = "0.3.8"
 
 [dev-dependencies]
