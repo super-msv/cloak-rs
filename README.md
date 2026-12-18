@@ -784,7 +784,9 @@ lines to each other until one of you presses Ctrl-D.
 - **Only the two of you can read it.** The code becomes a key with SPAKE2 (a
   password-authenticated key exchange, the one magic-wormhole and croc use),
   and a Noise handshake on that key encrypts everything with fresh keys. A
-  wrong code fails right away; someone guessing gets one try.
+  wrong code fails right away; someone guessing gets one try. Inside, an
+  ML-KEM-768 exchange (post-quantum) is mixed into the keys, so a recording
+  of the session stays private even from a future quantum computer.
 - **Neither of you sees the other's address**, and nor does the relay, when
   you both have a VPN set up: the connection to the relay goes through it.
 - **The relay** passes encrypted messages between the two of you, and stores

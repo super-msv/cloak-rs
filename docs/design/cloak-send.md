@@ -59,7 +59,14 @@ $ cloak message bob "hi"       # left in Bob's mailbox if he's offline
    a Noise `NNpsk0` handshake (the `snow` crate; Noise is the framework WireGuard
    is built on). That adds fresh keys for this transfer, so the transfer stays
    private even if the code leaks afterwards.
-4. **The file.** First a header (name, size, type), which the receiver accepts or
+4. **Post-quantum.** Inside that channel, the side that opened it sends a
+   fresh ML-KEM-768 public key (the `ml-kem` crate from RustCrypto, FIPS
+   203), the other a ciphertext for it, and both rekey each direction with
+   HKDF-SHA256 (salt: the Noise handshake hash, input: the ML-KEM secret),
+   then the second side sends a confirmation under the new keys. Someone
+   who records the session now and breaks X25519 later (a quantum
+   computer) still can't read it; a side without this step is refused.
+5. **The file.** First a header (name, size, type), which the receiver accepts or
    refuses, then the content in encrypted chunks, then a SHA-256 checksum of the
    whole file, which the receiver checks.
 
@@ -69,7 +76,7 @@ code's), and both sides show a safety number, a hash of both keys, to compare
 once to rule out anyone in the middle. Later, the two meet on a relay channel
 derived from their shared secret, new every UTC day (see below), and a
 Noise `KK` handshake proves each side holds the private key the other saved;
-the lower key initiates. Within 10 minutes of midnight each side also looks
+the lower key initiates, and the ML-KEM step above follows. Within 10 minutes of midnight each side also looks
 on the neighbouring day's channel, and a side waiting across midnight moves
 to the new day's.
 
@@ -256,6 +263,8 @@ All standard and widely used:
 
 - `spake2` (RustCrypto): the code-to-key exchange.
 - `snow`: Noise protocol handshakes and encryption.
+- `ml-kem` (RustCrypto): ML-KEM-768, the post-quantum part of live
+  sessions and of mailbox items.
 - `x25519-dalek` and `hkdf`: the shared secret that names mailboxes and
   channels.
 - `sha2`: checksums.
