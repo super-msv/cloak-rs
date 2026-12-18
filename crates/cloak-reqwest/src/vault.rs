@@ -313,14 +313,17 @@ fn secret_files(dir: &Path) -> Vec<PathBuf> {
 /// Whether anything in `dir` is encrypted already: then its key exists
 /// somewhere, and a new one would split the folder in two.
 fn any_sealed(dir: &Path) -> bool {
-    secret_files(dir).iter().filter(|f| root_of(f) == dir).any(|f| {
-        use std::io::Read;
-        let mut head = [0u8; MAGIC.len()];
-        std::fs::File::open(f)
-            .and_then(|mut file| file.read_exact(&mut head))
-            .is_ok()
-            && is_sealed(&head)
-    })
+    secret_files(dir)
+        .iter()
+        .filter(|f| root_of(f) == dir)
+        .any(|f| {
+            use std::io::Read;
+            let mut head = [0u8; MAGIC.len()];
+            std::fs::File::open(f)
+                .and_then(|mut file| file.read_exact(&mut head))
+                .is_ok()
+                && is_sealed(&head)
+        })
 }
 
 /// Writes a file only its owner can read (and, on Windows, SYSTEM and
