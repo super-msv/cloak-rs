@@ -230,7 +230,10 @@ pub async fn vpn_start(default: Option<String>) -> Res<()> {
         args.push("--runtime".into());
         args.push(changes.display().to_string());
     }
-    start_elevated(&exe, args, &dir).await?;
+    // The credentials are encrypted with a key in your keychain, which the
+    // VPN (root) can't open: it's handed over without touching the disk.
+    let key = cloak_reqwest::vault::export_key(&creds).map_err(|e| e.to_string())?;
+    start_elevated(&exe, args, &dir, key).await?;
     if handing {
         // The VPN keeps them now.
         let _ = std::fs::remove_file(&changes);
@@ -243,17 +246,26 @@ async fn start_elevated(
     exe: &std::path::Path,
     mut args: Vec<String>,
     dir: &std::path::Path,
+    key: Option<cloak_reqwest::vault::Key>,
 ) -> Res<()> {
     // In the foreground, under pkexec: the daemon's process stays the one
     // pkexec started (which keeps an AppImage mounted).
     args.push("--foreground".into());
     args.push("--control-user".into());
     args.push(user_name()?);
+    if key.is_some() {
+        // On its standard input: pkexec passes it through.
+        args.extend(["--key-from".into(), "-".into()]);
+    }
     let log = std::fs::File::create(log_path()).map_err(|e| e.to_string())?;
     let mut child = std::process::Command::new("pkexec")
         .arg(exe)
         .args(&args)
-        .stdin(std::process::Stdio::null())
+        .stdin(if key.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log)
         .spawn()
@@ -264,6 +276,12 @@ async fn start_elevated(
             }
             _ => e.to_string(),
         })?;
+    if let (Some(k), Some(mut stdin)) = (key, child.stdin.take()) {
+        // A pipe's buffer takes it at once; it's read once pkexec lets the
+        // VPN start (and dropped with the pipe if it never does).
+        use std::io::Write;
+        let _ = stdin.write_all(format!("{}\n", cloak_reqwest::vault::hex(&k)).as_bytes());
+    }
     // Waits for the password prompt, then for the tunnels.
     for _ in 0..1800 {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -291,9 +309,21 @@ async fn start_elevated(
     exe: &std::path::Path,
     mut args: Vec<String>,
     dir: &std::path::Path,
+    key: Option<cloak_reqwest::vault::Key>,
 ) -> Res<()> {
     args.push("--control-user".into());
     args.push(user_name()?);
+    // The key goes through a named pipe in a folder only you can open:
+    // never in the script (which anyone can see in the process list) and
+    // never on disk.
+    let handoff = match key {
+        Some(k) => {
+            let pipe = KeyPipe::new(k)?;
+            args.extend(["--key-from".into(), pipe.path.display().to_string()]);
+            Some(pipe)
+        }
+        None => None,
+    };
     let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let mut shell = quote(&exe.display().to_string());
     for a in &args {
@@ -313,6 +343,7 @@ async fn start_elevated(
         .output()
         .await
         .map_err(|e| e.to_string())?;
+    drop(handoff);
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         if err.contains("-128") {
@@ -327,11 +358,83 @@ async fn start_elevated(
     }
 }
 
+/// A named pipe the key is written to once, when the VPN opens it.
+#[cfg(target_os = "macos")]
+struct KeyPipe {
+    dir: PathBuf,
+    path: PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "macos")]
+impl KeyPipe {
+    fn new(key: cloak_reqwest::vault::Key) -> Res<KeyPipe> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::Ordering;
+        let dir = std::env::temp_dir().join(format!(
+            "cloak-key-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| e.to_string())?;
+        let path = dir.join("key");
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|e| e.to_string())?;
+        // SAFETY: a valid C string.
+        if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (p, s) = (path.clone(), stop.clone());
+        std::thread::spawn(move || {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            // Without blocking: opening fails until the VPN opens its end.
+            while !s.load(Ordering::Relaxed) {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&p)
+                {
+                    Ok(mut f) => {
+                        let _ = f
+                            .write_all(format!("{}\n", cloak_reqwest::vault::hex(&key)).as_bytes());
+                        return;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        });
+        Ok(KeyPipe { dir, path, stop })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for KeyPipe {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rand_suffix() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+
 #[cfg(windows)]
 async fn start_elevated(
     exe: &std::path::Path,
     args: Vec<String>,
     dir: &std::path::Path,
+    // An administrator's process is still you: it opens your keychain
+    // itself.
+    _key: Option<cloak_reqwest::vault::Key>,
 ) -> Res<()> {
     run_elevated_windows(exe, &args).await?;
     if control::is_up(dir).await {

@@ -170,7 +170,7 @@ pub struct Groups {
 impl Groups {
     pub fn load(dir: &Path) -> Result<Groups, String> {
         let path = dir.join("groups.json");
-        let list = match std::fs::read_to_string(&path) {
+        let list = match crate::contacts::read_secret(&path) {
             Ok(text) => {
                 serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?
             }
@@ -181,7 +181,7 @@ impl Groups {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        crate::contacts::write_private(
+        crate::contacts::write_secret(
             &self.path,
             &serde_json::to_string_pretty(&self.list).expect("json"),
         )

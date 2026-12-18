@@ -174,8 +174,20 @@ sudo cloak setup     # for the system-wide VPN (Windows: an Administrator termin
 
 It asks which VPN you have and says where to download its WireGuard file, then
 takes the file when you drag it into the terminal (or the values pasted by
-hand). It saves them in a file only you can read, then tests a request through
-the VPN.
+hand). It saves them encrypted, then tests a request through the VPN.
+
+Everything sensitive cloak keeps is encrypted on disk: VPN credentials and
+WireGuard configs, and your identity, contacts and groups for `cloak send`.
+As in Signal Desktop, one random key encrypts them all (XChaCha20-Poly1305),
+and your system keeps the key: the Secret Service on Linux (GNOME Keyring,
+KWallet), the Keychain on macOS, the Credential Manager on Windows. Where
+there's none, as on most servers, the key is a file next to them that only
+you can read (`CLOAK_KEYCHAIN=off` asks for that anyway). `cloak vault` says
+where the key is and which files are encrypted, and `cloak vault edit FILE`
+changes one in your editor. When the desktop app starts the system-wide VPN,
+which runs as root and can't open your keychain, it hands the VPN the key
+through a pipe, never on disk or in the process list. (cloak before 0.7 can't read
+the encrypted files: update every cloak tool you use together.)
 
 By hand: every option can be given as a flag or an environment variable. Each
 tool also reads `~/.config/cloak/*.env` (`%APPDATA%\cloak` on Windows) at
@@ -185,8 +197,8 @@ Windows). Values from the environment or flags win over the files.
 
 ```sh
 mkdir -p ~/.config/cloak
-$EDITOR ~/.config/cloak/ivpn.env
-chmod 600 ~/.config/cloak/*.env    # cloak warns if others can read them
+$EDITOR ~/.config/cloak/ivpn.env   # encrypted the next time cloak runs
+cloak vault edit ivpn.env          # to change it after that
 ```
 
 The files are simple `KEY=VALUE` lines. Spaces around `=`, `export`, quotes and

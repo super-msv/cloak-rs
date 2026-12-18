@@ -524,7 +524,7 @@ pub fn configured(dir: &Path) -> Vec<(String, String)> {
 }
 
 fn wireguard_entries(dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(dir.join("wireguard.env"))
+    crate::vault::read_to_string(&dir.join("wireguard.env"))
         .ok()
         .and_then(|t| {
             crate::envfile::parse(&t)
@@ -667,7 +667,7 @@ fn conf_files<R: BufRead, W: Write>(p: &mut Prompt<R, W>, dir: &Path) -> Result<
 
     // One variable lists every provider set up this way.
     let file = dir.join("wireguard.env");
-    let mut entries: Vec<String> = std::fs::read_to_string(&file)
+    let mut entries: Vec<String> = crate::vault::read_to_string(&file)
         .ok()
         .and_then(|t| {
             crate::envfile::parse(&t)
@@ -693,54 +693,9 @@ fn conf_files<R: BufRead, W: Write>(p: &mut Prompt<R, W>, dir: &Path) -> Result<
     Ok(file)
 }
 
-/// Writes a file only its owner (and, on Windows, administrators) can read.
+/// Writes a file only its owner can read, encrypted (see [`crate::vault`]).
 fn write_private(path: &Path, text: &str) -> Result<(), String> {
-    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(fail)?;
-    }
-    let _ = std::fs::remove_file(path);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path).map_err(fail)?;
-    file.write_all(text.as_bytes()).map_err(fail)?;
-    drop(file);
-    #[cfg(windows)]
-    restrict(path)?;
-    Ok(())
-}
-
-/// Windows: no inherited access; the current user, SYSTEM and
-/// Administrators only.
-#[cfg(windows)]
-fn restrict(path: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    let mut cmd = std::process::Command::new("icacls");
-    cmd.arg(path).args([
-        "/inheritance:r",
-        "/grant:r",
-        "*S-1-5-18:F",
-        "/grant:r",
-        "*S-1-5-32-544:F",
-    ]);
-    if !user.is_empty() {
-        cmd.args(["/grant:r", &format!("{user}:F")]);
-    }
-    let out = cmd
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output()
-        .map_err(|e| format!("icacls: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "restricting {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stdout).trim()
-        ));
-    }
-    Ok(())
+    crate::vault::write(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -762,7 +717,7 @@ mod tests {
             ..Answers::default()
         };
         let file = save(&d, "mullvad", &a).unwrap();
-        let text = std::fs::read_to_string(&file).unwrap();
+        let text = crate::vault::read_to_string(&file).unwrap();
         assert!(text.contains(&format!("MULLVAD_PRIVATE_KEY={KEY}")));
         assert!(text.contains("MULLVAD_ADDRESS=10.64.1.2"));
         assert!(text.contains("MULLVAD_COUNTRY=ch,se"));
@@ -790,7 +745,7 @@ mod tests {
             ..Answers::default()
         };
         assert!(
-            std::fs::read_to_string(save(&d, "proton", &key_only).unwrap())
+            crate::vault::read_to_string(&save(&d, "proton", &key_only).unwrap())
                 .unwrap()
                 .contains("PROTON_ADDRESS=10.2.0.2")
         );
@@ -844,7 +799,7 @@ mod tests {
         let mut out = Vec::new();
         let mut p = Prompt::new(answers.as_bytes(), &mut out);
         let file = run(&mut p, dir)?;
-        let text = std::fs::read_to_string(&file).unwrap();
+        let text = crate::vault::read_to_string(&file).unwrap();
         Ok((file, text))
     }
 

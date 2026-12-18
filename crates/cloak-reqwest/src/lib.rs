@@ -35,7 +35,6 @@ mod client;
 #[doc(hidden)]
 pub mod dns;
 mod endpoint;
-#[cfg(feature = "cli")]
 pub mod envfile;
 mod error;
 mod pool;
@@ -45,6 +44,7 @@ pub mod setup;
 mod socks;
 pub mod strategy;
 mod tunnel;
+pub mod vault;
 
 pub use bypass::{Bypass, set_mark as set_socket_mark};
 pub use client::{Client, ClientBuilder, Connector};

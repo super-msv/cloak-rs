@@ -917,7 +917,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cloak-desktop"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "chacha20poly1305 0.10.1",
  "clap",
@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-netstack"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "cloak-reqwest",
@@ -956,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-policy"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "libc",
  "reqwest",
@@ -967,12 +967,14 @@ dependencies = [
 
 [[package]]
 name = "cloak-reqwest"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "boringtun",
  "bytes",
+ "chacha20poly1305 0.10.1",
  "clap",
+ "keyring",
  "libc",
  "rand 0.9.5",
  "reqwest",
@@ -987,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-send"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "age",
  "bech32",
@@ -1014,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-vpn"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "cloak-netstack",

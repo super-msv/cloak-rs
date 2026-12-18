@@ -90,6 +90,11 @@ enum Command {
         /// passes on when they were changed while the VPN was off).
         #[arg(long, value_name = "FILE")]
         runtime: Option<PathBuf>,
+        /// Read the key that opens the encrypted credentials from this file
+        /// or pipe (`-`: standard input), as hex: root can't open the
+        /// keychain they're kept in, so whoever starts it hands it over.
+        #[arg(long, value_name = "FILE", requires = "credentials")]
+        key_from: Option<PathBuf>,
     },
     /// Stop the VPN and put the system's network back as it was.
     Down,
@@ -279,6 +284,20 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
             // SAFETY: still single-threaded.
             unsafe { std::env::set_var("CLOAK_CONFIG_DIR", dir) };
         }
+        if let Command::Up {
+            credentials: Some(dir),
+            key_from: Some(from),
+            ..
+        } = &cli.command
+        {
+            match read_key(from) {
+                Ok(k) => cloak_reqwest::vault::set_key(dir, k),
+                Err(e) => {
+                    eprintln!("cloak-vpn: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
         if std::env::var_os("CLOAK_CONFIG_DIR").is_none()
             && let Ok(config) = Config::load(&config_path())
         {
@@ -376,14 +395,18 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
             credentials,
             control_user,
             runtime,
+            key_from,
         } => {
             if foreground {
                 up(default, verbose, control_user, runtime).await
             } else {
+                // Read here (it may be a pipe), passed on to the daemon.
+                let key = key_from.as_deref().map(read_key).transpose()?;
                 let extra = Extra {
                     credentials,
                     control_user,
                     runtime,
+                    key,
                 };
                 start_background(default, verbose, &extra, reexec).await
             }
@@ -637,6 +660,21 @@ struct Extra {
     credentials: Option<PathBuf>,
     control_user: Option<String>,
     runtime: Option<PathBuf>,
+    key: Option<cloak_reqwest::vault::Key>,
+}
+
+/// The vault key for `--key-from`: one line of hex from a file, a pipe, or
+/// standard input (`-`).
+fn read_key(from: &std::path::Path) -> Result<cloak_reqwest::vault::Key, String> {
+    let mut line = String::new();
+    let read = if from == std::path::Path::new("-") {
+        io::stdin().read_line(&mut line).map(|_| ())
+    } else {
+        std::fs::read_to_string(from).map(|t| line = t)
+    };
+    read.map_err(|e| format!("--key-from {}: {e}", from.display()))?;
+    cloak_reqwest::vault::unhex(&line)
+        .ok_or_else(|| format!("--key-from {}: not a key", from.display()))
 }
 
 async fn start_background(
@@ -676,11 +714,24 @@ async fn start_background(
     if let Some(file) = &extra.runtime {
         cmd.arg("--runtime").arg(file);
     }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(log.try_clone().map_err(|e| e.to_string())?)
-        .stderr(log);
+    if extra.key.is_some() {
+        cmd.args(["--key-from", "-"]);
+    }
+    cmd.stdin(if extra.key.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    })
+    .stdout(log.try_clone().map_err(|e| e.to_string())?)
+    .stderr(log);
     detach(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let (Some(k), Some(mut stdin)) = (&extra.key, child.stdin.take()) {
+        use std::io::Write;
+        stdin
+            .write_all(format!("{}\n", cloak_reqwest::vault::hex(k)).as_bytes())
+            .map_err(|e| format!("handing over the key: {e}"))?;
+    }
     eprint!("starting cloak-vpn…");
     for _ in 0..600 {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {

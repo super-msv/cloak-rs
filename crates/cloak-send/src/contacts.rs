@@ -38,8 +38,18 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Writes a file only the user can read.
-/// Writes a file only this user can read.
+/// Writes a secret file: encrypted, and only this user can read it (see
+/// [`cloak_reqwest::vault`]).
+pub fn write_secret(path: &Path, text: &str) -> io::Result<()> {
+    cloak_reqwest::vault::write(path, text.as_bytes())
+}
+
+/// Reads a file [`write_secret`] wrote (or a plaintext one from before).
+pub fn read_secret(path: &Path) -> io::Result<String> {
+    cloak_reqwest::vault::read_to_string(path)
+}
+
+/// Writes a file only this user can read (not encrypted).
 pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
@@ -95,7 +105,7 @@ impl Identity {
     /// The identity in `dir`, made (and saved) the first time.
     pub fn load_or_create(dir: &Path) -> io::Result<Identity> {
         let path = dir.join("identity.json");
-        match std::fs::read_to_string(&path) {
+        match read_secret(&path) {
             Ok(text) => {
                 let bad = || {
                     io::Error::new(
@@ -155,7 +165,7 @@ impl Identity {
             public: hex(&self.public),
             linked: self.linked,
         };
-        write_private(
+        write_secret(
             &dir.join("identity.json"),
             &serde_json::to_string_pretty(&file).expect("json"),
         )
@@ -192,7 +202,7 @@ pub struct Contacts {
 impl Contacts {
     pub fn load(dir: &Path) -> io::Result<Contacts> {
         let path = dir.join("contacts.json");
-        let list = match std::fs::read_to_string(&path) {
+        let list = match read_secret(&path) {
             Ok(text) => serde_json::from_str(&text).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -206,7 +216,7 @@ impl Contacts {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        write_private(
+        write_secret(
             &self.path,
             &serde_json::to_string_pretty(&self.list).expect("json"),
         )

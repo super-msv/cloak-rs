@@ -3,6 +3,8 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+mod vault;
+
 const HELP: &str = "\
 cloak: every connection through a different VPN tunnel
 
@@ -10,6 +12,7 @@ Usage: cloak <COMMAND> [ARGS]...
 
 Start here
   setup                Save your VPN provider's credentials, step by step
+  vault                Your encrypted settings: where the key is, edit a file
 
 Requests
   curl URL...          Fetch URLs, curl-style (`cloak curl --help`)
@@ -125,6 +128,7 @@ fn main() -> ExitCode {
     match command.as_str() {
         "curl" => cloak_curl::main_from(rest(2, "cloak curl")),
         "setup" => setup(),
+        "vault" => vault::main(rest(2, "cloak vault")),
         "tunnel" => cloak_tunnel::main_from(rest(2, "cloak tunnel"), &["tunnel"]),
         "run" | "socks" | "connect" => cloak_tunnel::main_from(rest(1, "cloak"), &["tunnel"]),
         "vpn" => cloak_vpn::main_from(rest(2, "cloak vpn"), &["vpn"]),

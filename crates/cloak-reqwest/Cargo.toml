@@ -12,12 +12,17 @@ categories = ["network-programming", "web-programming::http-client"]
 
 [features]
 # Shared command-line VPN options (clap) for the cloak tools.
-cli = ["dep:clap"]
+cli = ["dep:clap", "keychain"]
+# Keep the vault's key in the system keychain (Secret Service, Keychain,
+# Credential Manager); without it, in a file.
+keychain = ["dep:keyring"]
 
 [dependencies]
 base64 = "0.22"
 boringtun.workspace = true
+chacha20poly1305 = "0.10.1"
 clap = { version = "4", features = ["derive", "env"], optional = true }
+keyring = { version = "3", optional = true, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 bytes = "1"
 rand.workspace = true
 reqwest = { workspace = true, features = ["json"] }

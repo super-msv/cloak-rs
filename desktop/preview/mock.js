@@ -102,7 +102,7 @@
     overview: () => ({
       me: { key: key("ee"), age: "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq", linked: false },
       convs: convs(), settings, status: { route: "vpn", note: "", vpn_ready: true },
-      downloads: "/home/you/Downloads", version: "0.6.0", history_key: "keychain",
+      downloads: "/home/you/Downloads", version: "0.7.0", history_key: "keychain",
     }),
     vpn_info: () => ({
       platform: "linux", state: vpnState() === "none" ? "off" : vpnState(), status: vpnState() === "on" ? status : null, providers,

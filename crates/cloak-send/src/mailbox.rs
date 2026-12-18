@@ -486,7 +486,7 @@ pub(crate) struct Seen {
 impl Seen {
     pub(crate) fn load(dir: &Path) -> Seen {
         let path = dir.join("seen.json");
-        let ids = std::fs::read_to_string(&path)
+        let ids = crate::contacts::read_secret(&path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
@@ -501,7 +501,7 @@ impl Seen {
         let limit = now().saturating_sub(relay::KEEP.as_secs() + 86_400);
         self.ids.retain(|_, &mut at| at > limit);
         self.ids.insert(id.to_string(), now());
-        crate::contacts::write_private(&self.path, &serde_json::to_string(&self.ids).expect("json"))
+        crate::contacts::write_secret(&self.path, &serde_json::to_string(&self.ids).expect("json"))
             .map_err(|e| format!("{}: {e}", self.path.display()))
     }
 }

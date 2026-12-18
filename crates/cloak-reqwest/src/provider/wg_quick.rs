@@ -26,7 +26,7 @@ impl WgQuick {
     /// Adds a config file; the endpoint is named after the file.
     pub fn file(self, provider: &str, path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path)?;
+        let text = crate::vault::read_to_string(path)?;
         let name = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())

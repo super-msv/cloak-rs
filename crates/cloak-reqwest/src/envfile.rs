@@ -1,5 +1,6 @@
-//! Loads VPN settings from `KEY=VALUE` files (feature `cli`), so credentials
-//! can live in `~/.config/cloak/*.env` instead of the shell environment.
+//! Loads VPN settings from `KEY=VALUE` files, so credentials can live in
+//! `~/.config/cloak/*.env` instead of the shell environment. The files are
+//! encrypted ([`crate::vault`]).
 
 use std::path::{Path, PathBuf};
 
@@ -30,8 +31,22 @@ pub fn load_default() -> Vec<String> {
     let Some(dir) = config_dir() else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    if !dir.is_dir() {
         return Vec::new();
+    }
+    // Files from before the vault are encrypted now, by their owner: root
+    // (the system VPN, given a user's folder) leaves them be, so it never
+    // makes a key there that the user couldn't read.
+    let mut warnings = Vec::new();
+    #[cfg(unix)]
+    let owner = unsafe { libc::geteuid() } != 0;
+    #[cfg(not(unix))]
+    let owner = true;
+    if owner {
+        warnings.extend(crate::vault::seal_existing(&dir));
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return warnings;
     };
     let mut files: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -39,7 +54,6 @@ pub fn load_default() -> Vec<String> {
         .collect();
     files.sort();
 
-    let mut warnings = Vec::new();
     for file in files {
         match load_file(&file) {
             Ok(mut w) => warnings.append(&mut w),
@@ -50,7 +64,7 @@ pub fn load_default() -> Vec<String> {
 }
 
 fn load_file(path: &Path) -> std::io::Result<Vec<String>> {
-    let text = std::fs::read_to_string(path)?;
+    let text = crate::vault::read_to_string(path)?;
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut warnings = Vec::new();
     #[cfg(unix)]
