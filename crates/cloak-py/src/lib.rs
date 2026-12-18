@@ -145,7 +145,7 @@ impl Pool {
                     reqwest::redirect::Policy::none()
                 });
             if !reuse_connections {
-                // A fresh connection, and so the next VPN endpoint, per request.
+                // A fresh connection, and so a fresh pick (unless sticky), per request.
                 b = b.pool_max_idle_per_host(0);
             }
             b.build().map_err(|e| CloakError::new_err(e.to_string()))

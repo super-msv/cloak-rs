@@ -471,19 +471,22 @@ pub struct VpnArgs {
     #[arg(long, value_delimiter = ',', help_heading = "VPN")]
     pub provider_weight: Vec<String>,
 
-    /// How each connection picks its VPN endpoint. `random` picks uniformly
-    /// among all endpoints; `provider-weighted` first picks a provider
-    /// (evenly, or by --provider-weight), then a random endpoint within it.
+    /// How a new site (or, with --sticky 0, each connection) picks its VPN
+    /// endpoint. `round-robin` takes the next one; `sequential` stays on one
+    /// until it fails; `random` picks uniformly among all endpoints;
+    /// `provider-weighted` first picks a provider (evenly, or by
+    /// --provider-weight), then a random endpoint within it.
     #[arg(long, env = "CLOAK_STRATEGY", value_enum, default_value_t = StrategyArg::RoundRobin, help_heading = "VPN")]
     pub strategy: StrategyArg,
 
-    /// Keep each destination host on the same VPN endpoint while it is used
-    /// within this many seconds (0 = off). Useful for browsers, where a site
-    /// seeing a new IP on every connection can break logins.
+    /// Keep each site (example.com, with all its subdomains) on the same VPN
+    /// endpoint until it goes unused for this many seconds; different sites
+    /// still get different endpoints. 0 gives every connection a fresh pick,
+    /// which sites can notice: one visitor from many addresses is rare.
     #[arg(
         long,
         env = "CLOAK_STICKY",
-        default_value_t = 0,
+        default_value_t = crate::strategy::DEFAULT_STICKY.as_secs(),
         value_name = "SECONDS",
         help_heading = "VPN"
     )]

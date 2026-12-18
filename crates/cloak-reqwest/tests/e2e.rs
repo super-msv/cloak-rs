@@ -120,6 +120,7 @@ async fn shuffled_provider_visits_every_server() {
     }
     let client = Client::builder()
         .provider(servers.shuffled())
+        .strategy(RoundRobin::default())
         .reqwest(|b| b.pool_max_idle_per_host(0))
         .build()
         .await

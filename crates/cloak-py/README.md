@@ -2,8 +2,8 @@
 
 Send Python's HTTP traffic through rotating VPN tunnels.
 
-`cloak` loads every server of your VPN providers and sends each new connection
-through the next one: round robin, random, weighted by provider, and more.
+`cloak` loads every server of your VPN providers and sends each site through
+its own one: round robin, random, weighted by provider, and more.
 The tunnels are userspace WireGuard compiled from Rust, so there's no root, no
 system VPN, nothing else on the machine is affected, and traffic never falls
 back to your real connection.
@@ -61,8 +61,8 @@ vpn.get("https://example.com/account")           # the login cookie is sent back
 A `cloak.Session` keeps cookies between requests, like `requests.Session`
 (`cookies=False` turns that off). The module-level functions don't, like
 `requests.get`. Cookies link requests together whatever VPN endpoint they
-leave from. Pair a logged-in session with `sticky=` so the site also sees one
-IP address.
+leave from. A site sees one IP address while you keep using it (`sticky=`,
+20 minutes idle by default), so logins keep working.
 
 ### Existing requests code
 
@@ -163,14 +163,14 @@ cloak.Session(
     country=["ch", "se"],          # only servers exiting in these countries
     strategy="random",             # round-robin (default), sequential, random, provider-weighted
     provider_weight={"ivpn": 2, "proton": 1},   # with strategy="provider-weighted"
-    sticky=600,                    # keep each host on one endpoint for 10 minutes
+    sticky=600,                    # each site keeps its endpoint until idle 10 minutes (default 1200; 0: off)
     ivpn_multihop=True,            # any provider option, e.g. proton_secure_core=True
     wg_config=["warp=./wgcf-profile.conf"],      # extra WireGuard config files
 )
 ```
 
 Also: `reuse_connections=True` keeps connections open between requests
-(faster, but consecutive requests to a host then share an endpoint),
+(faster; with `sticky=0`, consecutive requests to a host then share an endpoint),
 `user_agent=...`, `cookies=False` and `load_env_files=False`.
 `session.endpoints` lists the servers in the pool.
 

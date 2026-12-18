@@ -78,9 +78,17 @@ Techlore's chart and how to set each one up.
 ## How it works
 
 Each VPN server is an *endpoint*: a WireGuard peer plus your key. When a
-program opens a connection, the strategy picks an endpoint. cloak then starts a
-WireGuard tunnel to that server if one isn't already running, and opens the TCP
-connection inside it.
+program opens a connection, cloak picks an endpoint: the one this site has
+been using if it has used one in the last 20 minutes, else the strategy's
+next pick. cloak then starts a WireGuard tunnel to that server if one isn't
+already running, and opens the TCP connection inside it.
+
+- **One exit per site.** A site (`example.com` with all its subdomains) sees
+  one address for as long as you keep using it, as it would from anyone
+  else; different sites see different addresses, so they can't link your
+  visits to each other by IP. Changing exit on every connection
+  (`--sticky 0`) stands out instead: one visitor from many addresses at
+  once is rare, and easy to spot.
 
 - **Userspace WireGuard.** [boringtun](https://github.com/cloudflare/boringtun)
   handles the WireGuard protocol and [smoltcp](https://github.com/smoltcp-rs/smoltcp)
@@ -330,11 +338,12 @@ Supported: `-X`, `-H`, `-d`/`--data-binary`/`--data-raw`/`--json` (with
 `-f`, `-m`, `--connect-timeout`, `-A`, `-u`, `-k` and `--compressed`. Responses
 are decompressed automatically (gzip, brotli, deflate, zstd).
 
-Each URL is fetched on its own new connection, so with several URLs each goes
-through the next endpoint:
+Each URL is fetched on its own new connection. URLs on the same site share
+an endpoint (see [Choosing servers](#choosing-servers)); with `--sticky 0`
+each goes through the next one:
 
 ```sh
-cloak-curl https://ipinfo.io/country https://ipinfo.io/country https://ipinfo.io/country
+cloak-curl --sticky 0 https://ipinfo.io/country https://ipinfo.io/country https://ipinfo.io/country
 # NL
 # SG
 # FI
@@ -355,8 +364,7 @@ cloak-tunnel run -- bash        # a shell where everything is on the VPN
 
 Linux only. The program runs in its own network namespace, where the only route out is
 cloak. Every TCP connection it makes, from it or any child process, goes
-through the pool, and each connection gets an endpoint from the strategy as
-usual.
+through the pool, and each site gets its endpoint as usual.
 
 - **Nothing leaks, by construction.** There's no other network inside the
   namespace. If cloak stops, the program is simply offline.
@@ -397,8 +405,9 @@ What it does:
 - **Off:** WebRTC, Firefox's own DNS-over-HTTPS, HTTP/3 (QUIC is UDP, which the
   tunnel doesn't carry), geolocation, telemetry and studies. HTTPS-only mode
   is on.
-- **`--sticky 600`:** each site stays on one VPN endpoint for 10 minutes, so
-  logins and CDNs don't see a new IP on every request.
+- **`--sticky 600`:** each site stays on one VPN endpoint until it's been
+  idle for 10 minutes (the default is 20), so logins and CDNs don't see a
+  new IP on every request.
 
 The heart of it is just this:
 
@@ -617,7 +626,7 @@ downloaded through the VPN, refreshed daily and kept in `/var/cache/cloak`.
 
 | Command | Does |
 |---|---|
-| `cloak-vpn set --country ch` | Exit in Switzerland from now on. Any VPN option works: `--provider mullvad`, `--strategy sticky`, `--ivpn-multihop`; `--profile NAME` changes just one profile |
+| `cloak-vpn set --country ch` | Exit in Switzerland from now on. Any VPN option works: `--provider mullvad`, `--sticky 0`, `--ivpn-multihop`; `--profile NAME` changes just one profile |
 | `cloak-vpn set --route direct` | Change where unmatched connections go |
 | `cloak-vpn reset` | Back to the configured settings |
 | `cloak-vpn pause [vpn\|blocking\|all] [10m]` | Pause the VPN (connections go out directly) or blocking, for a while or until `resume` |
@@ -880,17 +889,24 @@ command, and each has an environment variable for your `.env` files.
 
 | Option | Env var | Effect |
 |---|---|---|
-| `--strategy round-robin` | `CLOAK_STRATEGY` | The default. Each new connection uses the next endpoint. |
+| `--sticky SECONDS` | `CLOAK_STICKY` | Each site (`example.com` and its subdomains) keeps its endpoint until it's gone unused this long. Default 1200 (20 minutes). `0` gives every connection a fresh pick. |
+| `--strategy round-robin` | `CLOAK_STRATEGY` | The default. Each new site (with `--sticky 0`, each new connection) uses the next endpoint. |
 | `--strategy sequential` | | Stay on one endpoint until it fails, then move to the next. |
-| `--strategy random` | | A uniformly random endpoint per connection. |
+| `--strategy random` | | A uniformly random endpoint per new site or connection. |
 | `--strategy provider-weighted` | | Pick a provider first (evenly, or by `--provider-weight ivpn=2,proton=1`), then a random endpoint within it, so a provider with 7,000 routes doesn't swamp one with 40. |
-| `--sticky SECONDS` | `CLOAK_STICKY` | Keep each destination host on the same endpoint while it's used within this many seconds. Good for browsers and logins. |
 | `--country us,ch` | `CLOAK_COUNTRY` | Only endpoints whose traffic *exits* in these countries, across all providers. |
 | `--no-shuffle` | | Keep servers in the provider's listing order (they're shuffled by default). |
 | `--list-endpoints` | | Print the endpoints that would be used, and exit. |
 
 Each provider also has its own filters (`--ivpn-country`,
 `--proton-secure-core`, `--mullvad-owned-only`, …). See `--help`.
+
+Why one exit per site by default: a site that sees one visitor arrive from a
+new address on every connection has spotted something unusual, while one
+exit for everything would let every site you visit be linked by it. Per
+site sits between the two. Sites are told apart by their registrable
+domain, with a built-in list of common suffixes (`co.uk`, `com.au`,
+`github.io`, …); under a suffix it doesn't know, sites share an endpoint.
 
 Country codes are two-letter ISO 3166 codes, in any case (`uk` is accepted
 for `gb`). With `--country` set, endpoints of unknown country (plain `--wg-config`
@@ -960,9 +976,12 @@ let client = Client::builder()
 let body = client.get("https://example.com").send().await?.text().await?;
 ```
 
-`reqwest` keeps connections alive and reuses them, so several requests to the
-same host can share one endpoint. To force a new connection (and pick) per
-request, use `.reqwest(|b| b.pool_max_idle_per_host(0))`.
+Without `.strategy(...)`, a client keeps each site on one endpoint until
+it's idle for 20 minutes (`Sticky::new(RoundRobin::default(),
+strategy::DEFAULT_STICKY)`). `reqwest` also keeps connections alive and
+reuses them, so several requests to the same host share one. To force a new
+connection and pick per request, give a strategy that isn't `Sticky` and
+`.reqwest(|b| b.pool_max_idle_per_host(0))`.
 
 **Strategies** implement one method. Any `Fn(&Selection) -> usize` closure is
 a strategy too:
@@ -988,7 +1007,8 @@ impl Strategy for PreferSwitzerland {
 ```
 
 Built in: `RoundRobin`, `Sequential`, `Random`, `ProviderWeighted` and
-`Sticky<S>`, which wraps any other strategy.
+`Sticky<S>`, which wraps any other strategy and keeps sites
+(`strategy::site(host)`) on one endpoint.
 
 **Below HTTP**, `ClientBuilder::build_connector()` gives a `Connector`:
 `connector.connect(host, port)` opens a raw TCP stream through the pool, and
