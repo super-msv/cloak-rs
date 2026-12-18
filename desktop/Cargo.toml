@@ -14,7 +14,7 @@ publish = false
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-chacha20poly1305 = "0.10.1"
+chacha20poly1305 = "0.11.0"
 clap = { version = "4", features = ["derive", "env"] }
 cloak-reqwest = { version = "0.7.0", path = "../crates/cloak-reqwest", features = ["cli"] }
 cloak-send = { version = "0.7.0", path = "../crates/cloak-send", default-features = false }

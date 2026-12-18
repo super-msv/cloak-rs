@@ -919,7 +919,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 name = "cloak-desktop"
 version = "0.7.0"
 dependencies = [
- "chacha20poly1305 0.10.1",
+ "chacha20poly1305 0.11.0",
  "clap",
  "cloak-reqwest",
  "cloak-send",
@@ -972,7 +972,7 @@ dependencies = [
  "base64 0.22.1",
  "boringtun",
  "bytes",
- "chacha20poly1305 0.10.1",
+ "chacha20poly1305 0.11.0",
  "clap",
  "keyring",
  "libc",
@@ -995,7 +995,7 @@ dependencies = [
  "age",
  "bech32",
  "bytes",
- "chacha20poly1305 0.10.1",
+ "chacha20poly1305 0.11.0",
  "cloak-reqwest",
  "ed25519-dalek",
  "futures-util",

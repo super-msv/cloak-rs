@@ -23,7 +23,7 @@ tor = ["dep:arti-client", "dep:tor-rtcompat", "dep:futures-core", "dep:futures-i
 arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "compression", "static-sqlite"], optional = true }
 base64 = "0.22"
 boringtun.workspace = true
-chacha20poly1305 = "0.10.1"
+chacha20poly1305 = "0.11.0"
 clap = { version = "4", features = ["derive", "env"], optional = true }
 futures-core = { version = "0.3", optional = true }
 futures-io = { version = "0.3", optional = true }
