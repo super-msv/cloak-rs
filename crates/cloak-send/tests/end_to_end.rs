@@ -320,10 +320,10 @@ mod contacts {
     async fn an_impostor_is_refused() {
         let (link, _) = relay().await;
         let (alex, sam_contact, sam, _) = paired(&link).await;
-        // Mallory somehow knows both public keys, so finds their channel,
-        // and waits there pretending to be sam with her own key.
+        // Mallory somehow learned their channel (it takes their shared
+        // secret), and waits there pretending to be sam with her own key.
         let mallory = Identity::generate();
-        let channel = cloak_send::contacts::channel(alex.public(), sam.public());
+        let channel = cloak_send::contacts::channel(&alex, sam.public());
         let mut ws = cloak_send::net::connect(
             &link.relay,
             &link.route,

@@ -2,9 +2,11 @@
 
 Status: built: codes, files, folders, streams, chat, relays
 (`crates/cloak-send`, the hosted relay in `relay-worker/`), contacts
-(`cloak pair`; channel from both keys, Noise `KK`), offline delivery through
-mailboxes on the relay (Noise `K`), and Python bindings. Still to do:
-`cloak seal`, `cloak share`.
+(`cloak pair`; a channel from the two contacts' shared secret, Noise `KK`),
+offline delivery through mailboxes on the relay (Noise `K`), groups, linked
+devices, `cloak seal`/`open`, `cloak share`, Python bindings and the desktop
+app. Not yet: forward secrecy for mailbox items and groups, and mailbox
+names that change over time (see "What each party learns").
 
 ## What it feels like
 
@@ -35,12 +37,12 @@ $ cloak message bob "hi"       # left in Bob's mailbox if he's offline
 
 - **Easy:** one command on each side, nothing to install but cloak, no accounts.
 - **End to end:** only the two people can read the file. The relay in the middle
-  sees encrypted bytes, their size and their timing, nothing else.
+  sees encrypted bytes, their size and their timing (and, for contacts, which
+  mailboxes are used: see "What each party learns").
 - **Anonymous by default:** both sides reach the relay through cloak's VPN exits
   when a VPN is set up, so neither side, nor the relay, learns the other's address.
 - **Standard parts only:** no cryptography of our own (see below).
 
-Out of scope: groups, several devices per person.
 
 ## How it works
 
@@ -172,6 +174,24 @@ after 10 minutes, and stores only encrypted mailbox items, for at most 7 days.
 | someone watching the network | no | no | that you talk to the relay |
 | someone who guesses the code | no; one wrong guess ends the transfer | no | no |
 
+What the relay (and Cloudflare, which runs the hosted one) can see beyond
+that, in the open:
+
+- **Mailbox names.** Each direction between two contacts, and each group,
+  has a mailbox named by a hash only its members can compute. The name says
+  nothing about who they are, but it doesn't change: the relay can tell the
+  same mailbox is used again, when, and how much, and mailboxes collected at
+  the same moment are likely one person's.
+- **Sizes and timing** of every item and every chat message, to within a few
+  bytes.
+- **Addresses:** VPN exit addresses when a VPN is set up, and yours when it
+  isn't (the desktop app can refuse to connect without one).
+
+Items in mailboxes (Noise `K`) have no forward secrecy: someone who later
+steals a recipient's key can read items still waiting for them, and could
+forge items to that recipient. Live sessions (codes, chat, `KK`) don't have
+those problems. Groups use one key per membership change.
+
 ## Libraries
 
 All standard and widely used:
@@ -180,17 +200,18 @@ All standard and widely used:
 - `snow`: Noise protocol handshakes and encryption.
 - `x25519-dalek`: the shared secret that names a mailbox.
 - `sha2`: checksums.
-- Later: `age` for `cloak seal` file encryption.
+- `age`: `cloak seal` file encryption.
 
 ## Plan
 
 1. **Phase 1 (built):** `cloak send`, `cloak receive` and `cloak chat` with codes,
    `cloak relay`, the hosted relay. Tests cover a full transfer, a wrong code, an interrupted transfer, and the
    relay seeing only ciphertext.
-2. **Phase 2 (built, except seal):** pairing (`cloak pair`), `send --to`,
-   offline delivery through the relay (`cloak message`), the library API in
-   Rust and Python. Still to do: `cloak seal`/`open`.
-3. **Phase 3:** `cloak share PORT`, a live tunnel to a local service.
+2. **Phase 2 (built):** pairing (`cloak pair`), `send --to`, offline
+   delivery through the relay (`cloak message`), the library API in Rust and
+   Python, `cloak seal`/`open`.
+3. **Phase 3 (built):** `cloak share PORT`, groups, linked devices, the
+   desktop app.
 
 ## Decided
 

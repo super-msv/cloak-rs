@@ -45,6 +45,9 @@ pub struct Settings {
     pub relay: String,
     /// Reach the relay through cloak's VPN tunnels (when set up).
     pub vpn: bool,
+    /// Never reach the relay directly: without a VPN, stay offline rather
+    /// than show it your address.
+    pub vpn_only: bool,
     /// Desktop notifications (they name the sender, never the content).
     pub notify: bool,
     /// Keep message history on this device.
@@ -66,6 +69,7 @@ impl Default for Settings {
         Settings {
             relay: cloak_send::net::DEFAULT_RELAY.into(),
             vpn: true,
+            vpn_only: false,
             notify: true,
             history: true,
             downloads: None,
@@ -312,7 +316,10 @@ impl Core {
         }
         let s = self.settings();
         let relay = RelayUrl::parse(&s.relay)?;
-        let route = if s.vpn {
+        let refuse = || {
+            "not connecting directly (Settings: Never connect directly): set up your VPN under System VPN".to_string()
+        };
+        let route = if s.vpn || s.vpn_only {
             match vpn_builder() {
                 Ok(b) => {
                     self.set_status("connecting", "starting the VPN tunnels");
@@ -325,7 +332,11 @@ impl Core {
                         }
                     }
                 }
-                Err(e) if e.starts_with("no VPN configured") => Route::Direct,
+                Err(e) if e.starts_with("no VPN configured") && !s.vpn_only => Route::Direct,
+                Err(e) if e.starts_with("no VPN configured") => {
+                    self.set_status("offline", &refuse());
+                    return Err(refuse());
+                }
                 Err(e) => {
                     self.set_status("offline", &e);
                     return Err(e);

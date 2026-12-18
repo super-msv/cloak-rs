@@ -32,6 +32,7 @@ pub mod contacts;
 pub mod group;
 pub mod mailbox;
 pub mod net;
+pub mod pad;
 pub mod reaction;
 pub mod relay;
 pub mod seal;
@@ -130,7 +131,7 @@ impl Link {
         me: &contacts::Identity,
         them: &contacts::Contact,
     ) -> Result<(Session, bool), String> {
-        let channel = contacts::channel(me.public(), &them.key);
+        let channel = contacts::channel(me, &them.key);
         let deadline = tokio::time::Instant::now() + relay::WAIT;
         let ws = loop {
             if tokio::time::Instant::now() > deadline {
@@ -221,7 +222,7 @@ impl Link {
         me: &contacts::Identity,
         them: &contacts::Contact,
     ) -> Result<Option<(Session, bool)>, String> {
-        let channel = contacts::channel(me.public(), &them.key);
+        let channel = contacts::channel(me, &them.key);
         let mut ws = match net::connect(&self.relay, &self.route, channel, Role::Receive).await {
             Ok(ws) => ws,
             Err(ConnectError::NotFound) | Err(ConnectError::Taken) => return Ok(None),

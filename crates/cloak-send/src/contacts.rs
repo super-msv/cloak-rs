@@ -259,7 +259,9 @@ pub fn valid_name(name: &str) -> Result<(), String> {
 }
 
 /// A safety number for two keys, the same on both sides: compare them (in
-/// person or on a call) to be sure nobody is in the middle.
+/// person or on a call) to be sure nobody is in the middle. Eight groups of
+/// five digits (about 133 bits): someone in the middle with a leaked code
+/// would need two keys of their own whose numbers collide, about 2^66 tries.
 pub fn safety_number(a: &PublicKey, b: &PublicKey) -> String {
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
     let hash = Sha256::new()
@@ -268,18 +270,28 @@ pub fn safety_number(a: &PublicKey, b: &PublicKey) -> String {
         .chain_update(hi)
         .finalize();
     hash.chunks(4)
-        .take(4)
+        .take(8)
         .map(|c| format!("{:05}", u32::from_be_bytes(c.try_into().unwrap()) % 100_000))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// The relay channel two contacts meet on: from both keys, so only they
-/// can find it. Above the range of codes' channels.
-pub fn channel(a: &PublicKey, b: &PublicKey) -> u32 {
-    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+/// The relay channel two contacts meet on, above the range of codes'
+/// channels. From the secret only the two of them can compute (their keys'
+/// Diffie-Hellman), not from the public keys alone: those aren't secret
+/// (they're age recipients, and groups share them), and whoever could find
+/// the channel could see when two people meet, or sit on it.
+pub fn channel(me: &Identity, other: &PublicKey) -> u32 {
+    let shared = x25519_dalek::StaticSecret::from(me.secret)
+        .diffie_hellman(&x25519_dalek::PublicKey::from(*other));
+    let (lo, hi) = if me.public <= *other {
+        (&me.public, other)
+    } else {
+        (other, &me.public)
+    };
     let hash = Sha256::new()
-        .chain_update(b"cloak-send channel")
+        .chain_update(b"cloak-send channel 2")
+        .chain_update(shared.as_bytes())
         .chain_update(lo)
         .chain_update(hi)
         .finalize();
@@ -369,10 +381,15 @@ mod tests {
     fn symmetric() {
         let (a, b) = ([3u8; 32], [9u8; 32]);
         assert_eq!(safety_number(&a, &b), safety_number(&b, &a));
-        assert_eq!(channel(&a, &b), channel(&b, &a));
-        assert!(channel(&a, &b) >= 1_000_000);
-        assert_ne!(channel(&a, &b), channel(&a, &[4u8; 32]));
         let n = safety_number(&a, &b);
-        assert_eq!(n.len(), 23, "{n}");
+        assert_eq!(n.len(), 8 * 5 + 7, "{n}");
+        let (x, y, z) = (
+            Identity::generate(),
+            Identity::generate(),
+            Identity::generate(),
+        );
+        assert_eq!(channel(&x, y.public()), channel(&y, x.public()));
+        assert!(channel(&x, y.public()) >= 1_000_000);
+        assert_ne!(channel(&x, y.public()), channel(&x, z.public()));
     }
 }

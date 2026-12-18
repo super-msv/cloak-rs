@@ -29,7 +29,7 @@ const SPAKE_ID: &[u8] = b"cloak-send v1";
 /// Largest Noise message.
 const NOISE_MAX: usize = 65_535;
 /// Largest payload in one frame (Noise tag and frame kind taken off).
-pub const FRAME_MAX: usize = NOISE_MAX - 16 - 1;
+pub const FRAME_MAX: usize = NOISE_MAX - 16 - 1 - 2;
 
 /// What went wrong with the channel.
 #[derive(Debug)]
@@ -89,6 +89,8 @@ pub enum Kind {
     Stream = 10,
     /// Where a resumed transfer continues (8 bytes, big-endian).
     Resume = 11,
+    /// Padding in a mailbox item, ignored (see [`crate::pad`]).
+    Pad = 12,
 }
 
 impl Kind {
@@ -105,6 +107,7 @@ impl Kind {
             9 => Kind::Identity,
             10 => Kind::Stream,
             11 => Kind::Resume,
+            12 => Kind::Pad,
             _ => return None,
         })
     }
@@ -300,9 +303,14 @@ fn seal(
     data: &[u8],
 ) -> Result<Vec<u8>, Error> {
     assert!(data.len() <= FRAME_MAX);
-    let mut plain = Vec::with_capacity(data.len() + 1);
+    // The type, the data, zeros, and how many zeros (2 bytes): small frames
+    // share a few sizes (see [`crate::pad`]).
+    let pad = crate::pad::frame_padding(1 + data.len() + 2);
+    let mut plain = Vec::with_capacity(1 + data.len() + pad + 2);
     plain.push(kind as u8);
     plain.extend_from_slice(data);
+    plain.resize(1 + data.len() + pad, 0);
+    plain.extend_from_slice(&(pad as u16).to_be_bytes());
     let n = noise
         .lock()
         .unwrap()
@@ -321,9 +329,16 @@ fn open(
         .unwrap()
         .read_message(msg, buf)
         .map_err(|_| Error::Protocol("a message failed to decrypt".into()))?;
-    let (&kind, data) = buf[..n]
-        .split_first()
-        .ok_or_else(|| Error::Protocol("empty message".into()))?;
+    let bad = || Error::Protocol("a damaged message".into());
+    if n < 3 {
+        return Err(bad());
+    }
+    let pad = u16::from_be_bytes([buf[n - 2], buf[n - 1]]) as usize;
+    let end = (n - 2)
+        .checked_sub(pad)
+        .filter(|&e| e >= 1)
+        .ok_or_else(bad)?;
+    let (&kind, data) = buf[..end].split_first().ok_or_else(bad)?;
     let kind = Kind::from_u8(kind)
         .ok_or_else(|| Error::Protocol(format!("unknown message type {kind}")))?;
     Ok((kind, data.to_vec()))

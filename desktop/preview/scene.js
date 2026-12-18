@@ -2,6 +2,7 @@
 "use strict";
 
 const SCENES = {
+  direct: () => { S.ov.status = { route: "direct", note: "", vpn_ready: false }; renderRoute(S.ov.status); setTimeout(() => settingsSheet(), 100); },
   cyberwave: () => { applyTheme("cyberwave"); openConv("g:team"); setTimeout(() => openThread("draftmsg"), 300); },
   "cyberwave-home": () => applyTheme("cyberwave"),
   "cyberwave-vpn": () => { applyTheme("cyberwave"); setTimeout(() => vpnView(), 100); },
@@ -64,7 +65,7 @@ const SCENES = {
   },
   pair: () => {
     codeOpen("pair");
-    setTimeout(() => MOCK.emit("job", { id: MOCK.nextJob() - 1, state: "paired", key: MOCK.key("f0"), safety: "41907 22815 63047 90126", known: null }), 300);
+    setTimeout(() => MOCK.emit("job", { id: MOCK.nextJob() - 1, state: "paired", key: MOCK.key("f0"), safety: "41907 22815 63047 90126 18273 64519 02938 47710", known: null }), 300);
   },
   offer: () => join("7-otter-tulip"),
   "offer-share": () => { window.MOCK_OFFER = "share"; join("7-otter-tulip"); },

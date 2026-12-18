@@ -48,10 +48,10 @@
     ],
   };
   const convs = () => [
-    { id: "c:" + sam, kind: "contact", name: "sam", key: sam, safety: "41907 22815 63047 90126", unread: 0 },
-    { id: "c:" + jo, kind: "contact", name: "jo", key: jo, safety: "12093 88412 50277 31908", unread: 0 },
-    { id: "c:" + mo, kind: "contact", name: "mo", key: mo, safety: "77120 04519 38862 11407", unread: 0 },
-    { id: "c:" + alex, kind: "contact", name: "Alexandra Konstantinopoulou-Reyes", key: alex, safety: "50912 77341 09218 66420", unread: 3 },
+    { id: "c:" + sam, kind: "contact", name: "sam", key: sam, safety: "41907 22815 63047 90126 18273 64519 02938 47710", unread: 0 },
+    { id: "c:" + jo, kind: "contact", name: "jo", key: jo, safety: "12093 88412 50277 31908 18273 64519 02938 47710", unread: 0 },
+    { id: "c:" + mo, kind: "contact", name: "mo", key: mo, safety: "77120 04519 38862 11407 18273 64519 02938 47710", unread: 0 },
+    { id: "c:" + alex, kind: "contact", name: "Alexandra Konstantinopoulou-Reyes", key: alex, safety: "50912 77341 09218 66420 18273 64519 02938 47710", unread: 3 },
     {
       id: "g:team", kind: "group", name: "team", unread: 2, members: [
         { name: "you", key: key("ee"), verified: true, me: true },

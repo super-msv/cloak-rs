@@ -325,12 +325,14 @@ function renderRoute(st) {
   b.dataset.route = st.route;
   const text = {
     vpn: "Through your VPN",
-    direct: S.ov && S.ov.settings.vpn && !st.vpn_ready ? "Direct: no VPN set up" : "Direct to the relay",
+    direct: "Direct: the relay sees your address",
     connecting: "Connecting",
     offline: "Can't reach the relay",
   }[st.route] || st.route;
   b.lastElementChild.textContent = text;
-  b.title = st.note || "";
+  b.title = st.route === "direct"
+    ? "The relay can see your IP address (never your messages). Set up your VPN under System VPN, or turn on \u201cNever connect directly\u201d in Settings."
+    : st.note || "";
 }
 
 // ---------------------------------------------------------------- tray
@@ -1367,6 +1369,7 @@ function settingsSheet() {
       h("div", { class: "section", text: "Privacy" }),
       h("div", { class: "panel" },
         toggle("vpn", "Connect through your VPN", vpnText),
+        toggle("vpn_only", "Never connect directly", "Without your VPN, stay offline instead of letting the relay see your address."),
         toggle("notify", "Notifications", "Say who sent something when the window is in the background, never what."),
         toggle("history", "Keep history on this device", S.ov.history_key === "keychain"
           ? "Encrypted on disk, with a key in your system's keychain. Off: conversations are forgotten when you quit."

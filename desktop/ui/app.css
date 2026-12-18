@@ -756,7 +756,7 @@ button.li:active { background: var(--s2); }
 .dots i:nth-child(2) { animation-delay: 0.15s; }
 .dots i:nth-child(3) { animation-delay: 0.3s; }
 
-.safety { font: 500 22px/1.5 var(--mono); letter-spacing: 0.04em; color: var(--ink-hi); margin: 6px 0 4px; user-select: text; -webkit-user-select: text; display: flex; flex-wrap: wrap; gap: 0 20px; }
+.safety { font: 500 22px/1.5 var(--mono); letter-spacing: 0.04em; color: var(--ink-hi); margin: 6px 0 4px; user-select: text; -webkit-user-select: text; display: grid; grid-template-columns: repeat(4, max-content); gap: 0 20px; }
 .progress { height: 6px; border-radius: 6px; background: rgba(var(--haze), 0.14); overflow: hidden; margin: 14px 0 8px; }
 .progress i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, rgb(var(--cyan)), rgb(var(--violet))); box-shadow: 0 0 14px rgba(var(--cyan), 0.7); transition: width 300ms var(--ease); }
 .stat { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--soft); font-variant-numeric: tabular-nums; }
@@ -1142,3 +1142,4 @@ mark { background: rgba(var(--acid), 0.22); color: var(--ink); border-radius: 3p
 [data-theme="terminal"] .avatar:not(.vpn-glyph) { background: rgba(57, 255, 20, 0.12); color: rgb(57, 255, 20); box-shadow: inset 0 0 0 1px rgba(57, 255, 20, 0.4); }
 .chat-head .back { margin-left: -6px; width: 42px; height: 42px; }
 .chat-head .btn.ghost + .btn { margin-left: 6px; }
+.route[data-route="direct"] { color: rgb(var(--acid)); }

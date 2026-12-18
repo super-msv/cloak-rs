@@ -681,7 +681,14 @@ fn seal(group: &Group, header: &Header, content: &[u8]) -> Vec<Vec<u8>> {
     let e = group.current();
     let cipher = XChaCha20Poly1305::new((&e.my_key).into());
     let signing = SigningKey::from_bytes(&e.my_signing);
-    let mut plains = vec![serde_json::to_vec(header).expect("json")];
+    let mut plains = vec![header.to_padded_json()];
+    // Zeros up to a Padmé size; the header says the real one.
+    let mut padded = content.to_vec();
+    padded.resize(
+        crate::pad::item_size(content.len() as u64, mailbox::CONTENT_MAX) as usize,
+        0,
+    );
+    let content = &padded[..];
     plains.extend(content.chunks(FRAME).map(|c| c.to_vec()));
     if content.is_empty() {
         plains.push(Vec::new());
@@ -792,8 +799,10 @@ fn open(
             return Err(bad());
         }
     }
-    if header.offer.size.is_some_and(|s| s != content.len() as u64) {
-        return Err(bad());
+    // The content, without its padding.
+    match header.offer.size {
+        Some(s) if s <= content.len() as u64 => content.truncate(s as usize),
+        _ => return Err(bad()),
     }
     let mut key_bytes = [0u8; 32];
     for (i, b) in key_bytes.iter_mut().enumerate() {
@@ -864,6 +873,7 @@ pub async fn post_reply_as(
             resume: false,
             reply_to: reply_to.map(str::to_string),
         },
+        pad: String::new(),
     };
     let frames = seal(group, &header, content);
     let mut b = RawBox::open(link, &group.mailbox(group.current())).await?;
@@ -986,6 +996,7 @@ mod tests {
                 resume: false,
                 reply_to: None,
             },
+            pad: String::new(),
         }
     }
 

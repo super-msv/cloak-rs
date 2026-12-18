@@ -79,6 +79,24 @@ pub struct Header {
     pub at: u64,
     #[serde(flatten)]
     pub offer: Offer,
+    /// Rounds the header's size up (see [`crate::pad`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pad: String,
+}
+
+impl Header {
+    /// The header as JSON, padded to a multiple of 256 bytes.
+    pub(crate) fn to_padded_json(&self) -> Vec<u8> {
+        let mut h = self.clone();
+        h.pad.clear();
+        let plain = serde_json::to_vec(&h).expect("json").len();
+        h.pad = crate::pad::header_pad(plain, |p| {
+            let mut t = h.clone();
+            t.pad = p.to_string();
+            serde_json::to_vec(&t).expect("json").len()
+        });
+        serde_json::to_vec(&h).expect("json")
+    }
 }
 
 /// What to leave.
@@ -274,6 +292,7 @@ pub async fn leave_as(
         id,
         at: now(),
         offer,
+        pad: String::new(),
     };
     let total = header.offer.size;
     let mut noise = snow::Builder::new(ONE_WAY.parse().expect("valid Noise name"))
@@ -283,8 +302,8 @@ pub async fn leave_as(
         .and_then(|b| b.build_initiator())
         .map_err(noise_error)?;
     let mut out = vec![0u8; NOISE_MAX];
-    let header_json = serde_json::to_vec(&header).expect("json");
-    if header_json.len() > 4096 {
+    let header_json = header.to_padded_json();
+    if header_json.len() > 4352 {
         return Err("the name is too long".into());
     }
     let n = noise
@@ -327,6 +346,17 @@ pub async fn leave_as(
             "it changed while sending ({sent} of {} bytes)",
             total.unwrap()
         ));
+    }
+    // Zeros up to a Padmé size, so the relay can't tell a reaction from a
+    // message, or one file from another of nearly the same size.
+    let mut padding = crate::pad::item_size(sent, CONTENT_MAX) - sent;
+    while padding > 0 {
+        let n = padding.min(FRAME_MAX as u64) as usize;
+        let mut frame = vec![0u8; 1 + n];
+        frame[0] = Kind::Pad as u8;
+        let w = noise.write_message(&frame, &mut out).map_err(noise_error)?;
+        mailbox.chunk(&item, &out[..w]).await?;
+        padding -= n as u64;
     }
     let mut end = vec![Kind::End as u8];
     end.extend_from_slice(&hash.finalize());
@@ -670,6 +700,7 @@ async fn fetch(
                     }
                     progress(got, header.offer.size);
                 }
+                Some((&k, _)) if k == Kind::Pad as u8 => {}
                 Some((&k, sum)) if k == Kind::End as u8 => {
                     if sum != hash.finalize().as_slice() {
                         return Err("the checksum doesn't match: it was damaged".into());

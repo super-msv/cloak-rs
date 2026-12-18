@@ -816,11 +816,14 @@ the chat goes live the moment sam runs `cloak chat alex`.
 
 - Each direction between two contacts has its own mailbox, named by a hash of
   their X25519 shared secret: only the two of them can find it, and the name
-  says nothing about who they are.
+  says nothing about who they are. It doesn't change, though: the relay can
+  tell when the same mailbox is used again.
 - Each item is a one-way Noise `K` message from the sender's key to the
-  recipient's, so only the recipient can read it, and it's certainly from the
-  sender. A checksum covers the content, and items collected once are never
-  accepted again.
+  recipient's, so only the recipient can read it, and it's from the sender.
+  A checksum covers the content, and items collected once are never accepted
+  again. Unlike a live chat, items have no forward secrecy: whoever steals
+  your key later can read what's still waiting for you, and could forge
+  items to you.
 - Items are up to 32 MB, and the relay deletes them after 7 days (or once
   collected). Bigger things need you both online.
 - **Mailboxes are best effort.** A mailbox holds up to 64 MB (100 items): a
