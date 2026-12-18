@@ -907,10 +907,17 @@ starts the chat. If sam isn't online, what you type goes to sam's mailbox,
 what sam leaves meanwhile (`cloak msg alex ...`) shows up within seconds, and
 the chat goes live the moment sam runs `cloak chat alex`.
 
-- Each direction between two contacts has its own mailbox, named by a hash of
-  their X25519 shared secret: only the two of them can find it, and the name
-  says nothing about who they are. It doesn't change, though: the relay can
-  tell when the same mailbox is used again.
+- Each direction between two contacts has its own mailbox, named from their
+  X25519 shared secret: only the two of them can find it, and the name says
+  nothing about who they are. The name changes every day (UTC), so the relay
+  can't simply follow one mailbox for months; `cloak` checks the last week's
+  (as long as the relay keeps items). Watching in the background, it checks
+  at random intervals, in a random order, with random pauses between one
+  mailbox and the next. The channel two contacts meet on for a live chat
+  changes daily too.
+- Each sending device numbers what it leaves for you. If a number never
+  arrives (the relay dropped it, or holds it back), `cloak receive`, the chat
+  and the desktop app say "some messages may be missing".
 - Each item is a one-way Noise `K` message from the sender's key to the
   recipient's, so only the recipient can read it, and it's from the sender.
   A checksum covers the content, and items collected once are never accepted

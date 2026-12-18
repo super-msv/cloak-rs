@@ -1,7 +1,7 @@
 //! Watches every contact's and group's mailbox, and turns what arrives
 //! into messages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,14 +15,23 @@ use tauri::Emitter;
 
 use crate::core::{Core, FileInfo, Msg, conv_of, hex, target_in};
 
+/// What a watcher watches.
+enum Watched<'a> {
+    Contact(&'a Contact),
+    Group(&'a group::Group),
+}
+
 pub async fn run(core: Arc<Core>) {
+    // By what they watch: `c:KEY` or `g:ID`.
     let mut watchers: HashMap<String, Watcher> = HashMap::new();
+    // What to check: everything (None), or what the relay said changed.
+    let mut due: Option<HashSet<String>> = None;
     loop {
         let link = match core.link().await {
             Ok(l) => l,
             Err(e) => {
                 core.set_status("offline", &e);
-                wait(&core, Duration::from_secs(20)).await;
+                wait(&core, jittered(20)).await;
                 continue;
             }
         };
@@ -30,75 +39,102 @@ pub async fn run(core: Arc<Core>) {
         let people = group::people(&core.dir, &me).unwrap_or_default();
         let groups = Groups::load(&core.dir).map(|g| g.list).unwrap_or_default();
         let mut failed: Option<String> = None;
-        let mut wanted = Vec::new();
+        // In a random order, with pauses: not every mailbox at once.
+        let mut all: Vec<(String, Watched)> = people
+            .iter()
+            .map(|p| (format!("c:{}", hex(&p.key)), Watched::Contact(p)))
+            .chain(
+                groups
+                    .iter()
+                    .map(|g| (format!("g:{}", g.id), Watched::Group(g))),
+            )
+            .collect();
+        mailbox::shuffle(&mut all);
+        let mut paused = true;
         // Opened before collecting: nothing left meanwhile is missed.
-        for p in &people {
-            let key = format!("c:{}", hex(&p.key));
-            wanted.push(key.clone());
-            if watchers.get(&key).is_some_and(|w| w.is_open()) {
+        for (key, what) in &all {
+            if watchers.get(key).is_some_and(|w| w.is_open()) {
                 continue;
             }
-            match Watcher::open(&link, &me, p).await {
+            if !std::mem::take(&mut paused) {
+                mailbox::gap().await;
+            }
+            let opened = match what {
+                Watched::Contact(p) => Watcher::open(&link, &me, p).await,
+                Watched::Group(g) => Watcher::open_id(&link, &g.mailbox_id()).await,
+            };
+            match opened {
                 Ok(w) => {
-                    watchers.insert(key, w);
+                    watchers.insert(key.clone(), w);
                 }
                 Err(e) => failed = Some(e),
             }
-        }
-        for g in &groups {
-            let id = g.mailbox_id();
-            let key = format!("g:{id}");
-            wanted.push(key.clone());
-            if watchers.get(&key).is_some_and(|w| w.is_open()) {
-                continue;
-            }
-            match Watcher::open_id(&link, &id).await {
-                Ok(w) => {
-                    watchers.insert(key, w);
-                }
-                Err(e) => failed = Some(e),
+            if let Some(due) = due.as_mut() {
+                due.insert(key.clone());
             }
         }
-        watchers.retain(|k, _| wanted.contains(k));
+        watchers.retain(|k, _| all.iter().any(|(key, _)| key == k));
         let mut changed_groups = false;
-        for p in &people {
-            match collect(&core, &link, &me, p).await {
+        for (key, what) in &all {
+            if due.as_ref().is_some_and(|d| !d.contains(key)) {
+                continue;
+            }
+            if !std::mem::take(&mut paused) {
+                mailbox::gap().await;
+            }
+            let got = match what {
+                Watched::Contact(p) => collect(&core, &link, &me, p).await,
+                Watched::Group(g) => collect_groups(&core, &link, &me, g).await.map(|()| false),
+            };
+            match got {
                 Ok(c) => changed_groups |= c,
                 Err(e) => failed = Some(e),
             }
         }
-        if let Err(e) = collect_groups(&core, &link, &me).await {
-            failed = Some(e);
-        }
         if changed_groups {
             let _ = core.app.emit("convs", ());
             // New groups and members: watch them too, now.
+            due = Some(HashSet::new());
             continue;
         }
+        due = None;
         match &failed {
             Some(e) => {
                 core.set_status("offline", e);
                 core.drop_link().await;
                 watchers.clear();
-                wait(&core, Duration::from_secs(15)).await;
+                wait(&core, jittered(15)).await;
                 continue;
             }
             None => core.set_status(Core::route_name(&link), ""),
         }
+        if watchers.is_empty() {
+            wait(&core, mailbox::recheck()).await;
+            continue;
+        }
+        // Until the relay says something arrived for one of them (then
+        // that one), or a while passes, or the app asks (then all).
         let open: Vec<_> = watchers
-            .values_mut()
-            .map(|w| Box::pin(w.changed(mailbox::RECHECK)))
+            .iter_mut()
+            .map(|(key, w)| {
+                Box::pin(async move { (key.clone(), w.changed(2 * mailbox::RECHECK).await) })
+            })
             .collect();
-        if open.is_empty() {
-            drop(open);
-            wait(&core, mailbox::RECHECK).await;
-        } else {
-            tokio::select! {
-                _ = futures_util::future::select_all(open) => {}
-                _ = core.kick.notified() => {}
+        let woke = tokio::time::timeout(mailbox::recheck(), futures_util::future::select_all(open));
+        tokio::select! {
+            woke = woke => {
+                if let Ok(((key, _), _, _)) = woke {
+                    due = Some(HashSet::from([key]));
+                }
             }
+            _ = core.kick.notified() => {}
         }
     }
+}
+
+/// About `secs` seconds, randomly up to a half more or less.
+fn jittered(secs: u64) -> Duration {
+    Duration::from_secs(secs).mul_f64(rand::random_range(0.5..1.5))
 }
 
 async fn wait(core: &Core, d: Duration) {
@@ -123,6 +159,11 @@ async fn collect(core: &Core, link: &Link, me: &Identity, from: &Contact) -> Res
         })
     };
     let got = mailbox::collect(link, me, from, &core.dir, &mut choose, &mut |_, _| {}).await?;
+    let conv = conv_of(&from.key);
+    let lost = mailbox::missing(&core.dir, &from.key);
+    if lost > 0 {
+        core.post(&conv, Msg::system(&missing_text(lost)), true);
+    }
     if got.is_empty() {
         return Ok(false);
     }
@@ -131,7 +172,6 @@ async fn collect(core: &Core, link: &Link, me: &Identity, from: &Contact) -> Res
     for c in &changes {
         group_change(core, c);
     }
-    let conv = conv_of(&from.key);
     let name = if &from.key == me.public() {
         "your other device".to_string()
     } else {
@@ -226,8 +266,26 @@ pub fn group_change(core: &Core, c: &Change) {
     }
 }
 
-async fn collect_groups(core: &Core, link: &Link, me: &Identity) -> Result<(), String> {
-    let posts = group::collect(link, &core.dir, me, None, false).await?;
+/// Says that `n` items never arrived (see [`mailbox::missing`]).
+fn missing_text(n: u64) -> String {
+    format!("Some messages may be missing: {n} didn't arrive (the relay may have dropped them).")
+}
+
+async fn collect_groups(
+    core: &Core,
+    link: &Link,
+    me: &Identity,
+    g: &group::Group,
+) -> Result<(), String> {
+    let posts = group::collect(link, &core.dir, me, Some(&g.name), false).await?;
+    let lost = group::missing(&core.dir, &g.id);
+    if lost > 0 {
+        core.post(
+            &format!("g:{}", g.id),
+            Msg::system(&missing_text(lost)),
+            true,
+        );
+    }
     let downloads = core.downloads();
     for p in posts {
         let conv = format!("g:{}", p.group_id);

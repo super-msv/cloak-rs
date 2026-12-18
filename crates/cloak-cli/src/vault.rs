@@ -130,7 +130,7 @@ pub(crate) fn collect(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
         let wanted = match top.as_deref() {
             Some("send") => matches!(
                 name,
-                "identity.json" | "contacts.json" | "groups.json" | "seen.json"
+                "identity.json" | "contacts.json" | "groups.json" | "seen.json" | "sent.json"
             ),
             Some("wireguard") => ext == "conf",
             _ => ext == "env",

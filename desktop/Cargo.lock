@@ -999,6 +999,7 @@ dependencies = [
  "cloak-reqwest",
  "ed25519-dalek",
  "futures-util",
+ "hkdf 0.13.0",
  "rand 0.9.5",
  "rustls",
  "rustls-platform-verifier",

@@ -6,7 +6,7 @@
 //!   have), where each side sends its public key: what arrives is the key
 //!   of whoever typed the code, nobody else's.
 //! - Later, both sides find each other on a relay channel derived from the
-//!   two public keys (which only they know), and a Noise `KK` handshake
+//!   secret only they share, new every day ([`channel`]), and a Noise `KK` handshake
 //!   proves each one has the private key the other saved. Someone else on
 //!   that channel can't complete it.
 //! - The same identity can be on several devices: it's copied, with the
@@ -16,6 +16,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -79,6 +80,9 @@ pub struct Identity {
     secret: [u8; 32],
     public: PublicKey,
     linked: bool,
+    /// The folder it's kept in, where this device numbers what it leaves
+    /// in mailboxes (see [`crate::mailbox`]).
+    dir: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,6 +103,7 @@ impl Identity {
             secret: pair.private.try_into().expect("32 bytes"),
             public: pair.public.try_into().expect("32 bytes"),
             linked: false,
+            dir: None,
         }
     }
 
@@ -118,10 +123,11 @@ impl Identity {
                     secret: unhex(&file.secret).ok_or_else(bad)?,
                     public: unhex(&file.public).ok_or_else(bad)?,
                     linked: file.linked,
+                    dir: Some(dir.to_path_buf()),
                 })
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let id = Identity::generate();
+                let id = Identity::generate().in_dir(dir);
                 id.save(dir)?;
                 Ok(id)
             }
@@ -135,7 +141,26 @@ impl Identity {
 
     /// The same identity, marked as used on more than one device.
     pub fn as_linked(&self) -> Identity {
-        Identity::from_secret(self.secret, true)
+        Identity {
+            linked: true,
+            ..self.clone()
+        }
+    }
+
+    /// The same identity, kept in `dir` (as [`load_or_create`] gives it):
+    /// items it leaves in mailboxes are numbered there, so their recipients
+    /// can tell when some went missing. Without a folder they aren't.
+    ///
+    /// [`load_or_create`]: Identity::load_or_create
+    pub fn in_dir(self, dir: &Path) -> Identity {
+        Identity {
+            dir: Some(dir.to_path_buf()),
+            ..self
+        }
+    }
+
+    pub(crate) fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
     pub(crate) fn secret(&self) -> &[u8; 32] {
@@ -155,6 +180,7 @@ impl Identity {
             secret,
             public: public.to_bytes(),
             linked,
+            dir: None,
         }
     }
 
@@ -276,12 +302,22 @@ pub fn safety_number(a: &PublicKey, b: &PublicKey) -> String {
         .join(" ")
 }
 
-/// The relay channel two contacts meet on, above the range of codes'
-/// channels. From the secret only the two of them can compute (their keys'
-/// Diffie-Hellman), not from the public keys alone: those aren't secret
-/// (they're age recipients, and groups share them), and whoever could find
-/// the channel could see when two people meet, or sit on it.
-pub fn channel(me: &Identity, other: &PublicKey) -> u32 {
+/// Names that two contacts share (their mailboxes, their meeting channel)
+/// change every epoch, a UTC day, so the relay can't link one day's to the
+/// next by the name alone.
+pub const EPOCH: u64 = 86_400;
+
+/// The epoch at `t` (Unix seconds).
+pub fn epoch(t: u64) -> u64 {
+    t / EPOCH
+}
+
+/// Where the names of what two contacts share come from: HKDF over the
+/// secret only the two of them can compute (their keys' Diffie-Hellman)
+/// and both keys. Each name has its own label, so the Diffie-Hellman
+/// output itself serves nothing else (Noise and age do their own, with
+/// their own key derivations).
+pub(crate) fn pair_kdf(me: &Identity, other: &PublicKey) -> Hkdf<Sha256> {
     let shared = x25519_dalek::StaticSecret::from(me.secret)
         .diffie_hellman(&x25519_dalek::PublicKey::from(*other));
     let (lo, hi) = if me.public <= *other {
@@ -289,14 +325,59 @@ pub fn channel(me: &Identity, other: &PublicKey) -> u32 {
     } else {
         (other, &me.public)
     };
-    let hash = Sha256::new()
-        .chain_update(b"cloak-send channel 2")
-        .chain_update(shared.as_bytes())
-        .chain_update(lo)
-        .chain_update(hi)
-        .finalize();
-    let n = u32::from_be_bytes(hash[..4].try_into().unwrap());
+    let mut ikm = Vec::with_capacity(96);
+    ikm.extend_from_slice(shared.as_bytes());
+    ikm.extend_from_slice(lo);
+    ikm.extend_from_slice(hi);
+    Hkdf::<Sha256>::new(Some(b"cloak-send pair v1"), &ikm)
+}
+
+/// 32 bytes for `label` and `parts`, from a [`pair_kdf`] (or any HKDF).
+pub(crate) fn derive(kdf: &Hkdf<Sha256>, label: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut info = vec![label];
+    info.extend_from_slice(parts);
+    let mut out = [0u8; 32];
+    kdf.expand_multi_info(&info, &mut out)
+        .expect("32 bytes is a valid length");
+    out
+}
+
+/// The relay channel two contacts meet on today, above the range of
+/// codes' channels. From the secret only the two of them can compute, not
+/// from the public keys alone: those aren't secret (they're age
+/// recipients, and groups share them), and whoever could find the channel
+/// could see when two people meet, or sit on it. It changes every
+/// [`EPOCH`].
+pub fn channel(me: &Identity, other: &PublicKey) -> u32 {
+    channel_at(me, other, epoch(crate::mailbox::now()))
+}
+
+/// The channel two contacts meet on in epoch `day`.
+pub fn channel_at(me: &Identity, other: &PublicKey, day: u64) -> u32 {
+    let bytes = derive(
+        &pair_kdf(me, other),
+        b"cloak-send channel",
+        &[&day.to_be_bytes()],
+    );
+    let n = u32::from_be_bytes(bytes[..4].try_into().unwrap());
     1_000_000 + n % (u32::MAX - 1_000_000)
+}
+
+/// How close to midnight (UTC) the other side's clock may already, or
+/// still, be on the other day, for meeting.
+pub(crate) const MEET_SLACK: u64 = 600;
+
+/// The channels to look for a contact on at `t`: today's, and near
+/// midnight the neighbouring day's too.
+pub(crate) fn channels_at(me: &Identity, other: &PublicKey, t: u64) -> Vec<u32> {
+    let day = epoch(t);
+    let mut out = vec![channel_at(me, other, day)];
+    if epoch(t + MEET_SLACK) != day {
+        out.push(channel_at(me, other, day + 1));
+    } else if epoch(t.saturating_sub(MEET_SLACK)) != day {
+        out.push(channel_at(me, other, day - 1));
+    }
+    out
 }
 
 pub(crate) const KK: &str = "Noise_KK_25519_ChaChaPoly_SHA256";
@@ -391,5 +472,34 @@ mod tests {
         assert_eq!(channel(&x, y.public()), channel(&y, x.public()));
         assert!(channel(&x, y.public()) >= 1_000_000);
         assert_ne!(channel(&x, y.public()), channel(&x, z.public()));
+        // A new one every day.
+        assert_eq!(channel_at(&x, y.public(), 7), channel_at(&y, x.public(), 7));
+        assert_ne!(channel_at(&x, y.public(), 7), channel_at(&x, y.public(), 8));
+    }
+
+    #[test]
+    fn near_midnight_both_days() {
+        let (x, y) = (Identity::generate(), Identity::generate());
+        let day = 20_000;
+        let at = |d| channel_at(&x, y.public(), d);
+        assert_eq!(
+            channels_at(&x, y.public(), day * EPOCH + EPOCH / 2),
+            [at(day)]
+        );
+        let late = (day + 1) * EPOCH - 60;
+        assert_eq!(channels_at(&x, y.public(), late), [at(day), at(day + 1)]);
+        let early = day * EPOCH + 60;
+        assert_eq!(channels_at(&x, y.public(), early), [at(day), at(day - 1)]);
+    }
+
+    #[test]
+    fn identity_remembers_its_folder() {
+        let d = dir("folder");
+        let id = Identity::load_or_create(&d).unwrap();
+        assert_eq!(id.dir(), Some(d.as_path()));
+        assert_eq!(id.as_linked().dir(), Some(d.as_path()));
+        assert!(Identity::generate().dir().is_none());
+        let again = Identity::load_or_create(&d).unwrap();
+        assert_eq!(again.dir(), Some(d.as_path()));
     }
 }
