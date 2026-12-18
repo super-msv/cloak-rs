@@ -107,6 +107,16 @@ enum Command {
         #[command(flatten)]
         link: LinkArgs,
     },
+    /// Use the same identity and contacts on more than one device
+    #[command(after_help = "On the device you've been using: `cloak devices link` \
+        prints a code. On the new one: `cloak devices link CODE`. Your contacts then \
+        reach you on either; messages and files left while you're away go to every \
+        device (they stay on the relay until they expire, 7 days, instead of until \
+        collected). Live sends and chats reach one device at a time.")]
+    Devices {
+        #[command(subcommand)]
+        action: Option<DevicesAction>,
+    },
     /// Encrypt a file for contacts or with a passphrase, to send any way you like
     #[command(
         after_help = "The result is a standard age file (age-encryption.org): \
@@ -178,6 +188,21 @@ enum Command {
         /// the oldest items are dropped.
         #[arg(long, value_name = "MB", default_value_t = 1024)]
         storage: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum DevicesAction {
+    /// Link another device: without a code here (prints one), with it on
+    /// the new device
+    Link {
+        /// The code printed on your other device.
+        code: Vec<String>,
+        /// Replace this device's own identity and contacts.
+        #[arg(long)]
+        replace: bool,
+        #[command(flatten)]
+        link: LinkArgs,
     },
 }
 
@@ -401,6 +426,29 @@ async fn run(command: Command) -> Result<(), String> {
             output,
         } => seal(&file, &to, passphrase, output),
         Command::Open { file, output } => open_sealed(&file, output),
+        Command::Devices { action: None } => {
+            let me = me()?;
+            if me.linked() {
+                eprintln!(
+                    "This identity is linked to other devices: items left in mailboxes go to \
+                     each of them, and stay on the relay until they expire (7 days)."
+                );
+            } else {
+                eprintln!(
+                    "This identity is only on this device. To use it on another too: \
+                     `cloak devices link` here, then `cloak devices link CODE` there."
+                );
+            }
+            Ok(())
+        }
+        Command::Devices {
+            action:
+                Some(DevicesAction::Link {
+                    code,
+                    replace,
+                    link,
+                }),
+        } => link_device(&code.join("-"), replace, &link).await,
         Command::Contacts { action: None } => list_contacts(),
         Command::Contacts {
             action: Some(ContactsAction::Remove { name }),
@@ -1002,6 +1050,60 @@ fn ask_name() -> Result<String, String> {
             Err(e) => eprintln!("{e}"),
         }
     }
+}
+
+/// `cloak devices link`.
+async fn link_device(code: &str, replace: bool, args: &LinkArgs) -> Result<(), String> {
+    let dir = store()?;
+    let link = args.link().await?;
+    if code.is_empty() {
+        let me = me()?;
+        let list = Contacts::load(&dir).map_err(|e| e.to_string())?;
+        let (code, waiting) = link.open().await?;
+        eprintln!(
+            "On your other device, run:\n\n    cloak devices link {code}\n\n\
+             It gets your identity: type the code only on a device of yours. \
+             Waiting (Ctrl-C to cancel)..."
+        );
+        let mut session = waiting.establish().await?;
+        crate::give_device(&mut session, &me, &list.list).await?;
+        session.close().await;
+        if !me.linked() {
+            Identity::from_secret(*me.secret(), true)
+                .save(&dir)
+                .map_err(|e| e.to_string())?;
+        }
+        eprintln!(
+            "Linked: the other device is you too now, with your {} contact(s).",
+            list.list.len()
+        );
+        return Ok(());
+    }
+    let mine = Contacts::load(&dir).map_err(|e| e.to_string())?;
+    if !mine.list.is_empty() && !replace {
+        return Err(format!(
+            "this device has {} contact(s) of its own: linking replaces them (and its \
+             identity). Pass --replace to go ahead.",
+            mine.list.len()
+        ));
+    }
+    let (mut session, offer) = link.join(&Code::parse(code)?).await?;
+    if offer.what != What::Device {
+        let _ = crate::decline(&mut session).await;
+        return Err("that code isn't for linking a device".into());
+    }
+    let (me, contacts) = crate::take_device(&mut session).await?;
+    session.close().await;
+    me.save(&dir).map_err(|e| e.to_string())?;
+    let mut list = mine;
+    list.list = contacts;
+    list.save().map_err(|e| e.to_string())?;
+    eprintln!(
+        "Linked: this device is you now, with {} contact(s). Messages left for you \
+         reach every linked device.",
+        list.list.len()
+    );
+    Ok(())
 }
 
 async fn pair(code: &str, name: Option<String>, args: &LinkArgs) -> Result<(), String> {

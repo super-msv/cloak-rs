@@ -9,6 +9,9 @@
 //!   two public keys (which only they know), and a Noise `KK` handshake
 //!   proves each one has the private key the other saved. Someone else on
 //!   that channel can't complete it.
+//! - The same identity can be on several devices: it's copied, with the
+//!   contacts, over a code session ([`crate::give_device`]). Linked
+//!   devices leave mailbox items for each other.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -64,12 +67,16 @@ pub fn default_dir() -> Option<PathBuf> {
 pub struct Identity {
     secret: [u8; 32],
     public: PublicKey,
+    linked: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 struct IdentityFile {
     secret: String,
     public: String,
+    /// On more than one device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    linked: bool,
 }
 
 impl Identity {
@@ -80,6 +87,7 @@ impl Identity {
         Identity {
             secret: pair.private.try_into().expect("32 bytes"),
             public: pair.public.try_into().expect("32 bytes"),
+            linked: false,
         }
     }
 
@@ -98,15 +106,12 @@ impl Identity {
                 Ok(Identity {
                     secret: unhex(&file.secret).ok_or_else(bad)?,
                     public: unhex(&file.public).ok_or_else(bad)?,
+                    linked: file.linked,
                 })
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let id = Identity::generate();
-                let file = IdentityFile {
-                    secret: hex(&id.secret),
-                    public: hex(&id.public),
-                };
-                write_private(&path, &serde_json::to_string_pretty(&file).expect("json"))?;
+                id.save(dir)?;
                 Ok(id)
             }
             Err(e) => Err(e),
@@ -119,6 +124,35 @@ impl Identity {
 
     pub(crate) fn secret(&self) -> &[u8; 32] {
         &self.secret
+    }
+
+    /// Whether this identity is on more than one device.
+    pub fn linked(&self) -> bool {
+        self.linked
+    }
+
+    /// The identity with this secret key (its public key follows), as
+    /// linked or not.
+    pub fn from_secret(secret: [u8; 32], linked: bool) -> Identity {
+        let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret));
+        Identity {
+            secret,
+            public: public.to_bytes(),
+            linked,
+        }
+    }
+
+    /// Saves it as the identity in `dir` (replacing any).
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        let file = IdentityFile {
+            secret: hex(&self.secret),
+            public: hex(&self.public),
+            linked: self.linked,
+        };
+        write_private(
+            &dir.join("identity.json"),
+            &serde_json::to_string_pretty(&file).expect("json"),
+        )
     }
 }
 
@@ -242,6 +276,14 @@ pub(crate) const KK: &str = "Noise_KK_25519_ChaChaPoly_SHA256";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_key_from_its_secret() {
+        let id = Identity::generate();
+        let again = Identity::from_secret(*id.secret(), true);
+        assert_eq!(again.public(), id.public());
+        assert!(again.linked() && !id.linked());
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("cloak-contacts-{name}-{}", std::process::id()));

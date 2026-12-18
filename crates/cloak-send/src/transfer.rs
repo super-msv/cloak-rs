@@ -28,6 +28,8 @@ pub enum What {
     Message,
     /// A shared TCP port (the name says which, like `8080`).
     Share,
+    /// Linking another device to this identity.
+    Device,
 }
 
 /// The sender's first message.
@@ -328,6 +330,9 @@ impl Target {
             (What::Pair, _) => return Err("that's for pairing: use `cloak pair`".into()),
             (What::Message, _) => return Err("that's a message, not a file".into()),
             (What::Share, _) => return Err("that's a shared port, not a file".into()),
+            (What::Device, _) => {
+                return Err("that's for linking a device: use `cloak devices link`".into());
+            }
             (What::Stream, None) => return Ok(Target::Stdout),
             (_, Some(p)) if p == Path::new("-") => return Ok(Target::Stdout),
             (What::Folder, out) => Target::Folder(match out {

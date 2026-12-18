@@ -728,6 +728,15 @@ alex (3 h ago): plans are in, call me
 there was nothing), and `cloak send --to sam --wait FILE` waits for sam
 instead of leaving it.
 
+**Your other devices.** To be you on a second computer too, link it once:
+`cloak devices link` on the one you've been using prints a code, and `cloak
+devices link CODE` on the new one copies your identity and contacts over an
+end-to-end encrypted session (type that code only on your own device: it
+carries your key). Contacts then reach you on either. Messages and files
+left while you're away go to every linked device: they stay on the relay
+until they expire (7 days) instead of until collected, and each device shows
+each one once. Live sends and chats reach whichever device answers first.
+
 **Sharing a port.** `cloak share 3000` shows someone your dev server (or
 SSH, or anything on TCP) without opening it to the internet:
 

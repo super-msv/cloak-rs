@@ -409,7 +409,14 @@ pub async fn collect(
     let listed = mailbox.call("list", "").await?.items;
     let mut seen = Seen::load(dir);
     let mut collected = Vec::new();
+    // Linked devices leave items for each other (they expire on the
+    // relay), remembering which they've had.
+    let linked = me.linked();
+    let had = |id: &str| format!("box:{id}");
     for item in listed {
+        if linked && seen.ids.contains_key(&had(&item.id)) {
+            continue;
+        }
         match fetch(
             &mut mailbox,
             me,
@@ -423,10 +430,15 @@ pub async fn collect(
         {
             Fetched::Got(c) => {
                 seen.add(&c.header.id)?;
-                mailbox.call("delete", &item.id).await?;
+                if linked {
+                    seen.add(&had(&item.id))?;
+                } else {
+                    mailbox.call("delete", &item.id).await?;
+                }
                 collected.push(c);
             }
-            Fetched::Drop => {
+            Fetched::Seen if linked => seen.add(&had(&item.id))?,
+            Fetched::Drop | Fetched::Seen => {
                 mailbox.call("delete", &item.id).await?;
             }
             Fetched::Leave => {}
@@ -438,6 +450,8 @@ pub async fn collect(
 
 enum Fetched {
     Got(Collected),
+    /// Had before (on this device).
+    Seen,
     /// Delete it (seen before, unreadable, too old, or discarded).
     Drop,
     Leave,
@@ -483,9 +497,13 @@ async fn fetch(
         return Ok(Fetched::Drop);
     };
     let stale = header.at + relay::KEEP.as_secs() + 86_400 < now();
-    if seen.ids.contains_key(&header.id) || stale {
+    if stale {
         drain(mailbox).await?;
         return Ok(Fetched::Drop);
+    }
+    if seen.ids.contains_key(&header.id) {
+        drain(mailbox).await?;
+        return Ok(Fetched::Seen);
     }
     let choice = match choose(&header) {
         Ok(c) => c,

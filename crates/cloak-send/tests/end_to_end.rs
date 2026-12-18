@@ -380,6 +380,63 @@ mod mailbox {
     }
 
     #[tokio::test]
+    async fn linked_devices_each_get_it() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, sam, alex_contact) = two();
+        // sam's second device, linked over a code.
+        let (code, waiting) = link.open().await.unwrap();
+        let giver = tokio::spawn({
+            let sam = sam.clone();
+            let alex_contact = alex_contact.clone();
+            async move {
+                let mut session = waiting.establish().await.unwrap();
+                cloak_send::give_device(&mut session, &sam, &[alex_contact]).await
+            }
+        });
+        let (mut session, offer) = link.join(&code).await.unwrap();
+        assert_eq!(offer.what, What::Device);
+        let (sam2, contacts) = cloak_send::take_device(&mut session).await.unwrap();
+        giver.await.unwrap().unwrap();
+        assert_eq!(sam2.public(), sam.public());
+        assert_eq!(contacts, std::slice::from_ref(&alex_contact));
+        // The first device, now linked too (as `cloak devices link` saves it).
+        let d1 = dir("device-1");
+        sam2.save(&d1).unwrap();
+        let sam1 = Identity::load_or_create(&d1).unwrap();
+        assert!(sam1.linked());
+        let d2 = dir("device-2");
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("for every device"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        let mut memory = |_: &mailbox::Header| Ok(mailbox::Choice::Memory(1 << 20));
+        for (me, d) in [(&sam1, &d1), (&sam2, &d2)] {
+            let got = mailbox::collect(&link, me, &alex_contact, d, &mut memory, &mut |_, _| {})
+                .await
+                .unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].data.as_deref(), Some(&b"for every device"[..]));
+        }
+        // Once each.
+        let again = mailbox::collect(
+            &link,
+            &sam1,
+            &alex_contact,
+            &d1,
+            &mut memory,
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(again.is_empty());
+    }
+
+    #[tokio::test]
     async fn the_relay_says_when_something_arrives() {
         use std::time::Duration;
         let (link, _) = relay().await;

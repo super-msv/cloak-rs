@@ -288,6 +288,63 @@ pub async fn pair(
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DeviceBundle {
+    secret: String,
+    contacts: Vec<contacts::Contact>,
+}
+
+/// Linking a device, on a code session (the side that opened it): sends
+/// this identity and its contacts to the new device. Mark yours linked
+/// afterwards (see [`contacts`]).
+pub async fn give_device(
+    session: &mut Session,
+    me: &contacts::Identity,
+    list: &[contacts::Contact],
+) -> Result<(), String> {
+    let fail = |e: session::Error| e.to_string();
+    offer_kind(session, What::Device, String::new()).await?;
+    let bundle = DeviceBundle {
+        secret: me.secret().iter().map(|b| format!("{b:02x}")).collect(),
+        contacts: list.to_vec(),
+    };
+    let json = serde_json::to_vec(&bundle).expect("json");
+    if json.len() > session::FRAME_MAX {
+        return Err("too many contacts to send in one go".into());
+    }
+    session.send(Kind::Data, &json).await.map_err(fail)?;
+    match session.recv().await.map_err(fail)? {
+        (Kind::Done, _) => Ok(()),
+        (k, _) => Err(format!("unexpected {k:?} from the other side")),
+    }
+}
+
+/// The new device's side of [`give_device`], once its offer is read: the
+/// identity (marked linked) and contacts.
+pub async fn take_device(
+    session: &mut Session,
+) -> Result<(contacts::Identity, Vec<contacts::Contact>), String> {
+    let fail = |e: session::Error| e.to_string();
+    let bad = || "a bad identity from the other side".to_string();
+    accept_chat(session).await?;
+    let bundle: DeviceBundle = match session.recv().await.map_err(fail)? {
+        (Kind::Data, json) => serde_json::from_slice(&json).map_err(|_| bad())?,
+        (k, _) => return Err(format!("unexpected {k:?} from the other side")),
+    };
+    if bundle.secret.len() != 64 || !bundle.secret.is_ascii() {
+        return Err(bad());
+    }
+    let mut secret = [0u8; 32];
+    for (i, b) in secret.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&bundle.secret[i * 2..i * 2 + 2], 16).map_err(|_| bad())?;
+    }
+    session.send(Kind::Done, &[]).await.map_err(fail)?;
+    Ok((
+        contacts::Identity::from_secret(secret, true),
+        bundle.contacts,
+    ))
+}
+
 impl Waiting {
     pub fn code(&self) -> &Code {
         &self.code

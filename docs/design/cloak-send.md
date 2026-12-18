@@ -86,6 +86,11 @@ private key the other saved; the lower key initiates.
   (half-close) and Reset. The sharer connects only to the address it chose.
   Up to 256 connections; a slow connection holds up the others (no per-stream
   flow control yet).
+- Devices: `cloak devices link` sends the identity secret and contacts over
+  a code session (offer `Device`); both sides save it marked `linked`. A
+  linked identity doesn't delete mailbox items on collecting them: it
+  remembers the relay item IDs it had (and skips downloading them again),
+  so every device gets each item once, and the relay expires them.
 - Resuming: offers of files carry `resume: true`. A receiver with an
   unfinished `.NAME.cloak-part` sends `{"from": n, "sha256": ...}` in its
   Accept; the sender hashes its own first n bytes and answers with a
