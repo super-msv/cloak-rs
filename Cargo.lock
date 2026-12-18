@@ -734,12 +734,15 @@ name = "cloak-cli"
 version = "0.7.0"
 dependencies = [
  "boringtun",
+ "clap",
  "cloak-curl",
  "cloak-reqwest",
  "cloak-send",
  "cloak-tunnel",
  "cloak-vpn",
  "rand 0.9.5",
+ "reqwest",
+ "serde_json",
  "smoltcp",
  "tokio",
 ]

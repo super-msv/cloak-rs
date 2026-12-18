@@ -108,7 +108,7 @@ fn status(dir: &Path) -> Result<(), String> {
 }
 
 /// The files the vault looks after (see `vault::seal_existing`).
-fn collect(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };

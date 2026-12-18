@@ -51,6 +51,7 @@ Techlore's chart and how to set each one up.
 - [Download](#download)
 - [Install with Cargo](#install-with-cargo)
 - [Setting up credentials](#setting-up-credentials)
+  - [cloak doctor: a leak test](#cloak-doctor-a-leak-test)
 - [cloak: one command](#cloak-one-command)
 - [cloak-curl](#cloak-curl)
 - [cloak-tunnel](#cloak-tunnel)
@@ -304,6 +305,48 @@ cloak-curl --list-endpoints | head        # provider, country, name, server
 cloak-curl https://ipinfo.io/json         # should show a VPN address
 ```
 
+### cloak doctor: a leak test
+
+```console
+$ cloak doctor
+ok    System VPN: running; connections no rule matches go to `vpn`
+ok    Kill switch: on, so nothing gets out around the VPN if it stops
+ok    Address through the VPN: sites see 203.0.113.45
+ok    DNS for cloak curl, run and socks: looked up by Example Hosting AB (Sweden) (these should be your VPN's)
+ok    System DNS: goes to the system VPN (10.89.0.1), which looks names up through the VPN
+ok    DNS for other programs: looked up by Example Hosting AB (Sweden) (these should be your VPN's)
+ok    IPv6: blocked; a test connection outside the tunnel didn't get out (no answer)
+ok    Settings: encrypted, with the key in your system's keychain
+ok    Settings: only you can read them
+ok    Versions: every cloak program found is 0.7.0, like this one
+```
+
+Each line is `ok`, `warn` or `fail`; the exit status is 1 if any check
+failed, and `--json` gives the same as JSON. It checks:
+
+- **Your address** as sites see it through the VPN (from api.ipify.org).
+  `--compare-direct` also fetches it directly, without the VPN, to make sure
+  they differ and to name your own internet provider; that is the only time
+  it reveals your real address to anyone.
+- **DNS**: a random name under bash.ws (a DNS leak echo, no account) is
+  looked up through the VPN, and the echo says which DNS servers asked for
+  it. They should be your VPN's; with `--compare-direct`, one from your own
+  provider is a fail. With the system VPN up, it also checks that the
+  system's DNS points at cloak, and repeats the test through the system's
+  own resolver (only when cloak-vpn would carry it into the VPN).
+- **IPv6**, with the system VPN up: whether cloak-vpn blocks it or has the
+  kill switch on, and one IPv6 connection outside the tunnel, which should
+  not get out.
+- **The system VPN**: running, not paused, its kill switch on.
+- **Your settings**: encrypted, the key in the keychain (not a file next to
+  them), nobody else able to read them.
+- **Versions**: other cloak programs on your PATH, and the running
+  cloak-vpn, should match this one.
+
+Parts of cloak that aren't installed or set up are skipped or reported as
+such. Like every cloak command, it fetches your VPN provider's public server
+list first.
+
 ## cloak: one command
 
 `cloak` puts every tool behind one command, so there's only one to remember:
@@ -315,6 +358,7 @@ cloak-curl https://ipinfo.io/json         # should show a VPN address
 | `cloak up`, `status`, `monitor`, `set --country ch`, `pause`, `block`, … | `cloak-vpn up`, … |
 | `cloak send`, `receive`, `chat`, `relay` | [end-to-end encrypted transfers and chat](#send-files-and-chat-end-to-end-encrypted) |
 | `cloak tunnel …`, `cloak vpn …` | the full `cloak-tunnel` / `cloak-vpn` command lines |
+| `cloak doctor` | [a leak test](#cloak-doctor-a-leak-test) |
 
 The rest of this README uses the individual names; `cloak` takes the same
 options.
