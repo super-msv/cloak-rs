@@ -285,6 +285,7 @@ fn what_name(w: &What) -> &'static str {
         What::Pair => "pair",
         What::Share => "share",
         What::Device => "device",
+        What::Group => "group",
     }
 }
 

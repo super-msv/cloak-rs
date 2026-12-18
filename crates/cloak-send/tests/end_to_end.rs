@@ -838,3 +838,125 @@ mod resume {
         assert_eq!(std::fs::read(dir.join("out.bin")).unwrap(), data);
     }
 }
+
+mod groups {
+    use super::*;
+    use cloak_send::contacts::{Contact, Contacts, Identity};
+    use cloak_send::group::{self, Change};
+
+    struct Person {
+        me: Identity,
+        dir: PathBuf,
+    }
+
+    fn person(name: &str) -> Person {
+        let dir = temp(&format!("group-{name}"));
+        Person {
+            me: Identity::load_or_create(&dir).unwrap(),
+            dir,
+        }
+    }
+
+    fn knows(a: &Person, name: &str, b: &Person) {
+        let mut list = Contacts::load(&a.dir).unwrap();
+        list.add(Contact {
+            name: name.into(),
+            key: *b.me.public(),
+        });
+        list.save().unwrap();
+    }
+
+    async fn sync(link: &Link, p: &Person) -> Vec<Change> {
+        group::sync(link, &p.dir, &p.me).await.unwrap()
+    }
+
+    async fn read(link: &Link, p: &Person) -> Vec<(String, String)> {
+        group::collect(link, &p.dir, &p.me, None, false)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.from, String::from_utf8(i.content).unwrap()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn members_introduced_by_whoever_adds_them() {
+        let (link, _) = relay().await;
+        let (alex, sam, jo) = (person("alex"), person("sam"), person("jo"));
+        // alex knows both; sam and jo only know alex.
+        knows(&alex, "sam", &sam);
+        knows(&alex, "jo", &jo);
+        knows(&sam, "alex", &alex);
+        knows(&jo, "alex", &alex);
+        let contacts = Contacts::load(&alex.dir).unwrap().list;
+        group::create(&link, &alex.dir, &alex.me, "team", &contacts)
+            .await
+            .unwrap();
+        assert_eq!(
+            sync(&link, &sam).await,
+            [Change::Joined("team".into(), "alex".into())]
+        );
+        assert_eq!(
+            sync(&link, &jo).await,
+            [Change::Joined("team".into(), "alex".into())]
+        );
+        for p in [&alex, &sam, &jo] {
+            sync(&link, p).await;
+        }
+        let team = group::Groups::load(&sam.dir)
+            .unwrap()
+            .get("@team")
+            .unwrap()
+            .clone();
+        group::post(&link, &sam.dir, &team, What::Message, "", b"hi all")
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&link, &jo).await,
+            [("sam (via alex)".to_string(), "hi all".to_string())]
+        );
+        assert_eq!(
+            read(&link, &alex).await,
+            [("sam".to_string(), "hi all".to_string())]
+        );
+        assert!(read(&link, &sam).await.is_empty(), "not your own back");
+        assert!(read(&link, &jo).await.is_empty(), "once");
+
+        // jo is removed: a new epoch, without jo.
+        group::change(&link, &alex.dir, &alex.me, "team", &[], &[*jo.me.public()])
+            .await
+            .unwrap();
+        assert_eq!(sync(&link, &sam).await, [Change::Members("team".into())]);
+        assert_eq!(sync(&link, &jo).await, [Change::Removed("team".into())]);
+        sync(&link, &alex).await;
+        let team = group::Groups::load(&sam.dir)
+            .unwrap()
+            .get("team")
+            .unwrap()
+            .clone();
+        assert_eq!(team.members().len(), 2);
+        group::post(&link, &sam.dir, &team, What::Message, "", b"just us")
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&link, &alex).await,
+            [("sam".to_string(), "just us".to_string())]
+        );
+        assert!(read(&link, &jo).await.is_empty());
+        assert!(group::Groups::load(&jo.dir).unwrap().get("team").is_none());
+    }
+
+    #[tokio::test]
+    async fn invites_only_from_contacts() {
+        let (link, _) = relay().await;
+        let (alex, sam) = (person("stranger"), person("target"));
+        // alex has sam's key, but sam never paired with alex.
+        knows(&alex, "sam", &sam);
+        let contacts = Contacts::load(&alex.dir).unwrap().list;
+        group::create(&link, &alex.dir, &alex.me, "spam", &contacts)
+            .await
+            .unwrap();
+        assert!(sync(&link, &sam).await.is_empty());
+        assert!(group::Groups::load(&sam.dir).unwrap().list.is_empty());
+    }
+}

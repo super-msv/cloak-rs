@@ -306,7 +306,11 @@ Starting a chat. The other person runs:
 <span class="p">$</span> cloak receive --from alex   <span class="c"># sam: http://localhost:3000</span></pre></div>
       <div class="panel c3" data-reveal="up" style="--d:.08s"><span class="tag">cloak receive --watch</span><h3>As it arrives</h3><p>Keep it running and messages and files show up the moment they land: the relay says so, nothing polls. <code>--notify</code> adds desktop notifications that say who, never what.</p>
 <pre class="snippet"><span class="p">$</span> cloak receive --watch --notify</pre></div>
-      <div class="panel c6" data-reveal="up"><span class="tag">cloak seal · cloak open</span><h3>Seal a file, send it any way</h3><p>For email, a USB stick or a shared folder: only the contacts you name (or whoever has the passphrase) can open it. Sealed files are standard <a href="https://age-encryption.org">age</a> files, so the age tool works with them too.</p>
+      <div class="panel c3" data-reveal="up"><span class="tag">cloak group</span><h3>Groups</h3><p>Messages, files and chat with several contacts at once, offline members included. Everyone signs what they send, and removing someone gives the group new keys.</p>
+<pre class="snippet"><span class="p">$</span> cloak group new team sam jo
+<span class="p">$</span> cloak msg @team <span class="s">"standup in 5"</span>
+<span class="p">$</span> cloak chat @team</pre></div>
+      <div class="panel c3" data-reveal="up" style="--d:.08s"><span class="tag">cloak seal · cloak open</span><h3>Seal a file, send it any way</h3><p>For email, a USB stick or a shared folder: only the contacts you name (or whoever has the passphrase) can open it. Sealed files are standard <a href="https://age-encryption.org">age</a> files, so the age tool works with them too.</p>
 <pre class="snippet"><span class="p">$</span> cloak seal taxes.pdf --to sam    <span class="c"># taxes.pdf.age</span>
 <span class="p">$</span> cloak open taxes.pdf.age         <span class="c"># sam</span></pre></div>
       <div class="panel c4" data-reveal="up"><span class="tag">pip install cloak-requests</span><h3>Python</h3><p>The same in a few lines. Chat messages arrive as bytes.</p>

@@ -30,6 +30,8 @@ pub enum What {
     Share,
     /// Linking another device to this identity.
     Device,
+    /// A group's state and a member's key, left in a mailbox.
+    Group,
 }
 
 /// The sender's first message.
@@ -330,6 +332,7 @@ impl Target {
             (What::Pair, _) => return Err("that's for pairing: use `cloak pair`".into()),
             (What::Message, _) => return Err("that's a message, not a file".into()),
             (What::Share, _) => return Err("that's a shared port, not a file".into()),
+            (What::Group, _) => return Err("that's a group update, not a file".into()),
             (What::Device, _) => {
                 return Err("that's for linking a device: use `cloak devices link`".into());
             }

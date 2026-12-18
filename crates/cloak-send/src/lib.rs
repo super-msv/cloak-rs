@@ -29,6 +29,7 @@
 pub mod chat;
 pub mod code;
 pub mod contacts;
+pub mod group;
 pub mod mailbox;
 pub mod net;
 pub mod relay;

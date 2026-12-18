@@ -42,11 +42,11 @@ const OVERHEAD: u64 = 64 * 1024;
 /// Largest content an item can carry.
 pub const CONTENT_MAX: u64 = relay::ITEM_MAX - OVERHEAD - (relay::ITEM_MAX / FRAME_MAX as u64) * 17;
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -80,6 +80,8 @@ pub struct Header {
 pub enum Content<'a> {
     Source(&'a Source),
     Message(&'a str),
+    /// A group's state and the sender's key for it (see [`crate::group`]).
+    Group(&'a [u8]),
 }
 
 /// A connection to a mailbox.
@@ -209,6 +211,15 @@ pub async fn leave(
                 },
                 Box::pin(std::io::Cursor::new(text.as_bytes().to_vec())),
             ),
+            Content::Group(data) => (
+                Offer {
+                    what: What::Group,
+                    name: String::new(),
+                    size: Some(data.len() as u64),
+                    resume: false,
+                },
+                Box::pin(std::io::Cursor::new(data.to_vec())),
+            ),
         };
     if offer.size.is_some_and(|s| s > CONTENT_MAX) {
         return Err(too_big());
@@ -280,6 +291,54 @@ pub async fn leave(
     Ok(())
 }
 
+/// A group mailbox, by its ID: items of raw chunks that every member
+/// reads (nobody deletes them; the relay expires them).
+pub(crate) struct RawBox(Mailbox);
+
+impl RawBox {
+    pub(crate) async fn open(link: &Link, id: &str) -> Result<RawBox, String> {
+        Ok(RawBox(Mailbox::open(link, id).await?))
+    }
+
+    /// Leaves an item made of `chunks`; its ID.
+    pub(crate) async fn put(&mut self, chunks: &[Vec<u8>]) -> Result<String, String> {
+        let item: [u8; 16] = rand::random();
+        let item_hex = hex(&item);
+        self.0.call("put", &item_hex).await?;
+        for c in chunks {
+            self.0.chunk(&item, c).await?;
+        }
+        self.0.call("end", &item_hex).await?;
+        Ok(item_hex)
+    }
+
+    /// The complete items' IDs, oldest first.
+    pub(crate) async fn list(&mut self) -> Result<Vec<String>, String> {
+        Ok(self
+            .0
+            .call("list", "")
+            .await?
+            .items
+            .into_iter()
+            .map(|i| i.id)
+            .collect())
+    }
+
+    /// An item's chunks.
+    pub(crate) async fn get(&mut self, item: &str) -> Result<Vec<Vec<u8>>, String> {
+        self.0.command("get", item).await?;
+        let mut chunks = Vec::new();
+        while let Some(c) = self.0.next_chunk().await? {
+            chunks.push(c);
+        }
+        Ok(chunks)
+    }
+
+    pub(crate) async fn close(self) {
+        self.0.close().await;
+    }
+}
+
 /// Told by the relay when `from` leaves something new. Open it before
 /// collecting, then wait with [`changed`](Watcher::changed): nothing that
 /// arrives in between is missed. Idle, it costs the relay nothing.
@@ -304,8 +363,12 @@ pub struct Watcher {
 
 impl Watcher {
     pub async fn open(link: &Link, me: &Identity, from: &Contact) -> Result<Watcher, String> {
-        let id = mailbox_id(me, &from.key, &from.key, me.public());
-        let ws = net::watch_mailbox(&link.relay, &link.route, &id)
+        Watcher::open_id(link, &mailbox_id(me, &from.key, &from.key, me.public())).await
+    }
+
+    /// Watches the mailbox with this ID (a group's).
+    pub(crate) async fn open_id(link: &Link, id: &str) -> Result<Watcher, String> {
+        let ws = net::watch_mailbox(&link.relay, &link.route, id)
             .await
             .map_err(|e| e.to_string())?;
         Ok(Watcher { ws: Some(ws) })
@@ -369,13 +432,13 @@ pub struct Collected {
 }
 
 /// The item IDs this side has already collected, kept in `seen.json`.
-struct Seen {
+pub(crate) struct Seen {
     path: std::path::PathBuf,
     ids: HashMap<String, u64>,
 }
 
 impl Seen {
-    fn load(dir: &Path) -> Seen {
+    pub(crate) fn load(dir: &Path) -> Seen {
         let path = dir.join("seen.json");
         let ids = std::fs::read_to_string(&path)
             .ok()
@@ -384,7 +447,11 @@ impl Seen {
         Seen { path, ids }
     }
 
-    fn add(&mut self, id: &str) -> Result<(), String> {
+    pub(crate) fn has(&self, id: &str) -> bool {
+        self.ids.contains_key(id)
+    }
+
+    pub(crate) fn add(&mut self, id: &str) -> Result<(), String> {
         let limit = now().saturating_sub(relay::KEEP.as_secs() + 86_400);
         self.ids.retain(|_, &mut at| at > limit);
         self.ids.insert(id.to_string(), now());

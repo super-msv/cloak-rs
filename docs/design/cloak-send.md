@@ -91,6 +91,26 @@ private key the other saved; the lower key initiates.
   linked identity doesn't delete mailbox items on collecting them: it
   remembers the relay item IDs it had (and skips downloading them again),
   so every device gets each item once, and the relay expires them.
+- Groups (`group.rs`), up to 50 members. Each membership change is a new
+  epoch with a random 32-byte secret; the group mailbox ID is
+  SHA-256("cloak-send group mailbox" ‖ group id ‖ secret). The state
+  (`{group, name, epoch, secret, members, sender}`) goes to every member as
+  a `Group` item in the one-to-one mailboxes, with the sender's per-epoch
+  keys: an XChaCha20-Poly1305 key and an Ed25519 verifying key. Each member
+  answers with its own keys. Group items are frames `nonce | signature |
+  ciphertext`, the AAD binding group id, epoch, item id (from frame 1),
+  frame index and a last flag; the signature covers AAD, nonce and
+  ciphertext, so members can't forge each other. The first frame is the
+  header (id, time, offer). Readers find the sender by which key opens
+  frame 0; items are never deleted by members (each device remembers what
+  it read), the relay expires them.
+- Group membership is introduced, not verified: members are listed with
+  who added them. A new group is accepted only from a contact (or your own
+  linked device), changes only from a current member. Concurrent changes
+  resolve to the higher (epoch, secret). Removed members get a notice with
+  no secret; a member who leaves sends a leave notice and every remaining
+  member starts a new epoch on its own (the higher one wins). Older epochs
+  are read for 8 days after they end.
 - Resuming: offers of files carry `resume: true`. A receiver with an
   unfinished `.NAME.cloak-part` sends `{"from": n, "sha256": ...}` in its
   Accept; the sender hashes its own first n bytes and answers with a

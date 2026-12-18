@@ -1,6 +1,6 @@
 //! `cloak send`, `cloak receive`, `cloak chat` and `cloak relay`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -107,6 +107,17 @@ enum Command {
         #[command(flatten)]
         link: LinkArgs,
     },
+    /// Groups: messages, files and chat with several contacts at once
+    #[command(
+        after_help = "Then: `cloak msg @team TEXT`, `cloak send FILE --to @team`, \
+        `cloak chat @team`; what members send shows up in `cloak receive`. You add your \
+        own contacts; members someone else added show as \"NAME (via WHO)\" until you \
+        pair with them yourself. Removing someone gives the group new keys."
+    )]
+    Group {
+        #[command(subcommand)]
+        action: Option<GroupAction>,
+    },
     /// Use the same identity and contacts on more than one device
     #[command(after_help = "On the device you've been using: `cloak devices link` \
         prints a code. On the new one: `cloak devices link CODE`. Your contacts then \
@@ -189,6 +200,43 @@ enum Command {
         #[arg(long, value_name = "MB", default_value_t = 1024)]
         storage: u64,
     },
+}
+
+#[derive(Subcommand)]
+enum GroupAction {
+    /// Start a group with some of your contacts
+    New {
+        name: String,
+        /// Contacts to add.
+        #[arg(required = true)]
+        members: Vec<String>,
+        #[command(flatten)]
+        link: LinkArgs,
+    },
+    /// Add contacts to a group
+    Add {
+        group: String,
+        #[arg(required = true)]
+        members: Vec<String>,
+        #[command(flatten)]
+        link: LinkArgs,
+    },
+    /// Remove members from a group (they can't read what comes after)
+    Remove {
+        group: String,
+        #[arg(required = true)]
+        members: Vec<String>,
+        #[command(flatten)]
+        link: LinkArgs,
+    },
+    /// Leave a group
+    Leave {
+        group: String,
+        #[command(flatten)]
+        link: LinkArgs,
+    },
+    /// Who's in a group
+    Show { group: String },
 }
 
 #[derive(Subcommand)]
@@ -357,15 +405,15 @@ async fn run(command: Command) -> Result<(), String> {
             ..
         } if code.is_empty() => {
             let me = me()?;
-            let list = Contacts::load(&store()?).map_err(|e| e.to_string())?;
-            if list.list.is_empty() {
+            let people = crate::group::people(&store()?, &me)?;
+            if people.is_empty() {
                 return Err(
                     "give the code the sender gave you (or pair with someone: `cloak pair`)".into(),
                 );
             }
             let link = link.link().await?;
             let mut got = 0;
-            for them in &list.list {
+            for them in &people {
                 got += collect(
                     &link,
                     &me,
@@ -374,6 +422,19 @@ async fn run(command: Command) -> Result<(), String> {
                 )
                 .await?;
             }
+            // People introduced by a group just now, and the groups.
+            for them in crate::group::people(&store()?, &me)? {
+                if !people.iter().any(|p| p.key == them.key) {
+                    got += collect(
+                        &link,
+                        &me,
+                        &them,
+                        &mut Collect::files(output.as_deref(), yes),
+                    )
+                    .await?;
+                }
+            }
+            got += collect_groups(&link, &me, None, output.as_deref(), yes, false).await?;
             if got == 0 {
                 eprintln!(
                     "Nothing waiting for you. (To receive with a code: `cloak receive CODE`.)"
@@ -394,6 +455,17 @@ async fn run(command: Command) -> Result<(), String> {
             };
             if text.is_empty() {
                 return Err("an empty message".into());
+            }
+            if let Some(g) = name.strip_prefix('@') {
+                let link = link.link().await?;
+                let group = group_named(g)?;
+                crate::group::post(&link, &store()?, &group, What::Message, "", text.as_bytes())
+                    .await?;
+                eprintln!(
+                    "Sent to @{}, end to end encrypted: members who are offline get it later.",
+                    group.name
+                );
+                return Ok(());
             }
             let (me, them) = (me()?, contact(&name)?);
             let link = link.link().await?;
@@ -417,6 +489,7 @@ async fn run(command: Command) -> Result<(), String> {
             match Code::parse(&arg) {
                 Ok(_) => receive(&arg, None, true, None, &link).await,
                 Err(e) if code.len() > 1 || arg.starts_with(|c: char| c.is_ascii_digit()) => Err(e),
+                Err(_) if arg.starts_with('@') => group_chat(&arg[1..], &link).await,
                 Err(_) => contact_chat(&arg, &link).await,
             }
         }
@@ -428,6 +501,7 @@ async fn run(command: Command) -> Result<(), String> {
             output,
         } => seal(&file, &to, passphrase, output),
         Command::Open { file, output } => open_sealed(&file, output),
+        Command::Group { action } => group_command(action).await,
         Command::Devices { action: None } => {
             let me = me()?;
             if me.linked() {
@@ -528,6 +602,29 @@ fn end_progress() {
 async fn send(path: &str, to: Option<&str>, wait: bool, args: &LinkArgs) -> Result<(), String> {
     let source = Source::from_arg(path).map_err(|e| e.to_string())?;
     let offer = source.offer().map_err(|e| e.to_string())?;
+    if let Some(g) = to.and_then(|t| t.strip_prefix('@')) {
+        let group = group_named(g)?;
+        let data = match &source {
+            Source::File(p) => std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?,
+            Source::Stdin => {
+                let mut d = Vec::new();
+                io::Read::read_to_end(&mut io::stdin(), &mut d).map_err(|e| e.to_string())?;
+                d
+            }
+            Source::Bytes { data, .. } => data.to_vec(),
+            Source::Folder(_) => {
+                return Err("a folder can't go to a group yet: zip it, or send it to each".into());
+            }
+        };
+        let link = args.link().await?;
+        crate::group::post(&link, &store()?, &group, What::File, &offer.name, &data).await?;
+        eprintln!(
+            "Sent {} to @{}, end to end encrypted: members who are offline get it later.",
+            describe(&offer),
+            group.name
+        );
+        return Ok(());
+    }
     let mut session = match to {
         Some(name) if !wait => {
             let (me, them) = (me()?, contact(name)?);
@@ -1219,6 +1316,9 @@ async fn collect(
     let mut left = 0;
     let mut choose = |h: &mailbox::Header| -> Result<Choice, String> {
         let offer = &h.offer;
+        if offer.what == What::Group {
+            return Ok(Choice::Memory(1 << 20));
+        }
         if offer.what == What::Message {
             return Ok(Choice::Memory(mailbox::CONTENT_MAX));
         }
@@ -1263,6 +1363,13 @@ async fn collect(
     let result = mailbox::collect(link, me, them, &store()?, &mut choose, &mut progress).await;
     end_progress();
     let collected = result?;
+    let (changes, collected) = crate::group::take(link, &store()?, me, &them.key, collected).await;
+    for c in &changes {
+        eprintln!("{}.", crate::chat_ui::change_text(c));
+        if notify {
+            desktop_notification(&crate::chat_ui::change_text(c));
+        }
+    }
     for c in &collected {
         if notify && c.data.is_some() {
             desktop_notification(&format!("A message from {}", them.name));
@@ -1288,10 +1395,214 @@ async fn collect(
             them.name, them.name
         );
     }
-    Ok(collected.len())
+    Ok(collected.len() + changes.len())
 }
 
-/// `cloak receive --watch`: shows what contacts leave as it arrives.
+/// Shows (and saves the files of) what's new in your groups, or one.
+async fn collect_groups(
+    link: &Link,
+    me: &Identity,
+    only: Option<&str>,
+    output: Option<&std::path::Path>,
+    yes: bool,
+    notify: bool,
+) -> Result<usize, String> {
+    let posts = crate::group::collect(link, &store()?, me, only, false).await?;
+    for p in &posts {
+        let when = ago(p.header.at);
+        if p.header.offer.what == What::Message {
+            println!(
+                "{} in @{} ({when}): {}",
+                p.from,
+                p.group,
+                transfer::clean(&String::from_utf8_lossy(&p.content))
+            );
+            if notify {
+                desktop_notification(&format!("A message in @{} from {}", p.group, p.from));
+            }
+            continue;
+        }
+        if notify {
+            desktop_notification(&format!("{} sent a file to @{}", p.from, p.group));
+        }
+        let what = describe(&p.header.offer);
+        let save = yes
+            || (io::stdin().is_terminal()
+                && confirm(&format!(
+                    "{} sent {what} to @{} {when}. Save it?",
+                    p.from, p.group
+                ))?);
+        if !save {
+            eprintln!(
+                "{} sent {what} to @{} {when}: not saved (--yes saves group files as they come).",
+                p.from, p.group
+            );
+            continue;
+        }
+        let path = match Target::for_offer(&p.header.offer, output)? {
+            Target::File(path) => path,
+            Target::Stdout => {
+                io::stdout()
+                    .write_all(&p.content)
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
+            Target::Folder(_) => continue,
+        };
+        std::fs::write(&path, &p.content).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!("Saved {} from {} in @{}.", path.display(), p.from, p.group);
+    }
+    Ok(posts.len())
+}
+
+fn group_named(name: &str) -> Result<crate::group::Group, String> {
+    crate::group::Groups::load(&store()?)?
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("no group called {name} (see `cloak group`)"))
+}
+
+/// `cloak group ...`.
+async fn group_command(action: Option<GroupAction>) -> Result<(), String> {
+    use crate::group;
+    let dir = store()?;
+    let me = me()?;
+    let keys = |names: &[String]| -> Result<Vec<Contact>, String> {
+        names.iter().map(|n| contact(n)).collect()
+    };
+    match action {
+        None => {
+            let groups = group::Groups::load(&dir)?;
+            if groups.list.is_empty() {
+                eprintln!("No groups yet: `cloak group new NAME CONTACT...`.");
+            }
+            for g in &groups.list {
+                println!("@{}  ({} members)", g.name, g.members().len());
+            }
+            Ok(())
+        }
+        Some(GroupAction::Show { group: name }) => {
+            let g = group_named(&name)?;
+            let contacts = Contacts::load(&dir).map_err(|e| e.to_string())?;
+            println!("@{}", g.name);
+            for m in g.members() {
+                let tick = if group::verified(m, &contacts, &me) {
+                    ""
+                } else {
+                    "   (not paired with you: compare safety numbers to be sure)"
+                };
+                println!("  {}{tick}", group::describe(m, &contacts, &me));
+            }
+            Ok(())
+        }
+        Some(GroupAction::New {
+            name,
+            members,
+            link: args,
+        }) => {
+            let members = keys(&members)?;
+            let link = args.link().await?;
+            let g = group::create(&link, &dir, &me, &name, &members).await?;
+            eprintln!(
+                "Started @{} with {}. They see it at their next `cloak receive` (or as it happens, \
+                 with --watch). Now: `cloak chat @{}`.",
+                g.name,
+                members
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                g.name
+            );
+            Ok(())
+        }
+        Some(GroupAction::Add {
+            group: name,
+            members,
+            link: args,
+        }) => {
+            let add = keys(&members)?;
+            let link = args.link().await?;
+            let g = group::change(&link, &dir, &me, &name, &add, &[]).await?;
+            eprintln!("Added to @{}: now {} members.", g.name, g.members().len());
+            Ok(())
+        }
+        Some(GroupAction::Remove {
+            group: name,
+            members,
+            link: args,
+        }) => {
+            let g = group_named(&name)?;
+            let contacts = Contacts::load(&dir).map_err(|e| e.to_string())?;
+            let mut remove = Vec::new();
+            for n in &members {
+                let n = n.trim_start_matches('@');
+                let m = g
+                    .members()
+                    .iter()
+                    .find(|m| {
+                        &m.key != me.public()
+                            && (group::describe(m, &contacts, &me).eq_ignore_ascii_case(n)
+                                || m.name.eq_ignore_ascii_case(n))
+                    })
+                    .ok_or_else(|| format!("no member {n} in @{}", g.name))?;
+                remove.push(m.key);
+            }
+            let link = args.link().await?;
+            let g = group::change(&link, &dir, &me, &name, &[], &remove).await?;
+            eprintln!(
+                "Removed from @{}: the group has new keys, so they can't read what comes next.",
+                g.name
+            );
+            Ok(())
+        }
+        Some(GroupAction::Leave {
+            group: name,
+            link: args,
+        }) => {
+            let link = args.link().await?;
+            group::leave(&link, &dir, &me, &name).await?;
+            eprintln!("You left @{}.", name.trim_start_matches('@'));
+            Ok(())
+        }
+    }
+}
+
+/// `cloak chat @group`.
+async fn group_chat(name: &str, args: &LinkArgs) -> Result<(), String> {
+    let dir = store()?;
+    let me = me()?;
+    let link = args.link().await?;
+    let _ = crate::group::sync(&link, &dir, &me).await;
+    let group = group_named(name)?;
+    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        return Err("a group chat needs a terminal: `cloak msg @group TEXT` sends one".into());
+    }
+    let contacts = Contacts::load(&dir).map_err(|e| e.to_string())?;
+    let names: Vec<String> = group
+        .members()
+        .iter()
+        .map(|m| crate::group::describe(m, &contacts, &me))
+        .collect();
+    let note = format!(
+        "{} members · offline members get it later (kept up to 7 days)",
+        names.len()
+    );
+    crate::chat_ui::run_group(
+        crate::chat_ui::GroupChat {
+            link: &link,
+            me: &me,
+            dir: &dir,
+            name: group.name.clone(),
+            name_w: names.iter().map(|n| n.chars().count()).max().unwrap_or(3),
+        },
+        &note,
+    )
+    .await
+}
+
+/// `cloak receive --watch`: shows what contacts and groups leave as it
+/// arrives.
 async fn receive_watch(
     from: Option<String>,
     output: Option<PathBuf>,
@@ -1300,41 +1611,80 @@ async fn receive_watch(
     args: &LinkArgs,
 ) -> Result<(), String> {
     let me = me()?;
-    let contacts = match &from {
-        Some(name) => vec![contact(name)?],
-        None => Contacts::load(&store()?).map_err(|e| e.to_string())?.list,
+    let dir = store()?;
+    let fixed = match &from {
+        Some(name) => Some(vec![contact(name)?]),
+        None => None,
     };
-    if contacts.is_empty() {
+    let everyone = || -> Result<Vec<Contact>, String> {
+        match &fixed {
+            Some(list) => Ok(list.clone()),
+            None => crate::group::people(&dir, &me),
+        }
+    };
+    let first = everyone()?;
+    let groups = crate::group::Groups::load(&dir)?;
+    if first.is_empty() && groups.list.is_empty() {
         return Err("no contacts to watch: pair with someone first (`cloak pair`)".into());
     }
     let link = args.link().await?;
-    let names: Vec<&str> = contacts.iter().map(|c| c.name.as_str()).collect();
+    let mut names: Vec<String> = first.iter().map(|c| c.name.clone()).collect();
+    if fixed.is_none() {
+        names.extend(groups.list.iter().map(|g| format!("@{}", g.name)));
+    }
     eprintln!(
         "Watching for messages and files from {} (Ctrl-C to stop)...",
         names.join(", ")
     );
     let mut asked = HashSet::new();
     let mut unreachable = false;
-    let mut watchers: Vec<Option<mailbox::Watcher>> = contacts.iter().map(|_| None).collect();
+    // By what they watch: a contact's key, or a group mailbox.
+    let mut watchers: HashMap<String, mailbox::Watcher> = HashMap::new();
     loop {
         let mut failed = false;
+        let report = |e: String, failed: &mut bool| {
+            if !unreachable && !*failed {
+                eprintln!("({e}: trying again)");
+            }
+            *failed = true;
+        };
+        let people = everyone()?;
+        let groups = if fixed.is_none() {
+            crate::group::Groups::load(&dir)?.list
+        } else {
+            Vec::new()
+        };
+        let mut wanted: Vec<String> = Vec::new();
         // Opened before collecting: nothing left meanwhile is missed.
-        for (watcher, them) in watchers.iter_mut().zip(&contacts) {
-            if watcher.as_ref().is_some_and(|w| w.is_open()) {
+        for them in &people {
+            let key = format!("contact:{}", mailbox::hex(&them.key));
+            wanted.push(key.clone());
+            if watchers.get(&key).is_some_and(|w| w.is_open()) {
                 continue;
             }
-            *watcher = match mailbox::Watcher::open(&link, &me, them).await {
-                Ok(w) => Some(w),
-                Err(e) => {
-                    if !unreachable && !failed {
-                        eprintln!("({e}: trying again)");
-                    }
-                    failed = true;
-                    None
+            match mailbox::Watcher::open(&link, &me, them).await {
+                Ok(w) => {
+                    watchers.insert(key, w);
                 }
-            };
+                Err(e) => report(e, &mut failed),
+            }
         }
-        for them in &contacts {
+        for g in &groups {
+            let id = g.mailbox_id();
+            let key = format!("group:{id}");
+            wanted.push(key.clone());
+            if watchers.get(&key).is_some_and(|w| w.is_open()) {
+                continue;
+            }
+            match mailbox::Watcher::open_id(&link, &id).await {
+                Ok(w) => {
+                    watchers.insert(key, w);
+                }
+                Err(e) => report(e, &mut failed),
+            }
+        }
+        watchers.retain(|k, _| wanted.contains(k));
+        for them in &people {
             let mut how = Collect {
                 output: output.as_deref(),
                 yes,
@@ -1342,17 +1692,18 @@ async fn receive_watch(
                 watching: Some((&mut asked, notify)),
             };
             if let Err(e) = collect(&link, &me, them, &mut how).await {
-                if !unreachable && !failed {
-                    eprintln!("({e}: trying again)");
-                }
-                failed = true;
+                report(e, &mut failed);
             }
+        }
+        if fixed.is_none()
+            && let Err(e) = collect_groups(&link, &me, None, output.as_deref(), yes, notify).await
+        {
+            report(e, &mut failed);
         }
         unreachable = failed;
         // Until the relay says something arrived for any of them.
         let open: Vec<_> = watchers
-            .iter_mut()
-            .flatten()
+            .values_mut()
             .map(|w| Box::pin(w.changed(mailbox::RECHECK)))
             .collect();
         if failed || open.is_empty() {

@@ -737,6 +737,27 @@ left while you're away go to every linked device: they stay on the relay
 until they expire (7 days) instead of until collected, and each device shows
 each one once. Live sends and chats reach whichever device answers first.
 
+**Groups.** Messages, files and chat with several contacts at once:
+
+```console
+$ cloak group new team sam jo        # your contacts
+$ cloak msg @team "standup in 5"
+$ cloak send notes.pdf --to @team
+$ cloak chat @team                   # live, and members who are offline get it later
+$ cloak receive                      # jo: alex added you to @team, then what's new
+```
+
+You add your own contacts. Members someone else added show as "sam (via
+alex)" until you pair with them yourself: you have their key from alex, so
+`cloak group show team` marks them until you've compared safety numbers.
+Each member signs what they send, so nobody in the group can pose as
+another. `cloak group remove team jo` gives the group new keys: jo can't
+read what comes next. `cloak group add`, `cloak group leave` and `cloak
+group` (your groups) do what they say. A group invite is taken only from
+one of your contacts. Group items stay on the relay for every member until
+they expire (7 days), up to 32 MB each, and like all mailboxes a full relay
+drops the oldest.
+
 **Sharing a port.** `cloak share 3000` shows someone your dev server (or
 SSH, or anything on TCP) without opening it to the internet:
 

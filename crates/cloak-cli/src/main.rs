@@ -32,6 +32,8 @@ End to end encrypted, with a short code or a contact
   seal FILE --to NAME  Encrypt a file for contacts (or --passphrase), to send
                        any way; `cloak open FILE.age` opens it
   contacts             Who you've paired with
+  group new NAME ...   A group of contacts; then `msg @NAME`, `chat @NAME`,
+                       `send FILE --to @NAME`
   devices link [CODE]  Use the same identity on another device too
   relay                Run your own relay for these
 
@@ -127,7 +129,7 @@ fn main() -> ExitCode {
         "run" | "socks" | "connect" => cloak_tunnel::main_from(rest(1, "cloak"), &["tunnel"]),
         "vpn" => cloak_vpn::main_from(rest(2, "cloak vpn"), &["vpn"]),
         "send" | "receive" | "chat" | "pair" | "message" | "msg" | "share" | "seal" | "open"
-        | "devices" | "contacts" | "relay" => cloak_send::main_from(rest(1, "cloak")),
+        | "group" | "devices" | "contacts" | "relay" => cloak_send::main_from(rest(1, "cloak")),
         c if VPN.contains(&c) => cloak_vpn::main_from(rest(1, "cloak"), &["vpn"]),
         "-V" | "--version" | "version" => {
             // Release builds say which channel they're from.

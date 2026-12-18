@@ -164,7 +164,7 @@ pub struct Contact {
     pub key: PublicKey,
 }
 
-mod hex_key {
+pub(crate) mod hex_key {
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(key: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
