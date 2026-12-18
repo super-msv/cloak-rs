@@ -355,7 +355,7 @@ pub(crate) async fn changed(watcher: &mut Option<Watcher>, limit: std::time::Dur
 }
 
 /// How long to wait on a watcher before checking anyway.
-pub(crate) const RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
+pub const RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub struct Watcher {
     ws: Option<Ws>,
@@ -367,7 +367,7 @@ impl Watcher {
     }
 
     /// Watches the mailbox with this ID (a group's).
-    pub(crate) async fn open_id(link: &Link, id: &str) -> Result<Watcher, String> {
+    pub async fn open_id(link: &Link, id: &str) -> Result<Watcher, String> {
         let ws = net::watch_mailbox(&link.relay, &link.route, id)
             .await
             .map_err(|e| e.to_string())?;

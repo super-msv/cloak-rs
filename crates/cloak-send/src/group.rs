@@ -841,6 +841,8 @@ pub async fn post(
 pub struct Posted {
     /// The group's name.
     pub group: String,
+    /// The group's ID.
+    pub group_id: String,
     /// Who sent it (as you know them), and their key.
     pub from: String,
     pub from_key: PublicKey,
@@ -892,6 +894,7 @@ pub async fn collect(
                             .unwrap_or_else(|| "a former member".into());
                         out.push(Posted {
                             group: g.name.clone(),
+                            group_id: g.id.clone(),
                             from,
                             from_key: key,
                             header,

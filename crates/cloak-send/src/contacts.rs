@@ -39,7 +39,8 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
 }
 
 /// Writes a file only the user can read.
-pub(crate) fn write_private(path: &Path, text: &str) -> io::Result<()> {
+/// Writes a file only this user can read.
+pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -120,6 +121,11 @@ impl Identity {
 
     pub fn public(&self) -> &PublicKey {
         &self.public
+    }
+
+    /// The same identity, marked as used on more than one device.
+    pub fn as_linked(&self) -> Identity {
+        Identity::from_secret(self.secret, true)
     }
 
     pub(crate) fn secret(&self) -> &[u8; 32] {

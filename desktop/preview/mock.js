@@ -1,0 +1,85 @@
+// A stand-in for the Tauri bridge, with sample people and messages, so the
+// interface can be opened in a browser: preview/index.html#SCENE (see
+// scene.js). Not part of the app.
+"use strict";
+
+(() => {
+  const now = Math.floor(Date.now() / 1000);
+  const key = (n) => n.repeat(64).slice(0, 64);
+  const handlers = {};
+  let nextJob = 100;
+  const id = () => Math.random().toString(16).slice(2);
+  const msg = (o) => ({ id: id(), state: "", file: null, text: "", kind: "text", mine: false, from: "", ...o });
+
+  const sam = key("a1"), jo = key("b7"), rin = key("c3"), mo = key("d9");
+  const history = {
+    ["c:" + sam]: [
+      msg({ at: now - 86400 * 2, from: "sam", text: "did the build go through?" }),
+      msg({ at: now - 86400 * 2 + 40, mine: true, from: "you", text: "yes, all green. sending you the logs", state: "sent" }),
+      msg({ at: now - 86400 * 2 + 70, mine: true, from: "you", kind: "file", state: "sent", file: { name: "build-2025-12-16.log", size: 482113, path: "/tmp/build.log", folder: false } }),
+      msg({ at: now - 3600 * 3, from: "sam", text: "Thanks. One more thing: can you look at the staging config before Thursday? The relay timeout looks too short to me." }),
+      msg({ at: now - 3600 * 3 + 20, from: "sam", text: "no rush" }),
+      msg({ at: now - 600, mine: true, from: "you", text: "on it now", state: "sent" }),
+      msg({ at: now - 540, from: "sam", kind: "file", file: { name: "staging.toml", size: 2310, path: "/tmp/staging.toml", folder: false } }),
+      msg({ at: now - 60, mine: true, from: "you", kind: "file", state: "sending", progress: 9_400_000, file: { name: "screen-recording.mp4", size: 24_800_000, path: "/tmp/rec.mp4", folder: false } }),
+    ],
+    ["c:" + jo]: [
+      msg({ at: now - 86400 * 9, from: "jo", text: "here's the photo set" }),
+    ],
+    "g:team": [
+      msg({ at: now - 7200, kind: "system", text: "you started the group with sam, jo" }),
+      msg({ at: now - 7000, from: "sam", text: "hi all 👋" }),
+      msg({ at: now - 6900, from: "rin (via sam)", text: "hey! sam added me, nice to meet you both" }),
+      msg({ at: now - 6800, mine: true, from: "you", text: "welcome rin. standup at 10 tomorrow?", state: "sent" }),
+      msg({ at: now - 6700, from: "jo", text: "works for me" }),
+      msg({ at: now - 6650, from: "jo", text: "I'll bring the draft" }),
+      msg({ at: now - 300, from: "rin (via sam)", kind: "file", file: { name: "roadmap-q1.pdf", size: 1_840_000, path: "/tmp/roadmap.pdf", folder: false } }),
+    ],
+  };
+  const convs = () => [
+    { id: "c:" + sam, kind: "contact", name: "sam", key: sam, safety: "41907 22815 63047 90126", unread: 0 },
+    { id: "c:" + jo, kind: "contact", name: "jo", key: jo, safety: "12093 88412 50277 31908", unread: 0 },
+    { id: "c:" + mo, kind: "contact", name: "mo", key: mo, safety: "77120 04519 38862 11407", unread: 0 },
+    {
+      id: "g:team", kind: "group", name: "team", unread: 2, members: [
+        { name: "you", key: key("ee"), verified: true, me: true },
+        { name: "sam", key: sam, verified: true, me: false },
+        { name: "jo", key: jo, verified: true, me: false },
+        { name: "rin (via sam)", key: rin, verified: false, me: false },
+      ],
+    },
+  ].map((c) => ({ ...c, last: (history[c.id] || []).slice(-1)[0] || null }));
+
+  const settings = { relay: "wss://relay.cloak-rs.com", vpn: true, notify: true, history: true, downloads: null };
+  const emit = (name, payload) => (handlers[name] || []).forEach((f) => f({ payload }));
+  window.MOCK = { emit, history, sam, jo, rin, key, nextJob: () => nextJob };
+
+  const answers = {
+    overview: () => ({
+      me: { key: key("ee"), age: "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq", linked: false },
+      convs: convs(), settings, status: { route: "vpn", note: "", vpn_ready: true },
+      downloads: "/home/you/Downloads", version: "0.6.0",
+    }),
+    history: ({ conv }) => history[conv] || [],
+    code_open: () => ({ id: nextJob++, code: "7-otter-tulip" }),
+    code_join: () => ({ id: nextJob++, what: window.MOCK_OFFER || "file", name: "plans-final.pdf", size: 2_412_000 }),
+    share_to: () => nextJob++,
+    share_visit: () => nextJob++,
+    group_new: () => "g:team",
+    seal: ({ paths }) => paths.map((p) => p + ".age"),
+    unseal: () => { throw "passphrase"; },
+  };
+
+  window.__TAURI__ = {
+    core: {
+      invoke: async (cmd, args) => {
+        const f = answers[cmd];
+        if (!f) return null;
+        return f(args || {});
+      },
+    },
+    event: { listen: async (name, fn) => { (handlers[name] = handlers[name] || []).push(fn); return () => {}; } },
+    dialog: { open: async (o) => (o && o.directory ? "/home/you/Downloads" : o && o.multiple ? ["/home/you/taxes-2025.pdf", "/home/you/receipts.zip"] : "/home/you/plans-final.pdf") },
+    webview: { getCurrentWebview: () => ({ onDragDropEvent: async (fn) => { window.MOCK.drag = fn; } }) },
+  };
+})();

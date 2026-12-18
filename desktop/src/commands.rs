@@ -1,0 +1,937 @@
+//! What the window can ask for.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use cloak_send::contacts::{Contact, Contacts, Identity, safety_number, valid_name};
+use cloak_send::group::{self, Groups};
+use cloak_send::mailbox::{self, Content};
+use cloak_send::transfer::{self, Source, Target};
+use cloak_send::{Code, Offer, Session, What, share};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tauri::{Emitter, State};
+use tokio::sync::mpsc;
+
+use crate::core::{Core, FileInfo, Msg, Running, Settings, conv_of, hex, target_in, unhex};
+use crate::inbox;
+
+type Shared<'a> = State<'a, Arc<Core>>;
+type Res<T> = Result<T, String>;
+
+// ------------------------------------------------------------------ overview
+
+#[derive(Serialize)]
+struct Member {
+    name: String,
+    key: String,
+    verified: bool,
+    me: bool,
+}
+
+#[tauri::command]
+pub fn overview(core: Shared) -> Res<Value> {
+    let me = core.me();
+    let contacts = Contacts::load(&core.dir).map_err(|e| e.to_string())?;
+    let groups = Groups::load(&core.dir).map(|g| g.list).unwrap_or_default();
+    let mut convs = Vec::new();
+    for c in &contacts.list {
+        let id = conv_of(&c.key);
+        let (last, unread) = core.summary(&id);
+        convs.push(json!({
+            "id": id, "kind": "contact", "name": c.name, "key": hex(&c.key),
+            "safety": safety_number(me.public(), &c.key),
+            "last": last, "unread": unread,
+        }));
+    }
+    for g in &groups {
+        let id = format!("g:{}", g.id);
+        let (last, unread) = core.summary(&id);
+        let members: Vec<Member> = g
+            .members()
+            .iter()
+            .map(|m| Member {
+                name: group::describe(m, &contacts, &me),
+                key: hex(&m.key),
+                verified: group::verified(m, &contacts, &me),
+                me: &m.key == me.public(),
+            })
+            .collect();
+        convs.push(json!({
+            "id": id, "kind": "group", "name": g.name, "members": members,
+            "last": last, "unread": unread,
+        }));
+    }
+    // Others who wrote to you: members of your groups, your other devices.
+    let known: Vec<String> = convs
+        .iter()
+        .filter_map(|c| c["id"].as_str().map(String::from))
+        .collect();
+    let people = group::people(&core.dir, &me).unwrap_or_default();
+    for id in core.conv_ids() {
+        if known.contains(&id) || !id.starts_with("c:") {
+            continue;
+        }
+        let Some(p) = people.iter().find(|p| conv_of(&p.key) == id) else {
+            continue;
+        };
+        let (last, unread) = core.summary(&id);
+        let mine = &p.key == me.public();
+        convs.push(json!({
+            "id": id, "kind": if mine { "self" } else { "stranger" },
+            "name": if mine { "Your other devices".to_string() } else { p.name.clone() },
+            "key": hex(&p.key), "last": last, "unread": unread,
+        }));
+    }
+    Ok(json!({
+        "me": {
+            "key": hex(me.public()),
+            "age": cloak_send::seal::recipient(me.public()),
+            "linked": me.linked(),
+        },
+        "convs": convs,
+        "settings": core.settings(),
+        "status": core.status(),
+        "downloads": core.downloads(),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+#[tauri::command]
+pub fn history(core: Shared, conv: String) -> Vec<Msg> {
+    core.messages(&conv)
+}
+
+#[tauri::command]
+pub fn mark_read(core: Shared, conv: String) {
+    core.mark_read(&conv);
+}
+
+#[tauri::command]
+pub fn clear_history(core: Shared) {
+    core.clear_history();
+    let _ = core.app.emit("convs", ());
+}
+
+#[tauri::command]
+pub async fn set_settings(core: Shared<'_>, settings: Settings) -> Res<()> {
+    core.set_settings(settings).await?;
+    let _ = core.app.emit("convs", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reveal(core: Shared, path: String) -> Res<()> {
+    use tauri_plugin_opener::OpenerExt;
+    core.app
+        .opener()
+        .reveal_item_in_dir(&path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_file(core: Shared, path: String) -> Res<()> {
+    use tauri_plugin_opener::OpenerExt;
+    core.app
+        .opener()
+        .open_path(&path, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+// ------------------------------------------------------------------ sending
+
+enum To {
+    Contact(Contact),
+    Group(group::Group),
+}
+
+fn to(core: &Core, conv: &str) -> Res<To> {
+    if let Some(key) = conv.strip_prefix("c:") {
+        let key = unhex(key)?;
+        let me = core.me();
+        return group::people(&core.dir, &me)?
+            .into_iter()
+            .find(|c| c.key == key)
+            .map(To::Contact)
+            .ok_or_else(|| "that contact is gone".into());
+    }
+    if let Some(id) = conv.strip_prefix("g:") {
+        return Groups::load(&core.dir)?
+            .list
+            .into_iter()
+            .find(|g| g.id == id)
+            .map(To::Group)
+            .ok_or_else(|| "you're no longer in that group".into());
+    }
+    Err("not a conversation".into())
+}
+
+#[tauri::command]
+pub async fn send_text(core: Shared<'_>, conv: String, text: String) -> Res<()> {
+    let text = text.trim_end().to_string();
+    if text.is_empty() {
+        return Ok(());
+    }
+    if let Some(job) = conv.strip_prefix("x:") {
+        return chat_line(&core, job, text);
+    }
+    let target = to(&core, &conv)?;
+    let mut msg = Msg::new("text", true, "you");
+    msg.text = text.clone();
+    msg.state = "sending".into();
+    core.post(&conv, msg.clone(), false);
+    let core = core.inner().clone();
+    tokio::spawn(async move {
+        let result = async {
+            let link = core.link().await?;
+            let me = core.me();
+            match &target {
+                To::Contact(c) => {
+                    mailbox::leave(&link, &me, c, Content::Message(&text), &mut |_, _| {}).await
+                }
+                To::Group(g) => {
+                    group::post(&link, &core.dir, g, What::Message, "", text.as_bytes()).await
+                }
+            }
+        }
+        .await;
+        match result {
+            Ok(()) => msg.state = "sent".into(),
+            Err(e) => {
+                msg.state = "failed".into();
+                let _ = core.app.emit("toast", format!("Not sent: {e}"));
+            }
+        }
+        core.post(&conv, msg, false);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_files(core: Shared<'_>, conv: String, paths: Vec<String>) -> Res<()> {
+    let target = to(&core, &conv)?;
+    for path in paths {
+        let source = Source::from_arg(&path).map_err(|e| e.to_string())?;
+        let offer = source.offer().map_err(|e| e.to_string())?;
+        let mut msg = Msg::new("file", true, "you");
+        msg.file = Some(FileInfo {
+            name: offer.name.clone(),
+            size: offer.size,
+            path: Some(path.clone()),
+            folder: offer.what == What::Folder,
+        });
+        msg.state = "sending".into();
+        msg.progress = Some(0);
+        core.post(&conv, msg.clone(), false);
+        let core = core.inner().clone();
+        let conv = conv.clone();
+        let target = match &target {
+            To::Contact(c) => To::Contact(c.clone()),
+            To::Group(g) => To::Group(g.clone()),
+        };
+        tokio::spawn(async move {
+            let result = send_one(&core, &conv, &target, &source, &offer, &mut msg).await;
+            msg.progress = None;
+            match result {
+                Ok(()) => msg.state = "sent".into(),
+                Err(e) => {
+                    msg.state = "failed".into();
+                    let _ = core
+                        .app
+                        .emit("toast", format!("{} not sent: {e}", offer.name));
+                }
+            }
+            core.post(&conv, msg, false);
+        });
+    }
+    Ok(())
+}
+
+async fn send_one(
+    core: &Arc<Core>,
+    conv: &str,
+    target: &To,
+    source: &Source,
+    offer: &Offer,
+    msg: &mut Msg,
+) -> Res<()> {
+    let link = core.link().await?;
+    let me = core.me();
+    let mut last = std::time::Instant::now();
+    let shown = msg.clone();
+    let mut progress = |done: u64, _total: Option<u64>| {
+        if last.elapsed().as_millis() >= 120 {
+            last = std::time::Instant::now();
+            let mut m = shown.clone();
+            m.progress = Some(done);
+            core.post(conv, m, false);
+        }
+    };
+    match target {
+        To::Group(g) => {
+            let Source::File(p) = source else {
+                return Err("a folder can't go to a group yet: zip it first".into());
+            };
+            if offer.size.unwrap_or(0) > mailbox::CONTENT_MAX {
+                return Err(format!(
+                    "too big for a group (at most {} MB)",
+                    mailbox::CONTENT_MAX / 1_000_000
+                ));
+            }
+            let data = tokio::fs::read(p).await.map_err(|e| e.to_string())?;
+            group::post(&link, &core.dir, g, What::File, &offer.name, &data).await
+        }
+        To::Contact(c) => {
+            // Live if they're waiting for it right now.
+            if let Some((mut session, _)) = link.meet_now(&me, c).await? {
+                transfer::send(&mut session, source, &mut progress).await?;
+                session.close().await;
+                return Ok(());
+            }
+            let fits = offer.size.is_some_and(|s| s <= mailbox::CONTENT_MAX);
+            if fits || offer.what == What::Folder {
+                match mailbox::leave(&link, &me, c, Content::Source(source), &mut progress).await {
+                    Ok(()) => return Ok(()),
+                    Err(e) if !e.starts_with("too big") => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            // Too big to leave: wait for them to take it live.
+            let mut m = msg.clone();
+            m.state = "waiting".into();
+            m.progress = None;
+            core.post(conv, m, false);
+            let (mut session, _) = link.meet(&me, c).await?;
+            msg.state = "sending".into();
+            transfer::send(&mut session, source, &mut progress).await?;
+            session.close().await;
+            Ok(())
+        }
+    }
+}
+
+fn chat_line(core: &Core, job: &str, text: String) -> Res<()> {
+    let id: u64 = job.parse().map_err(|_| "no such chat")?;
+    let tx = match core.jobs.lock().unwrap().get(&id) {
+        Some(Running::Task(_, Some(tx))) => tx.clone(),
+        _ => return Err("the chat has ended".into()),
+    };
+    let mut msg = Msg::new("text", true, "you");
+    msg.text = text.clone();
+    core.post(&format!("x:{id}"), msg, false);
+    tx.try_send(text)
+        .map_err(|_| "the chat has ended".to_string())
+}
+
+// ------------------------------------------------------------------ jobs
+
+fn job(core: &Core, id: u64, state: &str, extra: Value) {
+    let mut v = json!({ "id": id, "state": state });
+    if let (Value::Object(m), Value::Object(e)) = (&mut v, extra) {
+        m.extend(e);
+    }
+    let _ = core.app.emit("job", v);
+}
+
+fn spawn_job<F>(core: &Arc<Core>, id: u64, lines: Option<mpsc::Sender<String>>, f: F)
+where
+    F: Future<Output = Res<()>> + Send + 'static,
+{
+    let c = core.clone();
+    let task = tokio::spawn(async move {
+        let result = f.await;
+        c.jobs.lock().unwrap().remove(&id);
+        match result {
+            Ok(()) => {}
+            Err(e) => job(&c, id, "error", json!({ "error": e })),
+        }
+    });
+    core.jobs
+        .lock()
+        .unwrap()
+        .insert(id, Running::Task(task.abort_handle(), lines));
+}
+
+#[tauri::command]
+pub fn cancel(core: Shared, id: u64) {
+    match core.jobs.lock().unwrap().remove(&id) {
+        Some(Running::Task(task, _)) => task.abort(),
+        Some(Running::Offered(..)) | None => {}
+    }
+}
+
+/// Opens a code for: "files" (`paths`), "chat", "pair", "share" (`port`)
+/// or "device". Returns the job and the code; the rest comes as events.
+#[tauri::command]
+pub async fn code_open(
+    core: Shared<'_>,
+    kind: String,
+    paths: Option<Vec<String>>,
+    port: Option<String>,
+) -> Res<Value> {
+    let core = core.inner().clone();
+    let link = core.link().await?;
+    let source = match kind.as_str() {
+        "files" => {
+            let p = paths.unwrap_or_default();
+            let [path] = p.as_slice() else {
+                return Err("one file or folder per code".into());
+            };
+            Some(Source::from_arg(path).map_err(|e| e.to_string())?)
+        }
+        "chat" | "pair" | "device" => None,
+        "share" => {
+            share_address(port.as_deref().unwrap_or(""))?;
+            None
+        }
+        _ => return Err("unknown kind".into()),
+    };
+    let (code, waiting) = link.open().await?;
+    let id = core.job_id();
+    let c = core.clone();
+    let (tx, rx) = mpsc::channel::<String>(64);
+    let lines = (kind == "chat").then_some(tx);
+    spawn_job(&core, id, lines, async move {
+        let mut session = waiting.establish().await?;
+        job(&c, id, "connected", json!({}));
+        match kind.as_str() {
+            "files" => {
+                let source = source.expect("a source");
+                let total = source.offer().ok().and_then(|o| o.size);
+                let mut last = std::time::Instant::now();
+                let mut progress = |done: u64, t: Option<u64>| {
+                    if last.elapsed().as_millis() >= 100 {
+                        last = std::time::Instant::now();
+                        job(
+                            &c,
+                            id,
+                            "progress",
+                            json!({ "done": done, "total": t.or(total) }),
+                        );
+                    }
+                };
+                transfer::send(&mut session, &source, &mut progress).await?;
+                session.close().await;
+                job(&c, id, "done", json!({}));
+            }
+            "chat" => {
+                cloak_send::offer_chat(&mut session).await?;
+                run_chat(&c, id, session, rx).await?;
+            }
+            "pair" => {
+                let me = c.me();
+                let key = cloak_send::pair(&mut session, &me, true).await?;
+                session.close().await;
+                paired(&c, id, &me, key)?;
+            }
+            "share" => {
+                let port = port.unwrap_or_default();
+                cloak_send::offer_share(&mut session, &port).await?;
+                job(&c, id, "sharing", json!({ "port": port }));
+                run_share(&c, id, session, share::Side::Sharer(share_address(&port)?)).await?;
+            }
+            "device" => {
+                let me = c.me();
+                let list = c.contacts();
+                cloak_send::give_device(&mut session, &me, &list).await?;
+                session.close().await;
+                if !me.linked() {
+                    let linked = me.as_linked();
+                    linked.save(&c.dir).map_err(|e| e.to_string())?;
+                    c.set_me(linked);
+                }
+                job(&c, id, "done", json!({}));
+                c.kick.notify_one();
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    Ok(json!({ "id": id, "code": code.to_string() }))
+}
+
+fn paired(core: &Core, id: u64, me: &Identity, key: [u8; 32]) -> Res<()> {
+    if &key == me.public() {
+        return Err("that's your own key: pair with someone else".into());
+    }
+    let known = core.contacts().into_iter().find(|c| c.key == key);
+    job(
+        core,
+        id,
+        "paired",
+        json!({
+            "key": hex(&key),
+            "safety": safety_number(me.public(), &key),
+            "known": known.map(|c| c.name),
+        }),
+    );
+    Ok(())
+}
+
+/// "8080", ":8080" or "host:port".
+fn share_address(port: &str) -> Res<String> {
+    let port = port.trim();
+    if port.is_empty() {
+        return Err("which port?".into());
+    }
+    let addr = if port.chars().all(|c| c.is_ascii_digit()) {
+        format!("127.0.0.1:{port}")
+    } else if let Some(p) = port.strip_prefix(':') {
+        format!("127.0.0.1:{p}")
+    } else {
+        port.to_string()
+    };
+    let (_, p) = addr.rsplit_once(':').ok_or("use PORT or HOST:PORT")?;
+    p.parse::<u16>()
+        .ok()
+        .filter(|p| *p > 0)
+        .ok_or("not a port number")?;
+    Ok(addr)
+}
+
+async fn run_chat(
+    core: &Arc<Core>,
+    id: u64,
+    session: Session,
+    lines: mpsc::Receiver<String>,
+) -> Res<()> {
+    let conv = format!("x:{id}");
+    job(core, id, "chat", json!({ "conv": conv }));
+    let c = core.clone();
+    let cv = conv.clone();
+    cloak_send::chat::run(session, lines, move |ev| match ev {
+        cloak_send::chat::Event::Message(text) => {
+            let mut m = Msg::new("text", false, "them");
+            m.text = text;
+            c.post(&cv, m, true);
+            c.notify("A chat message");
+        }
+        cloak_send::chat::Event::Left => {
+            c.post(&cv, Msg::system("they left the chat"), false);
+        }
+    })
+    .await?;
+    job(core, id, "done", json!({}));
+    Ok(())
+}
+
+async fn run_share(core: &Arc<Core>, id: u64, session: Session, side: share::Side) -> Res<()> {
+    let c = core.clone();
+    let mut event = move |e: share::Event| match e {
+        share::Event::Opened(n) | share::Event::Closed(n) => {
+            job(&c, id, "connections", json!({ "open": n }));
+        }
+        share::Event::Refused(why) => job(&c, id, "refused", json!({ "error": why })),
+    };
+    share::run(session, side, &mut event).await?;
+    job(core, id, "done", json!({}));
+    Ok(())
+}
+
+/// Joins a code: what's offered, to take with [`code_accept`].
+#[tauri::command]
+pub async fn code_join(core: Shared<'_>, code: String) -> Res<Value> {
+    let code = Code::parse(code.trim())?;
+    let link = core.link().await?;
+    let (session, offer) = link.join(&code).await?;
+    let id = core.job_id();
+    let what = what_name(&offer.what);
+    let v = json!({ "id": id, "what": what, "name": offer.name, "size": offer.size });
+    core.jobs
+        .lock()
+        .unwrap()
+        .insert(id, Running::Offered(Box::new(session), offer));
+    Ok(v)
+}
+
+fn what_name(w: &What) -> &'static str {
+    match w {
+        What::File => "file",
+        What::Folder => "folder",
+        What::Stream => "stream",
+        What::Chat => "chat",
+        What::Pair => "pair",
+        What::Message => "message",
+        What::Share => "share",
+        What::Device => "device",
+        What::Group => "group",
+    }
+}
+
+#[tauri::command]
+pub async fn code_decline(core: Shared<'_>, id: u64) -> Res<()> {
+    let taken = core.jobs.lock().unwrap().remove(&id);
+    if let Some(Running::Offered(mut session, _)) = taken {
+        let _ = cloak_send::decline(&mut session).await;
+        session.close().await;
+    }
+    Ok(())
+}
+
+/// Takes what a joined code offers. `port`: where to open a share here.
+#[tauri::command]
+pub async fn code_accept(core: Shared<'_>, id: u64, port: Option<u16>) -> Res<()> {
+    let core = core.inner().clone();
+    let taken = core.jobs.lock().unwrap().remove(&id);
+    let Some(Running::Offered(session, offer)) = taken else {
+        return Err("that offer has gone".into());
+    };
+    let mut session = *session;
+    let c = core.clone();
+    let (tx, rx) = mpsc::channel::<String>(64);
+    let lines = (offer.what == What::Chat).then_some(tx);
+    spawn_job(&core, id, lines, async move {
+        match offer.what {
+            What::File | What::Folder | What::Stream => {
+                let dir = c.downloads();
+                tokio::fs::create_dir_all(&dir)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let target = target_in(&dir, &offer);
+                let mut last = std::time::Instant::now();
+                let mut progress = |done: u64, t: Option<u64>| {
+                    if last.elapsed().as_millis() >= 100 {
+                        last = std::time::Instant::now();
+                        job(&c, id, "progress", json!({ "done": done, "total": t }));
+                    }
+                };
+                transfer::receive(&mut session, &offer, &target, &mut progress).await?;
+                session.close().await;
+                let path = match &target {
+                    Target::File(p) | Target::Folder(p) => p.display().to_string(),
+                    Target::Stdout => String::new(),
+                };
+                job(&c, id, "done", json!({ "path": path }));
+            }
+            What::Chat => {
+                cloak_send::accept_chat(&mut session).await?;
+                run_chat(&c, id, session, rx).await?;
+            }
+            What::Pair => {
+                let me = c.me();
+                let key = cloak_send::pair(&mut session, &me, false).await?;
+                session.close().await;
+                paired(&c, id, &me, key)?;
+            }
+            What::Share => {
+                let port = port.unwrap_or_else(|| offer.name.parse().unwrap_or(0));
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                    .await
+                    .map_err(|e| format!("port {port} here: {e}"))?;
+                let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+                cloak_send::accept_chat(&mut session).await?;
+                job(&c, id, "visiting", json!({ "port": port }));
+                run_share(&c, id, session, share::Side::Visitor(listener)).await?;
+            }
+            What::Device => {
+                let (me, list) = cloak_send::take_device(&mut session).await?;
+                session.close().await;
+                me.save(&c.dir).map_err(|e| e.to_string())?;
+                let mut contacts = Contacts::load(&c.dir).map_err(|e| e.to_string())?;
+                contacts.list.clear();
+                for x in list {
+                    contacts.add(x);
+                }
+                contacts.save().map_err(|e| e.to_string())?;
+                c.set_me(me);
+                c.clear_history();
+                c.drop_link().await;
+                c.kick.notify_one();
+                let _ = c.app.emit("convs", ());
+                job(&c, id, "done", json!({}));
+            }
+            _ => {
+                let _ = cloak_send::decline(&mut session).await;
+                return Err("nothing this app can take".into());
+            }
+        }
+        Ok(())
+    });
+    Ok(())
+}
+
+// ------------------------------------------------------------------ contacts
+
+#[tauri::command]
+pub fn contact_save(core: Shared, key: String, name: String) -> Res<()> {
+    let name = name.trim().to_string();
+    valid_name(&name)?;
+    let key = unhex(&key)?;
+    let mut list = Contacts::load(&core.dir).map_err(|e| e.to_string())?;
+    if list
+        .list
+        .iter()
+        .any(|c| c.name.eq_ignore_ascii_case(&name) && c.key != key)
+    {
+        return Err(format!("you already have a contact called {name}"));
+    }
+    list.list.retain(|c| c.key != key);
+    list.add(Contact { name, key });
+    list.save().map_err(|e| e.to_string())?;
+    core.kick.notify_one();
+    let _ = core.app.emit("convs", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn contact_remove(core: Shared, key: String) -> Res<()> {
+    let key = unhex(&key)?;
+    let mut list = Contacts::load(&core.dir).map_err(|e| e.to_string())?;
+    list.list.retain(|c| c.key != key);
+    list.save().map_err(|e| e.to_string())?;
+    core.forget(&conv_of(&key));
+    core.kick.notify_one();
+    let _ = core.app.emit("convs", ());
+    Ok(())
+}
+
+// ------------------------------------------------------------------ groups
+
+fn by_names(core: &Core, names: &[String]) -> Res<Vec<Contact>> {
+    names.iter().map(|n| core.contact(n)).collect()
+}
+
+fn group_done(core: &Core, g: &group::Group, text: &str) {
+    core.post(&format!("g:{}", g.id), Msg::system(text), false);
+    core.kick.notify_one();
+    let _ = core.app.emit("convs", ());
+}
+
+#[tauri::command]
+pub async fn group_new(core: Shared<'_>, name: String, members: Vec<String>) -> Res<String> {
+    let members = by_names(&core, &members)?;
+    if members.is_empty() {
+        return Err("choose at least one contact".into());
+    }
+    let link = core.link().await?;
+    let g = group::create(&link, &core.dir, &core.me(), name.trim(), &members).await?;
+    let names: Vec<&str> = members.iter().map(|c| c.name.as_str()).collect();
+    group_done(
+        &core,
+        &g,
+        &format!("you started the group with {}", names.join(", ")),
+    );
+    Ok(format!("g:{}", g.id))
+}
+
+#[tauri::command]
+pub async fn group_add(core: Shared<'_>, group: String, members: Vec<String>) -> Res<()> {
+    let add = by_names(&core, &members)?;
+    let link = core.link().await?;
+    let g = group::change(&link, &core.dir, &core.me(), &group, &add, &[]).await?;
+    let names: Vec<&str> = add.iter().map(|c| c.name.as_str()).collect();
+    group_done(&core, &g, &format!("you added {}", names.join(", ")));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn group_remove(core: Shared<'_>, group: String, keys: Vec<String>) -> Res<()> {
+    let keys = keys.iter().map(|k| unhex(k)).collect::<Res<Vec<_>>>()?;
+    let link = core.link().await?;
+    let g = group::change(&link, &core.dir, &core.me(), &group, &[], &keys).await?;
+    group_done(&core, &g, "you removed a member: the group has new keys");
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn group_leave(core: Shared<'_>, group: String) -> Res<()> {
+    let id = Groups::load(&core.dir)?.get(&group).map(|g| g.id.clone());
+    let link = core.link().await?;
+    let result = group::leave(&link, &core.dir, &core.me(), &group).await;
+    if let Some(id) = id {
+        core.forget(&format!("g:{id}"));
+    }
+    core.kick.notify_one();
+    let _ = core.app.emit("convs", ());
+    result
+}
+
+/// Reads group invites and changes now.
+#[tauri::command]
+pub async fn sync(core: Shared<'_>) -> Res<()> {
+    let link = core.link().await?;
+    for c in group::sync(&link, &core.dir, &core.me()).await? {
+        inbox::group_change(&core, &c);
+    }
+    core.kick.notify_one();
+    let _ = core.app.emit("convs", ());
+    Ok(())
+}
+
+// ------------------------------------------------------------------ sharing with contacts
+
+/// Shares a port with a contact: they open it from their side (`cloak
+/// receive --from you`, or Connect in the app). Runs until stopped.
+#[tauri::command]
+pub async fn share_to(core: Shared<'_>, name: String, port: String) -> Res<u64> {
+    let them = core.contact(&name)?;
+    let addr = share_address(&port)?;
+    let core = core.inner().clone();
+    let link = core.link().await?;
+    let id = core.job_id();
+    let c = core.clone();
+    spawn_job(&core, id, None, async move {
+        loop {
+            job(&c, id, "waiting", json!({ "port": port, "to": them.name }));
+            let me = c.me();
+            let (mut session, _) = match link.meet(&me, &them).await {
+                Ok(s) => s,
+                Err(e) if e.contains("didn't come") => continue,
+                Err(e) => return Err(e),
+            };
+            cloak_send::offer_share(&mut session, &port).await?;
+            job(&c, id, "sharing", json!({ "port": port, "to": them.name }));
+            let side = share::Side::Sharer(addr.clone());
+            let c2 = c.clone();
+            let mut event = move |e: share::Event| match e {
+                share::Event::Opened(n) | share::Event::Closed(n) => {
+                    job(&c2, id, "connections", json!({ "open": n }));
+                }
+                share::Event::Refused(why) => job(&c2, id, "refused", json!({ "error": why })),
+            };
+            let _ = share::run(session, side, &mut event).await;
+        }
+    });
+    Ok(id)
+}
+
+/// Opens a contact's shared port here.
+#[tauri::command]
+pub async fn share_visit(core: Shared<'_>, name: String, port: Option<u16>) -> Res<u64> {
+    let them = core.contact(&name)?;
+    let core = core.inner().clone();
+    let link = core.link().await?;
+    let id = core.job_id();
+    let c = core.clone();
+    spawn_job(&core, id, None, async move {
+        job(&c, id, "waiting", json!({ "from": them.name }));
+        let (mut session, _) = link.meet(&c.me(), &them).await?;
+        let offer = cloak_send::read_offer(&mut session).await?;
+        if offer.what != What::Share {
+            let _ = cloak_send::decline(&mut session).await;
+            return Err(format!("{} isn't sharing a port right now", them.name));
+        }
+        let port = port.unwrap_or_else(|| offer.name.parse().unwrap_or(0));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .map_err(|e| format!("port {port} here: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        cloak_send::accept_chat(&mut session).await?;
+        job(
+            &c,
+            id,
+            "visiting",
+            json!({ "port": port, "from": them.name }),
+        );
+        run_share(&c, id, session, share::Side::Visitor(listener)).await
+    });
+    Ok(id)
+}
+
+// ------------------------------------------------------------------ sealing
+
+fn free_path(path: PathBuf) -> PathBuf {
+    if path.symlink_metadata().is_err() {
+        return path;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (stem, ext) = match name.split_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.clone(), String::new()),
+    };
+    (2..)
+        .map(|n| path.with_file_name(format!("{stem} ({n}){ext}")))
+        .find(|p| p.symlink_metadata().is_err())
+        .expect("a free name")
+}
+
+/// Seals files for contacts (and you, with `me`) or with a passphrase:
+/// `NAME.age` next to each. Returns the new paths.
+#[tauri::command]
+pub async fn seal(
+    core: Shared<'_>,
+    paths: Vec<String>,
+    to: Vec<String>,
+    me: bool,
+    passphrase: Option<String>,
+) -> Res<Vec<String>> {
+    let mut recipients: Vec<String> = by_names(&core, &to)?
+        .iter()
+        .map(|c| cloak_send::seal::recipient(&c.key))
+        .collect();
+    if me {
+        recipients.push(cloak_send::seal::recipient(core.me().public()));
+    }
+    let pass = passphrase.filter(|p| !p.is_empty());
+    if recipients.is_empty() && pass.is_none() {
+        return Err("choose who can open it, or a passphrase".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for p in paths {
+            let src = PathBuf::from(&p);
+            if src.is_dir() {
+                return Err(format!("{p} is a folder: zip it first"));
+            }
+            let dest = free_path(PathBuf::from(format!("{p}.age")));
+            let tmp = dest.with_extension("age.part");
+            let mut input = std::fs::File::open(&src).map_err(|e| format!("{p}: {e}"))?;
+            let mut output = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            let r = match &pass {
+                Some(pass) => cloak_send::seal::seal_with_passphrase(pass, &mut input, &mut output),
+                None => cloak_send::seal::seal_for(&recipients, &mut input, &mut output),
+            };
+            drop(output);
+            if let Err(e) = r {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+            out.push(dest.display().to_string());
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Opens a sealed file next to it. Fails with "passphrase" when it needs
+/// one and none was given.
+#[tauri::command]
+pub async fn unseal(core: Shared<'_>, path: String, passphrase: Option<String>) -> Res<String> {
+    let me = core.me();
+    tokio::task::spawn_blocking(move || {
+        let src = PathBuf::from(&path);
+        let dest = free_path(match path.strip_suffix(".age") {
+            Some(p) => PathBuf::from(p),
+            None => PathBuf::from(format!("{path}.opened")),
+        });
+        let tmp = dest.with_file_name(format!(
+            ".{}.part",
+            dest.file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        ));
+        let mut input = std::fs::File::open(&src).map_err(|e| format!("{path}: {e}"))?;
+        let mut output = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut ask = || {
+            passphrase
+                .clone()
+                .filter(|p| !p.is_empty())
+                .ok_or("passphrase".to_string())
+        };
+        let r = cloak_send::seal::open(&me, &mut ask, &mut input, &mut output);
+        drop(output);
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+        Ok(dest.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
