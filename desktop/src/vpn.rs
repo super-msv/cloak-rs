@@ -115,7 +115,18 @@ pub fn vpn_setup_forget(id: String) -> Res<()> {
 /// The text of a file picked to set up a provider (its WireGuard config).
 #[tauri::command]
 pub fn vpn_read_conf(path: String) -> Res<String> {
+    // Only what the picker offers: a WireGuard .conf, not any file the
+    // window names.
+    if !std::path::Path::new(&path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("conf"))
+    {
+        return Err("choose a WireGuard .conf file".into());
+    }
     let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("choose a WireGuard .conf file".into());
+    }
     if meta.len() > 64 * 1024 {
         return Err("that's too big to be a WireGuard config".into());
     }

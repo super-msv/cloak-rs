@@ -6,8 +6,9 @@
 //! (XChaCha20-Poly1305), and the key is kept by the operating system: the
 //! Secret Service on Linux, the Keychain on macOS, the Credential Manager on
 //! Windows (feature `keychain`). Where there is none (a server, a container,
-//! root), it's a file next to them that only the user can read, which still
-//! keeps the secrets out of backups and copies that leave the key behind.
+//! root), it's a file next to them that only the user can read. That
+//! guards against a copy of one file, not against a copy or backup of the
+//! whole folder: there the keychain is what protects them.
 //!
 //! Files written before this are plaintext; they're still read, and
 //! [`seal_existing`] encrypts them.

@@ -29,6 +29,20 @@ fn main() -> std::process::ExitCode {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
+        // The window shows the app and nothing else: a link (or anything
+        // injected) can't take it to a web page, which would load outside
+        // the VPN with the app's powers.
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("stay-home")
+                .on_navigation(|_, url| {
+                    matches!(
+                        (url.scheme(), url.host_str()),
+                        ("tauri", Some("localhost"))
+                            | ("http" | "https", Some("tauri.localhost"))
+                    )
+                })
+                .build(),
+        )
         .setup(|app| {
             let core = Arc::new(core::Core::new(app.handle().clone())?);
             app.manage(core.clone());
