@@ -19,8 +19,9 @@ use tokio::io::AsyncWriteExt;
     version,
     about = "curl, but every connection goes out through a rotating VPN tunnel",
     after_help = "VPN settings can also come from the environment variables shown \
-                  above. Each URL is fetched on a new connection, so with \
-                  several URLs each one goes through the next VPN endpoint."
+                  above. Each URL is fetched on a new connection; URLs on the \
+                  same site go through the same VPN endpoint, others through \
+                  the next one (--sticky 0: every URL through the next one)."
 )]
 struct Args {
     /// URLs to fetch.
@@ -285,7 +286,7 @@ async fn build_client(args: &Args) -> Result<Client, Failure> {
     }
     builder = builder.reqwest(move |mut b| {
         b = b
-            // A fresh connection, and so the next VPN endpoint, per request.
+            // A fresh connection, and so a fresh pick (unless sticky), per request.
             .pool_max_idle_per_host(0)
             .user_agent(user_agent)
             .danger_accept_invalid_certs(insecure)

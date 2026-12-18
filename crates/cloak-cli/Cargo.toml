@@ -15,7 +15,12 @@ name = "cloak"
 path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4", features = ["derive", "env"] }
 cloak-reqwest = { workspace = true, features = ["cli"] }
+rand.workspace = true
+reqwest.workspace = true
+serde_json = "1"
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 cloak-curl = { path = "../cloak-curl", version = "0.7.0" }
 cloak-send = { path = "../cloak-send", version = "0.7.0" }
 cloak-tunnel = { path = "../cloak-tunnel", version = "0.7.0" }

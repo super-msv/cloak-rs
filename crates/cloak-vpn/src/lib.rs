@@ -368,7 +368,8 @@ fn run_as_service() -> Result<(), String> {
     )
 }
 
-fn runtime_dir() -> PathBuf {
+/// Where the running daemon's control socket is.
+pub fn runtime_dir() -> PathBuf {
     Config::load(&config_path())
         .map(|c| c.network.runtime_dir)
         .unwrap_or_else(|_| config::default_runtime_dir())

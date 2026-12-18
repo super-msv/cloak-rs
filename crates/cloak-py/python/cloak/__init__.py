@@ -4,7 +4,7 @@
 
     cloak.get("https://ipinfo.io/ip").text         # like requests.get, via the VPN
 
-    vpn = cloak.Session(country="ch")              # options; a new endpoint per request
+    vpn = cloak.Session(country="ch")              # options; one endpoint per site
     vpn.post("https://httpbin.org/post", json={"a": 1})
 
     session = cloak.mount(requests.Session())      # existing requests code, via the VPN
@@ -246,7 +246,9 @@ def _with_params(url: str, params: Optional[Params]) -> str:
 
 class Pool:
     """A pool of VPN endpoints. Every request (by default) opens a new
-    connection, through the endpoint the strategy picks next.
+    connection; each site keeps one endpoint while in use (``sticky``, 20
+    minutes idle by default; ``sticky=0`` picks anew every time), and new
+    sites get the endpoint the strategy picks next.
 
     Keyword arguments are the command-line tools' VPN options, with ``-``
     written as ``_``: for example ``country="ch"`` or ``["ch", "se"]``,

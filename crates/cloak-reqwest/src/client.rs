@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::pool::{Pool, Settings};
 use crate::socks::{SocksAuth, SocksServer};
-use crate::strategy::{RoundRobin, Strategy};
+use crate::strategy::{DEFAULT_STICKY, RoundRobin, Sticky, Strategy};
 use crate::tunnel::{Host, Stream};
 use crate::{Endpoint, Error, Provider, Result};
 
@@ -86,8 +86,9 @@ impl Connector {
 ///
 /// Derefs to `reqwest::Client`, so it is used the same way. reqwest keeps
 /// connections alive and reuses them; the strategy is consulted for each *new*
-/// connection. To get a fresh pick for every request, set
-/// `.reqwest(|b| b.pool_max_idle_per_host(0))`.
+/// connection. By default a site keeps its endpoint for a while (see
+/// [`ClientBuilder::strategy`]); to get a fresh pick for every request, set a
+/// strategy that isn't [`Sticky`] and `.reqwest(|b| b.pool_max_idle_per_host(0))`.
 ///
 /// Cheap to clone; the tunnels shut down when the last clone is dropped.
 #[derive(Clone)]
@@ -140,7 +141,7 @@ impl Default for ClientBuilder {
     fn default() -> Self {
         ClientBuilder {
             providers: Vec::new(),
-            strategy: Box::new(RoundRobin::default()),
+            strategy: Box::new(Sticky::new(RoundRobin::default(), DEFAULT_STICKY)),
             configure: Vec::new(),
             countries: Vec::new(),
             only_providers: Vec::new(),
@@ -163,7 +164,9 @@ impl ClientBuilder {
         self
     }
 
-    /// How each new connection picks its endpoint. Defaults to [`RoundRobin`].
+    /// How each new connection picks its endpoint. Defaults to [`Sticky`]
+    /// around [`RoundRobin`]: each site keeps one endpoint while in use
+    /// (until idle for [`DEFAULT_STICKY`]), and new sites take the next one.
     pub fn strategy(mut self, strategy: impl Strategy) -> Self {
         self.strategy = Box::new(strategy);
         self

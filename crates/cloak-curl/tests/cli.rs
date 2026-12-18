@@ -54,9 +54,24 @@ fn stdout(o: &Output) -> String {
 }
 
 #[tokio::test]
-async fn each_url_rotates_to_the_next_endpoint() {
+async fn a_site_keeps_its_endpoint_unless_sticky_is_off() {
     let dir = write_configs(&[fake_server("alpha").await, fake_server("beta").await]);
     let o = cloak_curl(&dir, &["--no-shuffle", &url("/"), &url("/"), &url("/")]).await;
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(stdout(&o), "alphaalphaalpha");
+
+    let o = cloak_curl(
+        &dir,
+        &[
+            "--no-shuffle",
+            "--sticky",
+            "0",
+            &url("/"),
+            &url("/"),
+            &url("/"),
+        ],
+    )
+    .await;
     assert!(o.status.success(), "{o:?}");
     assert_eq!(stdout(&o), "alphabetaalpha");
 }

@@ -51,6 +51,7 @@ Techlore's chart and how to set each one up.
 - [Download](#download)
 - [Install with Cargo](#install-with-cargo)
 - [Setting up credentials](#setting-up-credentials)
+  - [cloak doctor: a leak test](#cloak-doctor-a-leak-test)
 - [cloak: one command](#cloak-one-command)
 - [cloak-curl](#cloak-curl)
 - [cloak-tunnel](#cloak-tunnel)
@@ -78,9 +79,17 @@ Techlore's chart and how to set each one up.
 ## How it works
 
 Each VPN server is an *endpoint*: a WireGuard peer plus your key. When a
-program opens a connection, the strategy picks an endpoint. cloak then starts a
-WireGuard tunnel to that server if one isn't already running, and opens the TCP
-connection inside it.
+program opens a connection, cloak picks an endpoint: the one this site has
+been using if it has used one in the last 20 minutes, else the strategy's
+next pick. cloak then starts a WireGuard tunnel to that server if one isn't
+already running, and opens the TCP connection inside it.
+
+- **One exit per site.** A site (`example.com` with all its subdomains) sees
+  one address for as long as you keep using it, as it would from anyone
+  else; different sites see different addresses, so they can't link your
+  visits to each other by IP. Changing exit on every connection
+  (`--sticky 0`) stands out instead: one visitor from many addresses at
+  once is rare, and easy to spot.
 
 - **Userspace WireGuard.** [boringtun](https://github.com/cloudflare/boringtun)
   handles the WireGuard protocol and [smoltcp](https://github.com/smoltcp-rs/smoltcp)
@@ -330,6 +339,48 @@ cloak-curl --list-endpoints | head        # provider, country, name, server
 cloak-curl https://ipinfo.io/json         # should show a VPN address
 ```
 
+### cloak doctor: a leak test
+
+```console
+$ cloak doctor
+ok    System VPN: running; connections no rule matches go to `vpn`
+ok    Kill switch: on, so nothing gets out around the VPN if it stops
+ok    Address through the VPN: sites see 203.0.113.45
+ok    DNS for cloak curl, run and socks: looked up by Example Hosting AB (Sweden) (these should be your VPN's)
+ok    System DNS: goes to the system VPN (10.89.0.1), which looks names up through the VPN
+ok    DNS for other programs: looked up by Example Hosting AB (Sweden) (these should be your VPN's)
+ok    IPv6: blocked; a test connection outside the tunnel didn't get out (no answer)
+ok    Settings: encrypted, with the key in your system's keychain
+ok    Settings: only you can read them
+ok    Versions: every cloak program found is 0.7.0, like this one
+```
+
+Each line is `ok`, `warn` or `fail`; the exit status is 1 if any check
+failed, and `--json` gives the same as JSON. It checks:
+
+- **Your address** as sites see it through the VPN (from api.ipify.org).
+  `--compare-direct` also fetches it directly, without the VPN, to make sure
+  they differ and to name your own internet provider; that is the only time
+  it reveals your real address to anyone.
+- **DNS**: a random name under bash.ws (a DNS leak echo, no account) is
+  looked up through the VPN, and the echo says which DNS servers asked for
+  it. They should be your VPN's; with `--compare-direct`, one from your own
+  provider is a fail. With the system VPN up, it also checks that the
+  system's DNS points at cloak, and repeats the test through the system's
+  own resolver (only when cloak-vpn would carry it into the VPN).
+- **IPv6**, with the system VPN up: whether cloak-vpn blocks it or has the
+  kill switch on, and one IPv6 connection outside the tunnel, which should
+  not get out.
+- **The system VPN**: running, not paused, its kill switch on.
+- **Your settings**: encrypted, the key in the keychain (not a file next to
+  them), nobody else able to read them.
+- **Versions**: other cloak programs on your PATH, and the running
+  cloak-vpn, should match this one.
+
+Parts of cloak that aren't installed or set up are skipped or reported as
+such. Like every cloak command, it fetches your VPN provider's public server
+list first.
+
 ## cloak: one command
 
 `cloak` puts every tool behind one command, so there's only one to remember:
@@ -341,6 +392,7 @@ cloak-curl https://ipinfo.io/json         # should show a VPN address
 | `cloak up`, `status`, `monitor`, `set --country ch`, `pause`, `block`, … | `cloak-vpn up`, … |
 | `cloak send`, `receive`, `chat`, `relay` | [end-to-end encrypted transfers and chat](#send-files-and-chat-end-to-end-encrypted) |
 | `cloak tunnel …`, `cloak vpn …` | the full `cloak-tunnel` / `cloak-vpn` command lines |
+| `cloak doctor` | [a leak test](#cloak-doctor-a-leak-test) |
 
 The rest of this README uses the individual names; `cloak` takes the same
 options.
@@ -364,11 +416,12 @@ Supported: `-X`, `-H`, `-d`/`--data-binary`/`--data-raw`/`--json` (with
 `-f`, `-m`, `--connect-timeout`, `-A`, `-u`, `-k` and `--compressed`. Responses
 are decompressed automatically (gzip, brotli, deflate, zstd).
 
-Each URL is fetched on its own new connection, so with several URLs each goes
-through the next endpoint:
+Each URL is fetched on its own new connection. URLs on the same site share
+an endpoint (see [Choosing servers](#choosing-servers)); with `--sticky 0`
+each goes through the next one:
 
 ```sh
-cloak-curl https://ipinfo.io/country https://ipinfo.io/country https://ipinfo.io/country
+cloak-curl --sticky 0 https://ipinfo.io/country https://ipinfo.io/country https://ipinfo.io/country
 # NL
 # SG
 # FI
@@ -389,8 +442,7 @@ cloak-tunnel run -- bash        # a shell where everything is on the VPN
 
 Linux only. The program runs in its own network namespace, where the only route out is
 cloak. Every TCP connection it makes, from it or any child process, goes
-through the pool, and each connection gets an endpoint from the strategy as
-usual.
+through the pool, and each site gets its endpoint as usual.
 
 - **Nothing leaks, by construction.** There's no other network inside the
   namespace. If cloak stops, the program is simply offline.
@@ -431,8 +483,9 @@ What it does:
 - **Off:** WebRTC, Firefox's own DNS-over-HTTPS, HTTP/3 (QUIC is UDP, which the
   tunnel doesn't carry), geolocation, telemetry and studies. HTTPS-only mode
   is on.
-- **`--sticky 600`:** each site stays on one VPN endpoint for 10 minutes, so
-  logins and CDNs don't see a new IP on every request.
+- **`--sticky 600`:** each site stays on one VPN endpoint until it's been
+  idle for 10 minutes (the default is 20), so logins and CDNs don't see a
+  new IP on every request.
 
 The heart of it is just this:
 
@@ -657,7 +710,7 @@ can use; cloak-vpn refuses one that others could change.
 
 | Command | Does |
 |---|---|
-| `cloak-vpn set --country ch` | Exit in Switzerland from now on. Any VPN option works: `--provider mullvad`, `--strategy sticky`, `--ivpn-multihop`; `--profile NAME` changes just one profile |
+| `cloak-vpn set --country ch` | Exit in Switzerland from now on. Any VPN option works: `--provider mullvad`, `--sticky 0`, `--ivpn-multihop`; `--profile NAME` changes just one profile |
 | `cloak-vpn set --route direct` | Change where unmatched connections go |
 | `cloak-vpn reset` | Back to the configured settings |
 | `cloak-vpn pause [vpn\|blocking\|all] [10m]` | Pause the VPN (connections go out directly) or blocking, for a while or until `resume` |
@@ -923,17 +976,24 @@ command, and each has an environment variable for your `.env` files.
 
 | Option | Env var | Effect |
 |---|---|---|
-| `--strategy round-robin` | `CLOAK_STRATEGY` | The default. Each new connection uses the next endpoint. |
+| `--sticky SECONDS` | `CLOAK_STICKY` | Each site (`example.com` and its subdomains) keeps its endpoint until it's gone unused this long. Default 1200 (20 minutes). `0` gives every connection a fresh pick. |
+| `--strategy round-robin` | `CLOAK_STRATEGY` | The default. Each new site (with `--sticky 0`, each new connection) uses the next endpoint. |
 | `--strategy sequential` | | Stay on one endpoint until it fails, then move to the next. |
-| `--strategy random` | | A uniformly random endpoint per connection. |
+| `--strategy random` | | A uniformly random endpoint per new site or connection. |
 | `--strategy provider-weighted` | | Pick a provider first (evenly, or by `--provider-weight ivpn=2,proton=1`), then a random endpoint within it, so a provider with 7,000 routes doesn't swamp one with 40. |
-| `--sticky SECONDS` | `CLOAK_STICKY` | Keep each destination host on the same endpoint while it's used within this many seconds. Good for browsers and logins. |
 | `--country us,ch` | `CLOAK_COUNTRY` | Only endpoints whose traffic *exits* in these countries, across all providers. |
 | `--no-shuffle` | | Keep servers in the provider's listing order (they're shuffled by default). |
 | `--list-endpoints` | | Print the endpoints that would be used, and exit. |
 
 Each provider also has its own filters (`--ivpn-country`,
 `--proton-secure-core`, `--mullvad-owned-only`, …). See `--help`.
+
+Why one exit per site by default: a site that sees one visitor arrive from a
+new address on every connection has spotted something unusual, while one
+exit for everything would let every site you visit be linked by it. Per
+site sits between the two. Sites are told apart by their registrable
+domain, with a built-in list of common suffixes (`co.uk`, `com.au`,
+`github.io`, …); under a suffix it doesn't know, sites share an endpoint.
 
 Country codes are two-letter ISO 3166 codes, in any case (`uk` is accepted
 for `gb`). With `--country` set, endpoints of unknown country (plain `--wg-config`
@@ -1003,9 +1063,12 @@ let client = Client::builder()
 let body = client.get("https://example.com").send().await?.text().await?;
 ```
 
-`reqwest` keeps connections alive and reuses them, so several requests to the
-same host can share one endpoint. To force a new connection (and pick) per
-request, use `.reqwest(|b| b.pool_max_idle_per_host(0))`.
+Without `.strategy(...)`, a client keeps each site on one endpoint until
+it's idle for 20 minutes (`Sticky::new(RoundRobin::default(),
+strategy::DEFAULT_STICKY)`). `reqwest` also keeps connections alive and
+reuses them, so several requests to the same host share one. To force a new
+connection and pick per request, give a strategy that isn't `Sticky` and
+`.reqwest(|b| b.pool_max_idle_per_host(0))`.
 
 **Strategies** implement one method. Any `Fn(&Selection) -> usize` closure is
 a strategy too:
@@ -1031,7 +1094,8 @@ impl Strategy for PreferSwitzerland {
 ```
 
 Built in: `RoundRobin`, `Sequential`, `Random`, `ProviderWeighted` and
-`Sticky<S>`, which wraps any other strategy.
+`Sticky<S>`, which wraps any other strategy and keeps sites
+(`strategy::site(host)`) on one endpoint.
 
 **Below HTTP**, `ClientBuilder::build_connector()` gives a `Connector`:
 `connector.connect(host, port)` opens a raw TCP stream through the pool, and

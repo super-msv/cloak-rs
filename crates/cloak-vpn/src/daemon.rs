@@ -1258,6 +1258,10 @@ impl Daemon {
             "interface": config.network.interface,
             "block_ipv6": config.block_ipv6,
             "udp": config.udp,
+            // Where the system's DNS should point while it's up, and which
+            // version is running: for `cloak doctor`.
+            "dns_server": config.network.gateway().to_string(),
+            "version": env!("CARGO_PKG_VERSION"),
         });
         let mut data = data;
         // For settings screens (`rules` there is the list, not the count).

@@ -80,12 +80,12 @@ async fn run_sends_program_traffic_through_the_vpn() {
         return;
     }
     let dir = write_configs(&[fake_server("alpha").await, fake_server("beta").await]);
-    // Each curl is a new connection, and so the next endpoint.
+    // Each curl is a new connection, and so (not sticky) the next endpoint.
     let script = format!(
         "curl -s http://{SERVER_IP}/; curl -s http://{SERVER_IP}/; curl -s http://{SERVER_IP}/big | wc -c"
     );
     let o = cloak_tunnel("run", &dir)
-        .args(["--", "sh", "-c", &script])
+        .args(["--sticky", "0", "--", "sh", "-c", &script])
         .output()
         .await
         .unwrap();
