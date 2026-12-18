@@ -1,10 +1,10 @@
 # cloak
 
-> cloak sends each new connection through a different VPN server, picked from every provider you use: one request, one program, or your whole machine. It uses the WireGuard keys from VPN subscriptions you already have (IVPN, Proton VPN, Mullvad, NordVPN, Surfshark, Windscribe, AirVPN, OVPN, AzireVPN, Private Internet Access, or any WireGuard config). It also sends files and chat between two people, end to end encrypted. Open source, MIT, written in Rust, with Python bindings.
+> cloak sends each site you reach through a different VPN server, picked from every provider you use, and keeps it while you use it: one request, one program, or your whole machine. It uses the WireGuard keys from VPN subscriptions you already have (IVPN, Proton VPN, Mullvad, NordVPN, Surfshark, Windscribe, AirVPN, OVPN, AzireVPN, Private Internet Access, or any WireGuard config). It also sends files and chat between two people, end to end encrypted. Open source, MIT, written in Rust, with Python bindings.
 
 Key facts:
 
-- cloak is not a VPN service. It loads every server your VPN subscriptions offer and gives each new TCP connection its own, with a strategy you choose: round robin, sequential, random, weighted by provider, sticky per site, or your own.
+- cloak is not a VPN service. It loads every server your VPN subscriptions offer and gives each site its own (by default; it keeps it for 20 minutes of quiet), with a strategy you choose: round robin, sequential, random, weighted by provider, or your own; `--sticky 0` gives every connection a fresh pick.
 - Userspace WireGuard (boringtun and smoltcp). Names are resolved by the VPN's own DNS, inside the tunnel. If no tunnel works, the connection fails: nothing falls back to your real address.
 - `cloak curl` (crate cloak-curl): a curl-like tool, a new server per request.
 - `cloak run`, `cloak socks`, `cloak connect` (crate cloak-tunnel): any program through the pool (Linux only for `run`), a local SOCKS5 proxy, and a `ProxyCommand` for SSH and git. No root needed.

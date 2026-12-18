@@ -3,19 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>cloak: every connection through a different VPN server</title>
+<title>cloak: every site through a different VPN server</title>
 <meta name="description" content="cloak sends each new connection through a different VPN server: one request, one program, or your whole machine. Ad and tracker blocking, per-app rules, a live monitor, and end-to-end encrypted file transfer and chat. Open source, MIT.">
 <meta name="referrer" content="no-referrer">
-<meta property="og:title" content="cloak: every connection, a different exit">
+<meta property="og:title" content="cloak: every site, a different exit">
 <meta property="og:description" content="Rotating VPN tunnels for curl, any program, or your whole machine. Ad blocking, per-app rules, a live monitor. Open source.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://cloak-rs.com/">
 <meta property="og:image" content="https://cloak-rs.com/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="cloak: every connection through a different VPN server. Windows, macOS, Linux.">
+<meta property="og:image:alt" content="cloak: every site through a different VPN server. Windows, macOS, Linux.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="cloak: every connection, a different exit">
+<meta name="twitter:title" content="cloak: every site, a different exit">
 <meta name="twitter:description" content="Rotating VPN tunnels for curl, any program, or your whole machine. Ad blocking, per-app rules, a live monitor. Open source.">
 <meta name="twitter:image" content="https://cloak-rs.com/og.png">
 <meta name="theme-color" content="#05040c">
@@ -55,7 +55,7 @@
   <div class="hud" aria-hidden="true"><span class="tl">// cloak&nbsp;&nbsp;round-robin</span><span class="tr" data-clock>T+00.00&nbsp;&nbsp;SIG ||||</span><span class="bl" data-hex>CLOAK // 000000000000</span><span class="br" data-exits>EXITS 2,114 · COUNTRIES 61</span></div>
   <div class="wrap">
     <div class="eyebrow" data-reveal="blur"><b>NEW</b> cloak send &nbsp;//&nbsp; files and chat, end to end encrypted</div>
-    <h1 data-decode><span class="neon-c">Every connection</span> <span class="neon-m">a different exit.</span></h1>
+    <h1 data-decode><span class="neon-c">Every site</span> <span class="neon-m">a different exit.</span></h1>
     <p class="lede" data-reveal="up" style="--d:.35s">cloak sends each new connection through a different VPN server, picked from every provider you use. One request, one program, or your whole machine. With ad blocking, per-app rules, and a live view of everything leaving your computer.</p>
     <div class="cta" data-reveal="up" style="--d:.5s">
       <div class="install"><span class="p">$</span><code id="cmd">cargo install cloak-cli</code><button class="copy" data-copy="cargo install cloak-cli">Copy</button></div>
@@ -95,7 +95,7 @@
   </div>
   <div class="wrap" style="margin-top:4rem">
     <div class="trio">
-      <div class="panel" data-reveal="up"><div class="icon"><svg viewBox="0 0 24 24"><path d="M4 12h16M12 4l8 8-8 8"/></svg></div><h3>A new exit for each connection</h3><p>Every TCP connection picks its own server across all your providers. Pin a site to one exit with <code>--sticky</code>, or only exit in the countries you choose.</p></div>
+      <div class="panel" data-reveal="up"><div class="icon"><svg viewBox="0 0 24 24"><path d="M4 12h16M12 4l8 8-8 8"/></svg></div><h3>A different exit for each site</h3><p>Each site gets its own server across all your providers, and keeps it while you use it, so sites can't link your visits by address and none sees you hop around. Rotate on every connection with <code>--sticky 0</code>, or only exit in the countries you choose.</p></div>
       <div class="panel" data-reveal="up" style="--d:.1s"><div class="icon"><svg viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div><h3>No leaks, by construction</h3><p>Names are resolved by the VPN's own DNS, inside the tunnel. The system-wide mode adds a kill switch that holds even if cloak crashes.</p></div>
       <div class="panel" data-reveal="up" style="--d:.2s"><div class="icon"><svg viewBox="0 0 24 24"><path d="M12 3v18M3 12h18"/><circle cx="12" cy="12" r="9"/></svg></div><h3>Userspace WireGuard</h3><p>Built on boringtun and smoltcp. Tunnels open lazily and close when idle, so ten thousand servers cost nothing until used. No root for the tools.</p></div>
     </div>
@@ -349,7 +349,7 @@ cloak.contacts()</pre></div>
     </div>
     <ol class="spec" data-reveal="up">
       <li>Userspace WireGuard</li>
-      <li>A new exit per connection</li>
+      <li>A different exit per site</li>
       <li>10 providers built in</li>
       <li>Ads &amp; trackers blocked</li>
       <li>Rules per host, app &amp; user</li>

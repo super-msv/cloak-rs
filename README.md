@@ -1,6 +1,6 @@
 # cloak
 
-[![cloak: every connection, a different exit](site/hero.png)](https://cloak-rs.com/)
+[![cloak: every site, a different exit](site/hero.png)](https://cloak-rs.com/)
 
 [![Website](https://img.shields.io/badge/website-cloak--rs.com-7c5cff)](https://cloak-rs.com/)
 [![crates.io](https://img.shields.io/crates/v/cloak-cli.svg?label=cloak-cli)](https://crates.io/crates/cloak-cli)
