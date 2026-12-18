@@ -1705,6 +1705,12 @@ const KINDS = [["all", "All"], ["vpn", "VPN"], ["direct", "Direct"], ["blocked",
 async function vpnPoll() {
   try { S.vpn.info = await call("vpn_info"); }
   catch (e) { S.vpn.info = null; }
+  // While it's off, its settings are read from what it kept (and changed
+  // here, for it to take when it starts).
+  if (S.vpn.info && S.vpn.info.state === "off") {
+    try { S.vpn.off = await call("vpn_settings"); S.vpn.offErr = null; }
+    catch (e) { S.vpn.off = null; S.vpn.offErr = e.message; }
+  }
   renderVpnEntry();
   return S.vpn.info;
 }
@@ -1758,6 +1764,15 @@ function vpnView() {
 }
 
 async function vpnDo(request, ok) {
+  if (S.vpn.info && S.vpn.info.state === "off") {
+    try {
+      await call("vpn_settings_change", { request });
+      toast("Saved. The VPN uses it when you turn it on.");
+      await vpnPoll();
+      if (S.open === "vpn") drawVpn();
+    } catch (e) { toast(e.message, true); }
+    return;
+  }
   try {
     const r = await call("vpn_request", { request });
     if (!r.ok) throw new Error(r.text || "it said no");
@@ -1800,26 +1815,31 @@ function drawVpn() {
     head.append(stop);
   }
   const body = h("div", { class: "vpn-body" });
+  const tab = S.vpn.tab || "overview";
   if (!info) body.append(h("div", { class: "vpn-hero" }, h("p", { class: "lede", text: "The VPN can't be reached from here." })));
-  else if (state === "on") {
-    const tab = S.vpn.tab || "overview";
+  else if (state === "locked") body.append(vpnLocked(info), vpnProviders(info));
+  else {
+    // On or off, the same settings: off, they're kept for when it starts.
     body.append(h("div", { class: "vtabs" }, segmented(VPN_TABS, tab, (v) => { S.vpn.tab = v; drawVpn(); })));
-    const st = info.status || {};
-    if (tab === "overview") body.append(vpnControls(info), vpnTraffic());
-    else if (tab === "hosts") body.append(hostsTab(st));
-    else if (tab === "lists") body.append(listsTab(st));
-    else if (tab === "rules") body.append(rulesTab(st));
-    else body.append(advancedTab(st, info));
+    const st = state === "on" ? info.status || {} : S.vpn.off;
+    if (tab === "overview") {
+      if (state === "on") body.append(vpnControls(info), vpnTraffic());
+      else body.append(vpnOff(info), vpnProviders(info));
+    } else if (!st) body.append(h("div", { class: "pending" }, icon("alert"), h("span", { text: S.vpn.offErr || "Loading…" })));
+    else {
+      if (st.off) body.append(h("p", { class: "help offnote", text: "The VPN is off. Changes here are kept and used when you turn it on." }));
+      if (tab === "hosts") body.append(hostsTab(st));
+      else if (tab === "lists") body.append(listsTab(st));
+      else if (tab === "rules") body.append(rulesTab(st));
+      else body.append(advancedTab(st, info));
+    }
   }
-  else if (state === "locked") body.append(vpnLocked(info));
-  else body.append(vpnOff(info));
-  if (info && state !== "on") body.append(vpnProviders(info));
   const was = view.querySelector(".vpn-body");
   const top = was && was.dataset.tab === (S.vpn.tab || "overview") ? was.scrollTop : 0;
   body.dataset.tab = S.vpn.tab || "overview";
   view.replaceChildren(head, body);
   body.scrollTop = top;
-  if (state === "on" && (S.vpn.tab || "overview") === "overview") renderEvents(true);
+  if (state === "on" && tab === "overview") renderEvents(true);
 }
 
 function vpnSub(info) {
@@ -1842,6 +1862,7 @@ function ago(secs) {
 function vpnOff(info) {
   const ready = info.configured.length > 0;
   const go = h("button", { class: "power", disabled: !ready, onclick: () => vpnStart(null, go) }, icon("power"), h("span", { text: "Turn on the VPN" }));
+  const changed = S.vpn.off && S.vpn.off.changed;
   const names = info.configured.map(([, n]) => n).join(", ");
   return h("div", { class: "vpn-hero" },
     go,
@@ -1849,6 +1870,7 @@ function vpnOff(info) {
     h("p", { class: "lede", text: ready
       ? `Your whole computer's connections go through ${names}, on tunnels that change as you go. Ads and trackers are blocked. Your system asks for an administrator's password to start it.`
       : "cloak uses the VPN you already pay for. Choose your provider below and give it the WireGuard file or login it asks for." }),
+    changed ? h("p", { class: "help", text: "You've changed its hosts, lists, rules or settings: it starts with them." }) : null,
     ready ? h("button", { class: "linkish", text: "Or just watch and block, without a VPN", onclick: (e) => vpnStart("direct", null) }) : null,
     ready ? h("button", { class: "linkish quiet", text: "Network not working since the VPN stopped? Put it back", onclick: async () => {
       try { await call("vpn_restore"); toast("Your network is back to normal"); }
@@ -2185,11 +2207,13 @@ function listsTab(st) {
   return h("div", { class: "vtab" },
     h("section", { class: "vset" },
       h("div", { class: "panel" }, h("div", { class: "switch" }, h("div", { class: "txt" }, h("b", { text: "Blocking" }),
-        h("span", { text: `${(st.blocked_domains || 0).toLocaleString()} domains blocked for every app, by answering their lookups with “no such name”.` })), master))),
+        h("span", { text: st.off
+          ? "Blocks the domains on the lists below for every app, by answering their lookups with “no such name”."
+          : `${(st.blocked_domains || 0).toLocaleString()} domains blocked for every app, by answering their lookups with “no such name”.` })), master))),
     h("section", { class: "vset" }, h("h3", { text: "Lists" }),
       h("div", { class: "panel" }, ...presets.map((p) => row(p.name, p.description.replace(/`/g, ""), active.has(p.name))))),
     h("section", { class: "vset" }, h("h3", { text: "Your own lists" }),
-      h("p", { class: "help", text: "Any list of domains or hosts file, by address. It's downloaded through the VPN and refreshed now and then." }),
+      h("p", { class: "help", text: "Any list of domains or hosts file, by address. The VPN downloads it through itself and refreshes it now and then." }),
       h("div", { class: "addline" }, url, h("button", { class: "btn", onclick: addUrl }, icon("plus"), "Add")),
       custom.length ? h("div", { class: "panel" }, ...custom.map((c) => row(c, "", true))) : null));
 }
@@ -2283,7 +2307,7 @@ function advancedTab(st, info) {
     block_ipv6: a.block_ipv6 != null ? a.block_ipv6 : st.block_ipv6,
     udp: a.udp != null ? a.udp : st.udp,
   };
-  const pending = want.kill_switch !== st.kill_switch || want.block_ipv6 !== st.block_ipv6 || want.udp !== st.udp;
+  const pending = !st.off && want.kill_switch !== st.kill_switch || want.block_ipv6 !== st.block_ipv6 || want.udp !== st.udp;
   const send = () => vpnDo({ cmd: "advanced", ...want }, "Saved: restart the VPN to use it");
   const toggle = (key, title, text) => {
     const t = h("button", { class: "toggle", role: "switch", "aria-checked": want[key] ? "true" : "false", "aria-label": title });

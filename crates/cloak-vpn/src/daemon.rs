@@ -71,7 +71,8 @@ impl Advanced {
 }
 
 impl Runtime {
-    fn path(config: &Config) -> PathBuf {
+    /// Where the VPN keeps them.
+    pub fn path(config: &Config) -> PathBuf {
         config.network.state_dir.join("runtime.json")
     }
 
@@ -84,11 +85,185 @@ impl Runtime {
 
     fn save(&self, config: &Config) -> io::Result<()> {
         std::fs::create_dir_all(&config.network.state_dir)?;
-        let path = Runtime::path(config);
+        self.write(&Runtime::path(config))
+    }
+
+    /// Reads a file written by [`Runtime::write`].
+    pub fn read(path: &std::path::Path) -> Result<Runtime, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn write(&self, path: &std::path::Path) -> io::Result<()> {
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self).expect("serializable"))?;
         std::fs::rename(tmp, path)
     }
+
+    /// Checks these against the config file and makes them the ones the
+    /// VPN starts with (`up --runtime`: changes made in the desktop app
+    /// while the VPN was off).
+    pub fn adopt(&self, config: &Config) -> Result<(), String> {
+        self.check(config)?;
+        self.save(config)
+            .map_err(|e| format!("saving the changes: {e}"))
+    }
+
+    fn check(&self, config: &Config) -> Result<(), String> {
+        // The advanced settings don't change what rules and lists mean.
+        compile(config, self)?;
+        cloak_policy::blocklist::resolve(&block_lists(config, self))?;
+        Ok(())
+    }
+
+    /// Makes a lasting change as the running VPN would, for when it isn't
+    /// running: hosts, lists, rules, the default route and the network
+    /// settings. Anything else needs it running.
+    pub fn change(&mut self, config: &Config, request: Request) -> Result<String, String> {
+        let normalize = |hosts: &[String]| -> Vec<String> {
+            hosts
+                .iter()
+                .map(|h| cloak_policy::rules::normalize_pattern(h))
+                .collect()
+        };
+        let before = self.clone();
+        let text = match request {
+            Request::Set {
+                profile: None,
+                ref args,
+                route: Some(ref route),
+            } if args.is_empty() => {
+                if route != DIRECT && route != BLOCK && !config.profile_names().contains(route) {
+                    return Err(format!("no profile named `{route}`"));
+                }
+                self.route = Some(route.clone());
+                format!("default route: {route}")
+            }
+            Request::Reset { profile: None } => {
+                self.route = None;
+                self.overrides.clear();
+                "back to the configured settings".into()
+            }
+            Request::BlockOn | Request::BlockOff => {
+                let on = matches!(request, Request::BlockOn);
+                self.blocking = Some(on);
+                if on { "blocking on" } else { "blocking off" }.into()
+            }
+            Request::BlockAdd { ref lists } | Request::BlockRemove { ref lists } => {
+                let add = matches!(request, Request::BlockAdd { .. });
+                cloak_policy::blocklist::resolve(lists)?;
+                for l in lists {
+                    self.added_lists.retain(|x| x != l);
+                    self.removed_lists.retain(|x| x != l);
+                    if add {
+                        self.added_lists.push(l.clone());
+                        self.blocking = Some(true);
+                    } else {
+                        self.removed_lists.push(l.clone());
+                    }
+                }
+                format!(
+                    "{} {}",
+                    if add { "added" } else { "removed" },
+                    lists.join(", ")
+                )
+            }
+            Request::Allow {
+                ref hosts,
+                seconds: None,
+            } => {
+                let hosts = normalize(hosts);
+                for h in &hosts {
+                    self.deny.retain(|x| x != h);
+                    if !self.allow.contains(h) {
+                        self.allow.push(h.clone());
+                    }
+                }
+                format!("always allowing {}", hosts.join(", "))
+            }
+            Request::Deny { ref hosts } | Request::Unlist { ref hosts } => {
+                let deny = matches!(request, Request::Deny { .. });
+                let hosts = normalize(hosts);
+                for h in &hosts {
+                    self.allow.retain(|x| x != h);
+                    self.deny.retain(|x| x != h);
+                    if deny {
+                        self.deny.push(h.clone());
+                    }
+                }
+                if deny {
+                    format!("always blocking {}", hosts.join(", "))
+                } else {
+                    format!("{} no longer on your allow or deny list", hosts.join(", "))
+                }
+            }
+            Request::Rules { rules } => {
+                self.rules = rules;
+                "rules saved".into()
+            }
+            Request::Advanced {
+                kill_switch,
+                block_ipv6,
+                udp,
+            } => {
+                self.advanced = Advanced {
+                    kill_switch,
+                    block_ipv6,
+                    udp,
+                };
+                "saved: these apply when the VPN next starts".into()
+            }
+            _ => return Err("that needs the VPN running".into()),
+        };
+        if let Err(e) = self.check(config) {
+            *self = before;
+            return Err(e);
+        }
+        Ok(text)
+    }
+}
+
+/// What a settings screen shows, the VPN running or not: the changes kept
+/// by the VPN, and what the config file says (which only an administrator
+/// can edit).
+pub fn settings(config: &Config, runtime: &Runtime) -> serde_json::Value {
+    serde_json::json!({
+        "allow": runtime.allow,
+        "deny": runtime.deny,
+        "config_allow": config.block.allow,
+        "config_deny": config.block.deny,
+        "rules": runtime.rules,
+        "config_rules": config.rules,
+        "added_lists": runtime.added_lists,
+        "removed_lists": runtime.removed_lists,
+        "config_lists": config.block.lists,
+        "presets": cloak_policy::blocklist::PRESETS.iter()
+            .map(|p| serde_json::json!({"name": p.name, "description": p.description}))
+            .collect::<Vec<_>>(),
+        "profile_names": config.profile_names(),
+        "advanced": runtime.advanced,
+    })
+}
+
+/// [`settings`] plus what the VPN would run with, for when it's off.
+pub fn settings_off(config: &Config, runtime: &Runtime) -> serde_json::Value {
+    let a = &runtime.advanced;
+    let mut v = settings(config, runtime);
+    let extra = serde_json::json!({
+        "default": runtime.route.clone().unwrap_or_else(|| config.default.clone()),
+        "blocking": runtime.blocking.unwrap_or(config.block.enabled),
+        "lists": block_lists(config, runtime).iter()
+            .map(|l| serde_json::json!({"name": l, "domains": null}))
+            .collect::<Vec<_>>(),
+        "kill_switch": a.kill_switch.unwrap_or(config.kill_switch),
+        "block_ipv6": a.block_ipv6.unwrap_or(config.block_ipv6),
+        "udp": a.udp.unwrap_or(config.udp),
+        "off": true,
+    });
+    for (k, val) in extra.as_object().expect("object") {
+        v[k] = val.clone();
+    }
+    v
 }
 
 /// Temporary changes, forgotten on restart.
@@ -717,6 +892,14 @@ impl Daemon {
         send(&mut write, &response).await
     }
 
+    /// A lasting change, checked against the configuration, then saved.
+    fn change(&self, request: Request) -> Result<String, String> {
+        let config = self.config();
+        let text = self.runtime.lock().unwrap().change(&config, request)?;
+        self.save_runtime()?;
+        Ok(text)
+    }
+
     fn save_runtime(&self) -> Result<(), String> {
         self.runtime
             .lock()
@@ -827,31 +1010,14 @@ impl Daemon {
             }
             Request::BlockOn | Request::BlockOff => {
                 let on = matches!(request, Request::BlockOn);
-                self.runtime.lock().unwrap().blocking = Some(on);
-                self.save_runtime()?;
+                self.change(request)?;
                 if on {
                     self.pauses.lock().unwrap().blocking = None;
                 }
                 Response::ok(if on { "blocking on" } else { "blocking off" })
             }
-            Request::BlockAdd { ref lists } | Request::BlockRemove { ref lists } => {
-                let add = matches!(request, Request::BlockAdd { .. });
-                let lists = lists.clone();
-                cloak_policy::blocklist::resolve(&lists)?;
-                {
-                    let mut rt = self.runtime.lock().unwrap();
-                    for l in &lists {
-                        rt.added_lists.retain(|x| x != l);
-                        rt.removed_lists.retain(|x| x != l);
-                        if add {
-                            rt.added_lists.push(l.clone());
-                            rt.blocking = Some(true);
-                        } else {
-                            rt.removed_lists.push(l.clone());
-                        }
-                    }
-                }
-                self.save_runtime()?;
+            Request::BlockAdd { .. } | Request::BlockRemove { .. } => {
+                self.change(request)?;
                 Response::ok(self.load_blocklists(true).await)
             }
             Request::BlockRefresh => {
@@ -883,44 +1049,19 @@ impl Daemon {
                         ))
                     }
                     None => {
-                        {
-                            let mut rt = self.runtime.lock().unwrap();
-                            for h in &hosts {
-                                rt.deny.retain(|x| x != h);
-                                if !rt.allow.contains(h) {
-                                    rt.allow.push(h.clone());
-                                }
-                            }
-                        }
-                        self.save_runtime()?;
+                        let text = self.change(Request::Allow {
+                            hosts,
+                            seconds: None,
+                        })?;
                         self.load_blocklists(false).await;
-                        Response::ok(format!("always allowing {}", hosts.join(", ")))
+                        Response::ok(text)
                     }
                 }
             }
-            Request::Deny { ref hosts } | Request::Unlist { ref hosts } => {
-                let deny = matches!(request, Request::Deny { .. });
-                let hosts: Vec<String> = hosts
-                    .iter()
-                    .map(|h| cloak_policy::rules::normalize_pattern(h))
-                    .collect();
-                {
-                    let mut rt = self.runtime.lock().unwrap();
-                    for h in &hosts {
-                        rt.allow.retain(|x| x != h);
-                        rt.deny.retain(|x| x != h);
-                        if deny {
-                            rt.deny.push(h.clone());
-                        }
-                    }
-                }
-                self.save_runtime()?;
+            Request::Deny { .. } | Request::Unlist { .. } => {
+                let text = self.change(request)?;
                 self.load_blocklists(false).await;
-                Response::ok(if deny {
-                    format!("always blocking {}", hosts.join(", "))
-                } else {
-                    format!("{} no longer on your allow or deny list", hosts.join(", "))
-                })
+                Response::ok(text)
             }
             Request::Explain {
                 host,
@@ -978,33 +1119,14 @@ impl Daemon {
                 let blocking = self.load_blocklists(true).await;
                 Response::ok(format!("reloaded\n{}\n{blocking}", report.join("\n")))
             }
-            Request::Rules { rules } => {
-                let old = {
-                    let mut rt = self.runtime.lock().unwrap();
-                    std::mem::replace(&mut rt.rules, rules)
-                };
-                if let Err(e) = self.recompile() {
-                    self.runtime.lock().unwrap().rules = old;
-                    return Err(e);
-                }
-                self.save_runtime()?;
+            Request::Rules { .. } => {
+                self.change(request)?;
+                self.recompile()?;
                 // A rule may send things to a profile not connected yet.
                 let report = self.connect_profiles(None).await?;
                 Response::ok(format!("rules saved\n{}", report.join("\n")))
             }
-            Request::Advanced {
-                kill_switch,
-                block_ipv6,
-                udp,
-            } => {
-                self.runtime.lock().unwrap().advanced = Advanced {
-                    kill_switch,
-                    block_ipv6,
-                    udp,
-                };
-                self.save_runtime()?;
-                Response::ok("saved: these apply when the VPN next starts")
-            }
+            Request::Advanced { .. } => Response::ok(self.change(request)?),
             Request::Shutdown => {
                 self.shutdown.notify_one();
                 Response::ok("stopping")
@@ -1107,25 +1229,16 @@ impl Daemon {
             "counters": counters,
             "kill_switch": config.kill_switch,
             "interface": config.network.interface,
-            // For settings screens: what's changed here, and what the
-            // config file says (which only root can edit).
-            "allow": runtime.allow,
-            "deny": runtime.deny,
-            "config_allow": config.block.allow,
-            "config_deny": config.block.deny,
-            "rules": runtime.rules,
-            "config_rules": config.rules,
-            "added_lists": runtime.added_lists,
-            "removed_lists": runtime.removed_lists,
-            "config_lists": config.block.lists,
-            "presets": cloak_policy::blocklist::PRESETS.iter()
-                .map(|p| serde_json::json!({"name": p.name, "description": p.description}))
-                .collect::<Vec<_>>(),
-            "profile_names": config.profile_names(),
             "block_ipv6": config.block_ipv6,
             "udp": config.udp,
-            "advanced": runtime.advanced,
         });
+        let mut data = data;
+        // For settings screens (`rules` there is the list, not the count).
+        for (k, v) in settings(&config, &runtime).as_object().expect("object") {
+            data[k] = v.clone();
+        }
+        // So the desktop app can keep a copy to start with next time.
+        data["runtime"] = serde_json::to_value(&runtime).unwrap_or_default();
         let mut text = format!(
             "cloak-vpn up for {}; unmatched connections go to: {}{}\n",
             human_duration(self.started.elapsed().as_secs()),
@@ -1339,5 +1452,107 @@ mod tests {
         .unwrap();
         let back: Runtime = serde_json::from_str(&json).unwrap();
         assert_eq!(back.advanced, a);
+    }
+
+    #[test]
+    fn changes_while_off_are_checked_and_shown() {
+        let config =
+            Config::parse("[block]\nlists = [\"ads\"]\ndeny = [\"file.example\"]\n").unwrap();
+        let mut rt = Runtime::default();
+        rt.change(
+            &config,
+            Request::Deny {
+                hosts: vec!["Tracker.Example".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(rt.deny, ["tracker.example"]);
+        // Allowing a denied host moves it.
+        rt.change(
+            &config,
+            Request::Allow {
+                hosts: vec!["tracker.example".into()],
+                seconds: None,
+            },
+        )
+        .unwrap();
+        assert!(rt.deny.is_empty());
+        assert_eq!(rt.allow, ["tracker.example"]);
+        rt.change(
+            &config,
+            Request::BlockRemove {
+                lists: vec!["ads".into()],
+            },
+        )
+        .unwrap();
+        rt.change(
+            &config,
+            Request::BlockAdd {
+                lists: vec!["threats".into()],
+            },
+        )
+        .unwrap();
+        assert!(
+            rt.change(
+                &config,
+                Request::BlockAdd {
+                    lists: vec!["no-such-list".into()]
+                }
+            )
+            .is_err()
+        );
+        // A rule to a profile that doesn't exist is refused, and nothing changes.
+        let bad = cloak_policy::RuleConfig {
+            hosts: vec!["x.example".into()],
+            route: "nowhere".into(),
+            ..Default::default()
+        };
+        assert!(
+            rt.change(&config, Request::Rules { rules: vec![bad] })
+                .is_err()
+        );
+        assert!(rt.rules.is_empty());
+        rt.change(
+            &config,
+            Request::Advanced {
+                kill_switch: Some(false),
+                block_ipv6: None,
+                udp: None,
+            },
+        )
+        .unwrap();
+        // Temporary things need it running.
+        assert!(
+            rt.change(
+                &config,
+                Request::Allow {
+                    hosts: vec!["a.example".into()],
+                    seconds: Some(60)
+                }
+            )
+            .is_err()
+        );
+
+        let v = settings_off(&config, &rt);
+        assert_eq!(v["off"], true);
+        assert_eq!(v["kill_switch"], false);
+        assert_eq!(v["config_deny"][0], "file.example");
+        let lists: Vec<&str> = v["lists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(lists, ["threats"]);
+
+        // What the app hands to `up --runtime`.
+        let dir = std::env::temp_dir().join(format!("cloak-rt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("changes.json");
+        rt.write(&file).unwrap();
+        let back = Runtime::read(&file).unwrap();
+        assert_eq!(back.allow, rt.allow);
+        assert_eq!(back.advanced, rt.advanced);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

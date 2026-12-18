@@ -22,6 +22,8 @@ const SCENES = {
   "vpn-rule": () => { S.vpn.tab = "rules"; setTimeout(() => { vpnView(); setTimeout(() => ruleSheet(S.vpn.info.status, S.vpn.info.status.rules[1], () => {}), 300); }, 100); },
   "vpn-advanced": () => { S.vpn.tab = "advanced"; setTimeout(() => vpnView(), 100); },
   "vpn-off": () => { window.MOCK_VPN = "off"; setTimeout(() => vpnView(), 100); },
+  "vpn-off-lists": () => { window.MOCK_VPN = "off"; S.vpn.tab = "lists"; setTimeout(() => vpnView(), 100); },
+  "vpn-off-advanced": () => { window.MOCK_VPN = "off"; S.vpn.tab = "advanced"; setTimeout(() => vpnView(), 100); },
   "vpn-none": () => { window.MOCK_VPN = "none"; setTimeout(() => vpnView(), 100); },
   "vpn-locked": () => { window.MOCK_VPN = "locked"; setTimeout(() => vpnView(), 100); },
   "vpn-setup": () => { window.MOCK_VPN = "none"; setTimeout(async () => { await vpnPoll(); vpnSetup(S.vpn.info); }, 100); },

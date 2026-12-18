@@ -133,6 +133,49 @@ pub async fn vpn_request(request: Request) -> Res<Response> {
         .map_err(|e| e.to_string())
 }
 
+/// Changes made while the VPN is off, handed to it when the app starts it
+/// (`up --runtime`).
+fn changes_path() -> Res<PathBuf> {
+    Ok(credentials_dir()?.join("vpn-changes.json"))
+}
+
+/// The hosts, lists, rules and settings to show and change while the VPN is
+/// off: the ones changed here since, else the ones the VPN kept.
+fn offline() -> Res<(Config, cloak_vpn::daemon::Runtime, bool)> {
+    let config = Config::load(&cloak_vpn::config_path())?;
+    let changes = changes_path()?;
+    if changes.exists() {
+        return Ok((config, cloak_vpn::daemon::Runtime::read(&changes)?, true));
+    }
+    let kept = cloak_vpn::daemon::Runtime::path(&config);
+    if kept.exists() && std::fs::read(&kept).is_err() {
+        return Err(format!(
+            "can't read the VPN's saved settings in {}: turn it on to change them",
+            kept.display()
+        ));
+    }
+    let rt = cloak_vpn::daemon::Runtime::load(&config);
+    Ok((config, rt, false))
+}
+
+/// Settings while the VPN is off, in the shape its `status` gives them.
+#[tauri::command]
+pub fn vpn_settings() -> Res<serde_json::Value> {
+    let (config, rt, changed) = offline()?;
+    let mut v = cloak_vpn::daemon::settings_off(&config, &rt);
+    v["changed"] = changed.into();
+    Ok(v)
+}
+
+/// Changes a setting while the VPN is off; it takes them when it starts.
+#[tauri::command]
+pub fn vpn_settings_change(request: Request) -> Res<String> {
+    let (config, mut rt, _) = offline()?;
+    let text = rt.change(&config, request)?;
+    rt.write(&changes_path()?).map_err(|e| e.to_string())?;
+    Ok(text)
+}
+
 /// The executable to start as the VPN: inside an AppImage, the AppImage
 /// itself (its mount isn't root's to read).
 fn exe() -> Res<PathBuf> {
@@ -181,7 +224,18 @@ pub async fn vpn_start(default: Option<String>) -> Res<()> {
         args.push("--default".into());
         args.push(d);
     }
-    start_elevated(&exe, args, &dir).await
+    let changes = changes_path()?;
+    let handing = changes.exists();
+    if handing {
+        args.push("--runtime".into());
+        args.push(changes.display().to_string());
+    }
+    start_elevated(&exe, args, &dir).await?;
+    if handing {
+        // The VPN keeps them now.
+        let _ = std::fs::remove_file(&changes);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

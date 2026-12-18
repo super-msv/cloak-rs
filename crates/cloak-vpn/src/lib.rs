@@ -85,6 +85,11 @@ enum Command {
         /// macOS; what the desktop app asks for when it starts the VPN).
         #[arg(long, value_name = "USER")]
         control_user: Option<String>,
+        /// Start with the hosts, lists, rules and settings in this file
+        /// instead of the ones kept from last time (what the desktop app
+        /// passes on when they were changed while the VPN was off).
+        #[arg(long, value_name = "FILE")]
+        runtime: Option<PathBuf>,
     },
     /// Stop the VPN and put the system's network back as it was.
     Down,
@@ -329,7 +334,7 @@ fn run_as_service() -> Result<(), String> {
         }
         tokio::runtime::Runtime::new()
             .map_err(|e| e.to_string())?
-            .block_on(up(None, false, None))
+            .block_on(up(None, false, None, None))
     })
 }
 
@@ -370,13 +375,15 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
             verbose,
             credentials,
             control_user,
+            runtime,
         } => {
             if foreground {
-                up(default, verbose, control_user).await
+                up(default, verbose, control_user, runtime).await
             } else {
                 let extra = Extra {
                     credentials,
                     control_user,
+                    runtime,
                 };
                 start_background(default, verbose, &extra, reexec).await
             }
@@ -629,6 +636,7 @@ async fn stop_signal() {
 struct Extra {
     credentials: Option<PathBuf>,
     control_user: Option<String>,
+    runtime: Option<PathBuf>,
 }
 
 async fn start_background(
@@ -664,6 +672,9 @@ async fn start_background(
     }
     if let Some(user) = &extra.control_user {
         cmd.args(["--control-user", user]);
+    }
+    if let Some(file) = &extra.runtime {
+        cmd.arg("--runtime").arg(file);
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
@@ -704,6 +715,7 @@ async fn up(
     default: Option<String>,
     verbose: bool,
     control_user: Option<String>,
+    runtime: Option<PathBuf>,
 ) -> Result<(), String> {
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| {
         if verbose {
@@ -729,6 +741,9 @@ async fn up(
     let dir = config.network.runtime_dir.clone();
     if control::request(&dir, &Request::Status).await.is_ok() {
         return Err("already running".into());
+    }
+    if let Some(file) = runtime {
+        daemon::Runtime::read(&file)?.adopt(&config)?;
     }
     if let Some(state) = system::leftover(&dir) {
         tracing::warn!("cleaning up after a previous run that didn't stop properly");

@@ -114,6 +114,8 @@
       setTimeout(() => emit("vpn-events", Array.from({ length: 40 }, (_, i) => fakeEvent(i, t0 - (40 - i) * 1300))), 50);
     },
     vpn_request: () => ({ ok: true, text: "", data: null }),
+    vpn_settings: () => ({ ...status, off: true, changed: true, lists: status.lists.map((l) => ({ name: l.name, domains: null })), advanced: {}, block_ipv6: status.block_ipv6, kill_switch: status.kill_switch, udp: status.udp }),
+    vpn_settings_change: () => "saved",
     autostart: () => false,
     search: ({ query }) => {
       const q = query.toLowerCase();
