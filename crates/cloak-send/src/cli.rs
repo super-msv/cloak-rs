@@ -196,7 +196,7 @@ enum Command {
         #[arg(long, env = "CLOAK_RELAY_LISTEN", default_value = "127.0.0.1:4000")]
         listen: String,
         /// Most the mailboxes hold together, in MB (in memory); past it,
-        /// the oldest items are dropped.
+        /// the biggest mailbox's oldest items are dropped.
         #[arg(long, value_name = "MB", default_value_t = 1024)]
         storage: u64,
     },

@@ -829,7 +829,10 @@ the chat goes live the moment sam runs `cloak chat alex`.
 - **Mailboxes are best effort.** A mailbox holds up to 64 MB (100 items): a
   new item pushes out the oldest ones. And when all mailboxes together reach
   the relay's limit (4 GB on the hosted relay, 1 GB by default for `cloak
-  relay --storage MB`), the oldest items anywhere are dropped first. `cloak
+  relay --storage MB`), the biggest mailbox's oldest items are dropped
+  first. The hosted relay also limits each address (by a hash of it) in
+  connections a minute and in bytes put into and fetched from mailboxes a
+  day. `cloak
   send` and `cloak message` say so when they leave something; for anything
   that matters, send it live (`--wait`).
 - Unlike a live transfer, an item has no forward secrecy: whoever later gets

@@ -139,9 +139,18 @@ private key the other saved; the lower key initiates.
   live as soon as they open it.
 - Best effort, so the hosted relay can't be filled up: a full mailbox drops
   its oldest complete items to make room, and one more Durable Object
-  (`Quota`) counts every complete item in every mailbox; past 4 GB (the free
-  plan has 5 GB) it has the oldest items anywhere dropped. `cloak relay` does
-  the same in memory, 1 GB by default (`--storage`). Senders are told.
+  (`Quota`) counts the bytes in every mailbox as they arrive, unfinished
+  uploads included (and given back when one expires); past 4 GB (the free
+  plan has 5 GB) it has the biggest mailbox's oldest items dropped, so
+  whoever stores the most loses first. `Quota` knows a mailbox only by a
+  hash of its ID (each mailbox's Durable Object is named by that hash).
+  `cloak relay` does the same in memory, 1 GB by default (`--storage`).
+  Senders are told.
+- Per-client limits on the hosted relay: one more Durable Object per client
+  (`Limiter`, named by a SHA-256 of its address, or its /64 for IPv6; the
+  address itself is never stored, and mailboxes never see it) allows 60
+  connections a minute (in memory), and 512 MB put into and 2 GB fetched
+  from mailboxes a day (in storage, deleted a day after the first byte).
 - Trade-off: no forward secrecy. Someone who later gets the recipient's
   private key and kept the ciphertext could read the item. A ratchet would fix
   that at the cost of state on both sides; not worth it for occasional files

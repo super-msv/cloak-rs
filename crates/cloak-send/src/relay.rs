@@ -32,7 +32,11 @@
 //!   each time an item in that mailbox is complete.
 //! - Mailboxes are best effort: a full mailbox drops its oldest complete
 //!   items to make room for a new one, and when all mailboxes together
-//!   pass the relay's storage limit, the oldest items anywhere are dropped.
+//!   (uploads under way included) pass the relay's storage limit, the
+//!   biggest mailbox's oldest items are dropped, complete or not.
+//! - The hosted relay also limits each address: connections a minute
+//!   (`429` past it), and bytes put into and fetched from mailboxes a day
+//!   (an error reply past it).
 
 use std::collections::HashMap;
 use std::io;
@@ -63,7 +67,8 @@ pub const ITEM_MAX: u64 = 32 << 20;
 pub const MAILBOX_MAX: u64 = 64 << 20;
 pub const MAILBOX_ITEMS: usize = 100;
 /// Most all of a `cloak relay`'s mailboxes hold together, by default (in
-/// memory); past it, the oldest items are dropped. The hosted relay's is 4 GB.
+/// memory); past it, the biggest mailbox's oldest items are dropped. The
+/// hosted relay's is 4 GB.
 pub const STORAGE_MAX: u64 = 1 << 30;
 /// How long a mailbox keeps an item.
 pub const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -305,7 +310,10 @@ async fn mailbox(hub: &Hub, id: &str, mut ws: Ws) -> io::Result<()> {
             });
             match msg {
                 Message::Binary(data) => match chunk(items, &data) {
-                    Ok(()) => vec![],
+                    Ok(()) => {
+                        evict(&mut boxes, hub.storage_max);
+                        vec![]
+                    }
                     Err(e) => vec![reply_error(&e)],
                 },
                 Message::Text(text) => match serde_json::from_str::<Command>(&text) {
@@ -367,26 +375,21 @@ async fn watch(hub: &Hub, id: &str, mut ws: Ws) -> io::Result<()> {
     result
 }
 
-/// Drops the oldest complete items, in any mailbox, until all of them
-/// together fit in `max`.
+/// Drops the biggest mailbox's oldest items (complete or not) until all
+/// mailboxes together fit in `max`: whoever stores the most loses first.
 fn evict(boxes: &mut HashMap<String, Vec<Item>>, max: u64) {
-    loop {
-        let total: u64 = boxes.values().flatten().map(|i| i.size).sum();
-        if total <= max {
+    let size = |items: &Vec<Item>| items.iter().map(|i| i.size).sum::<u64>();
+    while boxes.values().map(size).sum::<u64>() > max {
+        let Some(items) = boxes
+            .values_mut()
+            .filter(|items| !items.is_empty())
+            .max_by_key(|items| size(items))
+        else {
             return;
-        }
-        let oldest = boxes
-            .iter()
-            .flat_map(|(b, items)| {
-                items
-                    .iter()
-                    .filter(|i| i.done)
-                    .map(move |i| (i.created, b.clone(), i.id.clone()))
-            })
-            .min();
-        let Some((_, b, id)) = oldest else { return };
-        if let Some(items) = boxes.get_mut(&b) {
-            items.retain(|i| i.id != id);
+        };
+        let oldest = (0..items.len()).min_by_key(|&i| items[i].created);
+        if let Some(i) = oldest {
+            items.remove(i);
         }
     }
 }
@@ -569,21 +572,23 @@ mod tests {
     }
 
     #[test]
-    fn a_full_relay_drops_the_oldest_anywhere() {
+    fn a_full_relay_drops_from_the_biggest_mailbox() {
         let mut boxes = HashMap::new();
         boxes.insert(
             "a".to_string(),
-            vec![item("a1", 100, true, 50), item("a2", 100, true, 10)],
+            vec![
+                item("a1", 100, true, 50),
+                item("a2", 100, false, 10),
+                item("a3", 100, true, 5),
+            ],
         );
-        boxes.insert(
-            "b".to_string(),
-            vec![item("b1", 100, true, 30), item("up", 100, false, 60)],
-        );
+        boxes.insert("b".to_string(), vec![item("b1", 100, true, 60)]);
         evict(&mut boxes, 250);
         let mut left: Vec<_> = boxes.values().flatten().map(|i| i.id.as_str()).collect();
         left.sort();
-        // a1 (oldest complete) and then b1 go; unfinished uploads stay.
-        assert_eq!(left, ["a2", "up"]);
+        // a is biggest: its oldest go (a1, then the upload a2), not b1,
+        // the oldest anywhere.
+        assert_eq!(left, ["a3", "b1"]);
     }
 
     #[test]
