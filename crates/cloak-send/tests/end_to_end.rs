@@ -320,10 +320,10 @@ mod contacts {
     async fn an_impostor_is_refused() {
         let (link, _) = relay().await;
         let (alex, sam_contact, sam, _) = paired(&link).await;
-        // Mallory somehow knows both public keys, so finds their channel,
-        // and waits there pretending to be sam with her own key.
+        // Mallory somehow learned their channel (it takes their shared
+        // secret), and waits there pretending to be sam with her own key.
         let mallory = Identity::generate();
-        let channel = cloak_send::contacts::channel(alex.public(), sam.public());
+        let channel = cloak_send::contacts::channel(&alex, sam.public());
         let mut ws = cloak_send::net::connect(
             &link.relay,
             &link.route,
@@ -380,6 +380,63 @@ mod mailbox {
     }
 
     #[tokio::test]
+    async fn linked_devices_each_get_it() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, sam, alex_contact) = two();
+        // sam's second device, linked over a code.
+        let (code, waiting) = link.open().await.unwrap();
+        let giver = tokio::spawn({
+            let sam = sam.clone();
+            let alex_contact = alex_contact.clone();
+            async move {
+                let mut session = waiting.establish().await.unwrap();
+                cloak_send::give_device(&mut session, &sam, &[alex_contact]).await
+            }
+        });
+        let (mut session, offer) = link.join(&code).await.unwrap();
+        assert_eq!(offer.what, What::Device);
+        let (sam2, contacts) = cloak_send::take_device(&mut session).await.unwrap();
+        giver.await.unwrap().unwrap();
+        assert_eq!(sam2.public(), sam.public());
+        assert_eq!(contacts, std::slice::from_ref(&alex_contact));
+        // The first device, now linked too (as `cloak devices link` saves it).
+        let d1 = dir("device-1");
+        sam2.save(&d1).unwrap();
+        let sam1 = Identity::load_or_create(&d1).unwrap();
+        assert!(sam1.linked());
+        let d2 = dir("device-2");
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("for every device"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        let mut memory = |_: &mailbox::Header| Ok(mailbox::Choice::Memory(1 << 20));
+        for (me, d) in [(&sam1, &d1), (&sam2, &d2)] {
+            let got = mailbox::collect(&link, me, &alex_contact, d, &mut memory, &mut |_, _| {})
+                .await
+                .unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].data.as_deref(), Some(&b"for every device"[..]));
+        }
+        // Once each.
+        let again = mailbox::collect(
+            &link,
+            &sam1,
+            &alex_contact,
+            &d1,
+            &mut memory,
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(again.is_empty());
+    }
+
+    #[tokio::test]
     async fn the_relay_says_when_something_arrives() {
         use std::time::Duration;
         let (link, _) = relay().await;
@@ -406,6 +463,58 @@ mod mailbox {
             .expect("told at once")
             .unwrap();
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn replies_name_the_message_they_answer() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, sam, alex_contact) = two();
+        let d = dir("replies");
+        mailbox::leave_as(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("plan?"),
+            Some("root1"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Reply("in the thread", "root1"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(
+            mailbox::leave(
+                &link,
+                &alex,
+                &sam_contact,
+                Content::Reply("x", "not an id!"),
+                &mut |_, _| {}
+            )
+            .await
+            .is_err()
+        );
+        let got = mailbox::collect(
+            &link,
+            &sam,
+            &alex_contact,
+            &d,
+            &mut |_| Ok(Choice::Memory(65_536)),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].header.id, "root1");
+        assert_eq!(got[0].header.offer.reply_to, None);
+        assert_eq!(got[1].header.offer.reply_to.as_deref(), Some("root1"));
+        assert_eq!(got[1].data.as_deref(), Some(&b"in the thread"[..]));
     }
 
     #[tokio::test]
@@ -556,6 +665,265 @@ mod mailbox {
     }
 
     #[tokio::test]
+    async fn forward_secret_once_prekeys_are_left() {
+        let (link, tap) = relay().await;
+        let (da, ds) = (dir("fs-alex"), dir("fs-sam"));
+        let alex = Identity::load_or_create(&da).unwrap();
+        let sam = Identity::load_or_create(&ds).unwrap();
+        let sam_contact = Contact {
+            name: "sam".into(),
+            key: *sam.public(),
+        };
+        let alex_contact = Contact {
+            name: "alex".into(),
+            key: *alex.public(),
+        };
+        let mut memory = |_: &mailbox::Header| Ok(Choice::Memory(1 << 20));
+        let mut send_and_read = async |text: &str| {
+            mailbox::leave(
+                &link,
+                &alex,
+                &sam_contact,
+                Content::Message(text),
+                &mut |_, _| {},
+            )
+            .await
+            .unwrap();
+            let got =
+                mailbox::collect(&link, &sam, &alex_contact, &ds, &mut memory, &mut |_, _| {})
+                    .await
+                    .unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].data.as_deref(), Some(text.as_bytes()));
+            got[0].forward_secret
+        };
+        // Before sam has left any prekeys: the long-term key alone.
+        assert!(!send_and_read("SECRET one").await);
+        // That collect left them (as pairing does): from now on, forward
+        // secret.
+        assert!(send_and_read("SECRET two").await);
+        assert!(send_and_read("SECRET three").await);
+        assert!(!tap.lock().unwrap().windows(6).any(|w| w == b"SECRET"));
+    }
+
+    /// Two people with folders, each the other's contact.
+    fn two_in(name: &str) -> (Identity, Contact, PathBuf, Identity, Contact, PathBuf) {
+        let (da, ds) = (dir(&format!("{name}-alex")), dir(&format!("{name}-sam")));
+        let alex = Identity::load_or_create(&da).unwrap();
+        let sam = Identity::load_or_create(&ds).unwrap();
+        let sam_contact = Contact {
+            name: "sam".into(),
+            key: *sam.public(),
+        };
+        let alex_contact = Contact {
+            name: "alex".into(),
+            key: *alex.public(),
+        };
+        (alex, sam_contact, da, sam, alex_contact, ds)
+    }
+
+    async fn collect_all(
+        link: &Link,
+        me: &Identity,
+        from: &Contact,
+        d: &Path,
+    ) -> Vec<mailbox::Collected> {
+        mailbox::collect(
+            link,
+            me,
+            from,
+            d,
+            &mut |_| Ok(Choice::Memory(1 << 20)),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn disappearing_messages_are_agreed_in_band() {
+        use cloak_send::timer;
+        let (link, _) = relay().await;
+        let (alex, sam_contact, da, sam, alex_contact, ds) = two_in("timer");
+        mailbox::set_timer(&link, &alex, &sam_contact, &da, 3600)
+            .await
+            .unwrap();
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("gone in an hour"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        // Even when told to leave everything, the change is taken.
+        let got = mailbox::collect(
+            &link,
+            &sam,
+            &alex_contact,
+            &ds,
+            &mut |_| Ok(Choice::Leave),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].header.offer.what, What::Timer);
+        let s = timer::Setting::parse(got[0].data.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            timer::notice("alex", s.secs),
+            "alex set messages to disappear after 1 hour"
+        );
+        assert_eq!(timer::for_contact(&ds, alex.public()), 3600);
+        let got = collect_all(&link, &sam, &alex_contact, &ds).await;
+        assert_eq!(got[0].header.timer, 3600);
+        assert_eq!(got[0].expires_at(), Some(got[0].header.at + 3600));
+        // sam's replies carry it too; sam turns it off for both.
+        mailbox::leave(
+            &link,
+            &sam,
+            &alex_contact,
+            Content::Message("ok"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        mailbox::set_timer(&link, &sam, &alex_contact, &ds, 0)
+            .await
+            .unwrap();
+        let got = collect_all(&link, &alex, &sam_contact, &da).await;
+        assert_eq!(got[0].expires_at(), Some(got[0].header.at + 3600));
+        assert_eq!(got[1].header.offer.what, What::Timer);
+        assert_eq!(timer::for_contact(&da, sam.public()), 0);
+        assert!(
+            mailbox::set_timer(&link, &sam, &alex_contact, &ds, 5)
+                .await
+                .is_err()
+        );
+    }
+
+    /// Linking a device from one in use: until the new one has prekeys,
+    /// items also have a slot for the long-term key; then each device has
+    /// its own prekeys, and items are forward secret on both.
+    #[tokio::test]
+    async fn linked_devices_get_their_own_prekeys() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, da, sam1, alex_contact, d1) = two_in("linked-fs");
+        collect_all(&link, &sam1, &alex_contact, &d1).await;
+        let (code, waiting) = link.open().await.unwrap();
+        let giver = tokio::spawn({
+            let sam1 = sam1.clone();
+            let alex_contact = alex_contact.clone();
+            async move {
+                let mut session = waiting.establish().await.unwrap();
+                cloak_send::give_device(&mut session, &sam1, &[alex_contact]).await
+            }
+        });
+        let (mut session, _) = link.join(&code).await.unwrap();
+        let (sam2, _) = cloak_send::take_device(&mut session).await.unwrap();
+        giver.await.unwrap().unwrap();
+        let d2 = dir("linked-fs-2");
+        sam2.save(&d2).unwrap();
+        let sam2 = Identity::load_or_create(&d2).unwrap();
+        let sam1 = sam1.as_linked();
+        sam1.save(&d1).unwrap();
+        // The first device says a device is being linked.
+        collect_all(&link, &sam1, &alex_contact, &d1).await;
+        let say = async |me: &Identity, text: &str| {
+            mailbox::leave(
+                &link,
+                me,
+                &sam_contact,
+                Content::Message(text),
+                &mut |_, _| {},
+            )
+            .await
+            .unwrap()
+        };
+        say(&alex, "meanwhile").await;
+        for (me, d) in [(&sam1, &d1), (&sam2, &d2)] {
+            let got = collect_all(&link, me, &alex_contact, d).await;
+            assert_eq!(got[0].data.as_deref(), Some(&b"meanwhile"[..]));
+            assert!(!got[0].forward_secret);
+        }
+        // Each has prekeys now, and the first device knows the second.
+        collect_all(&link, &sam1, &alex_contact, &d1).await;
+        let alex = alex.in_dir(&dir("linked-fs-alex-again"));
+        let _ = da;
+        say(&alex, "now").await;
+        for (me, d) in [(&sam1, &d1), (&sam2, &d2)] {
+            let got = collect_all(&link, me, &alex_contact, d).await;
+            assert_eq!(got[0].data.as_deref(), Some(&b"now"[..]));
+            assert!(got[0].forward_secret);
+        }
+    }
+
+    /// A backup restored elsewhere is the same person: it reads what was
+    /// left for them, prekeys and all.
+    #[tokio::test]
+    async fn a_restored_backup_reads_what_was_left() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, _, sam, alex_contact, ds) = two_in("backup");
+        collect_all(&link, &sam, &alex_contact, &ds).await;
+        let mut contacts = cloak_send::contacts::Contacts::load(&ds).unwrap();
+        contacts.add(alex_contact.clone());
+        contacts.save().unwrap();
+        let mut file = Vec::new();
+        cloak_send::backup::write(&ds, "a long passphrase", &mut file).unwrap();
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("after the backup"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        let elsewhere = dir("backup-restored");
+        let got =
+            cloak_send::backup::restore(&elsewhere, "a long passphrase", &mut &file[..], false)
+                .unwrap();
+        assert_eq!(got.contacts, 1);
+        let sam_again = Identity::load_or_create(&elsewhere).unwrap();
+        assert_eq!(sam_again.public(), sam.public());
+        let got = collect_all(&link, &sam_again, &alex_contact, &elsewhere).await;
+        assert_eq!(got[0].data.as_deref(), Some(&b"after the backup"[..]));
+        assert!(got[0].forward_secret);
+    }
+
+    /// Once alex has sent sam something, alex knows sam's post-quantum
+    /// age key (it came with sam's prekeys), and seals with it.
+    #[tokio::test]
+    async fn sealed_post_quantum_for_a_contact() {
+        use cloak_send::seal;
+        let (link, _) = relay().await;
+        let (alex, sam_contact, da, sam, alex_contact, ds) = two_in("seal-pq");
+        let (_, pq) = seal::recipients_for(&da, &alex, &[sam_contact.key]);
+        assert!(!pq, "not known yet");
+        collect_all(&link, &sam, &alex_contact, &ds).await;
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("hi"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        let (to, pq) = seal::recipients_for(&da, &alex, &[sam_contact.key, *alex.public()]);
+        assert!(pq);
+        assert_eq!(to[0], seal::pq_recipient(&sam));
+        let mut sealed = Vec::new();
+        seal::seal_for(&to, &mut &b"quantum-safe"[..], &mut sealed).unwrap();
+        for who in [&sam, &alex] {
+            let mut out = Vec::new();
+            seal::open(who, &mut || unreachable!(), &mut &sealed[..], &mut out).unwrap();
+            assert_eq!(out, b"quantum-safe");
+        }
+    }
+
+    #[tokio::test]
     async fn too_big() {
         let (link, _) = relay().await;
         let (alex, sam_contact, _, _) = two();
@@ -669,5 +1037,307 @@ mod share {
                 .await
                 .expect("closed, not hanging");
         assert!(read.is_err() || buf.is_empty());
+    }
+}
+
+mod resume {
+    use super::*;
+    use cloak_send::session::Kind;
+
+    fn content() -> Vec<u8> {
+        (0..3_000_000u32).map(|n| (n % 251) as u8).collect()
+    }
+
+    /// Receives into `out`; the first progress report.
+    async fn receive_into(link: &Link, source: Source, out: &Path) -> Result<u64, String> {
+        let (code, waiting) = link.open().await.unwrap();
+        let sender = tokio::spawn(async move {
+            let mut session = waiting.establish().await?;
+            transfer::send(&mut session, &source, &mut |_, _| {}).await
+        });
+        let (mut session, offer) = link.join(&code).await.unwrap();
+        assert!(offer.resume);
+        let target = Target::File(out.to_path_buf());
+        let mut first = None;
+        transfer::receive(&mut session, &offer, &target, &mut |n, _| {
+            first.get_or_insert(n);
+        })
+        .await?;
+        sender.await.unwrap()?;
+        Ok(first.unwrap_or(0))
+    }
+
+    #[tokio::test]
+    async fn continues_where_it_stopped() {
+        let (link, _) = relay().await;
+        let dir = temp("resume");
+        let data = content();
+        std::fs::write(dir.join("big.bin"), &data).unwrap();
+        std::fs::write(dir.join(".out.bin.cloak-part"), &data[..1_000_000]).unwrap();
+        let first = receive_into(
+            &link,
+            Source::File(dir.join("big.bin")),
+            &dir.join("out.bin"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, 1_000_000, "it started at what was there");
+        assert_eq!(std::fs::read(dir.join("out.bin")).unwrap(), data);
+        assert!(!dir.join(".out.bin.cloak-part").exists());
+    }
+
+    #[tokio::test]
+    async fn a_different_part_starts_over() {
+        let (link, _) = relay().await;
+        let dir = temp("resume-other");
+        let data = content();
+        std::fs::write(dir.join("big.bin"), &data).unwrap();
+        std::fs::write(dir.join(".out.bin.cloak-part"), vec![7u8; 1_000_000]).unwrap();
+        let first = receive_into(
+            &link,
+            Source::File(dir.join("big.bin")),
+            &dir.join("out.bin"),
+        )
+        .await
+        .unwrap();
+        assert!(first < 1_000_000);
+        assert_eq!(std::fs::read(dir.join("out.bin")).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_keeps_what_arrived() {
+        let (link, _) = relay().await;
+        let dir = temp("resume-drop");
+        let data = content();
+        // A sender that stops partway.
+        let (code, waiting) = link.open().await.unwrap();
+        let partial = data[..500_000].to_vec();
+        let sender = tokio::spawn(async move {
+            let mut session = waiting.establish().await.unwrap();
+            let offer = serde_json::json!({ "what": "file", "name": "big.bin", "size": 3_000_000, "resume": true });
+            session
+                .send(Kind::Offer, offer.to_string().as_bytes())
+                .await
+                .unwrap();
+            let _ = session.recv().await.unwrap();
+            for chunk in partial.chunks(50_000) {
+                session.send(Kind::Data, chunk).await.unwrap();
+            }
+            session.close().await;
+        });
+        let (mut session, offer) = link.join(&code).await.unwrap();
+        let target = Target::File(dir.join("out.bin"));
+        let e = transfer::receive(&mut session, &offer, &target, &mut |_, _| {})
+            .await
+            .unwrap_err();
+        sender.await.unwrap();
+        assert!(e.contains("receive it again"), "{e}");
+        assert_eq!(
+            std::fs::read(dir.join(".out.bin.cloak-part")).unwrap(),
+            &data[..500_000]
+        );
+        // Again, from the real sender: it continues.
+        std::fs::write(dir.join("big.bin"), &data).unwrap();
+        let first = receive_into(
+            &link,
+            Source::File(dir.join("big.bin")),
+            &dir.join("out.bin"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, 500_000);
+        assert_eq!(std::fs::read(dir.join("out.bin")).unwrap(), data);
+    }
+}
+
+mod groups {
+    use super::*;
+    use cloak_send::contacts::{Contact, Contacts, Identity};
+    use cloak_send::group::{self, Change};
+
+    struct Person {
+        me: Identity,
+        dir: PathBuf,
+    }
+
+    fn person(name: &str) -> Person {
+        let dir = temp(&format!("group-{name}"));
+        Person {
+            me: Identity::load_or_create(&dir).unwrap(),
+            dir,
+        }
+    }
+
+    fn knows(a: &Person, name: &str, b: &Person) {
+        let mut list = Contacts::load(&a.dir).unwrap();
+        list.add(Contact {
+            name: name.into(),
+            key: *b.me.public(),
+        });
+        list.save().unwrap();
+    }
+
+    async fn sync(link: &Link, p: &Person) -> Vec<Change> {
+        group::sync(link, &p.dir, &p.me).await.unwrap()
+    }
+
+    async fn read(link: &Link, p: &Person) -> Vec<(String, String)> {
+        group::collect(link, &p.dir, &p.me, None, false)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.from, String::from_utf8(i.content).unwrap()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn members_introduced_by_whoever_adds_them() {
+        let (link, _) = relay().await;
+        let (alex, sam, jo) = (person("alex"), person("sam"), person("jo"));
+        // alex knows both; sam and jo only know alex.
+        knows(&alex, "sam", &sam);
+        knows(&alex, "jo", &jo);
+        knows(&sam, "alex", &alex);
+        knows(&jo, "alex", &alex);
+        let contacts = Contacts::load(&alex.dir).unwrap().list;
+        group::create(&link, &alex.dir, &alex.me, "team", &contacts)
+            .await
+            .unwrap();
+        assert_eq!(
+            sync(&link, &sam).await,
+            [Change::Joined("team".into(), "alex".into())]
+        );
+        assert_eq!(
+            sync(&link, &jo).await,
+            [Change::Joined("team".into(), "alex".into())]
+        );
+        for p in [&alex, &sam, &jo] {
+            sync(&link, p).await;
+        }
+        let team = group::Groups::load(&sam.dir)
+            .unwrap()
+            .get("@team")
+            .unwrap()
+            .clone();
+        group::post(&link, &sam.dir, &team, What::Message, "", b"hi all")
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&link, &jo).await,
+            [("sam (via alex)".to_string(), "hi all".to_string())]
+        );
+        assert_eq!(
+            read(&link, &alex).await,
+            [("sam".to_string(), "hi all".to_string())]
+        );
+        assert!(read(&link, &sam).await.is_empty(), "not your own back");
+        assert!(read(&link, &jo).await.is_empty(), "once");
+
+        // jo is removed: a new epoch, without jo.
+        group::change(&link, &alex.dir, &alex.me, "team", &[], &[*jo.me.public()])
+            .await
+            .unwrap();
+        assert_eq!(sync(&link, &sam).await, [Change::Members("team".into())]);
+        assert_eq!(sync(&link, &jo).await, [Change::Removed("team".into())]);
+        sync(&link, &alex).await;
+        let team = group::Groups::load(&sam.dir)
+            .unwrap()
+            .get("team")
+            .unwrap()
+            .clone();
+        assert_eq!(team.members().len(), 2);
+        group::post(&link, &sam.dir, &team, What::Message, "", b"just us")
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&link, &alex).await,
+            [("sam".to_string(), "just us".to_string())]
+        );
+        assert!(read(&link, &jo).await.is_empty());
+        assert!(group::Groups::load(&jo.dir).unwrap().get("team").is_none());
+    }
+
+    /// Two members of a group, each with the other's keys.
+    async fn a_pair_group(link: &Link, name: &str) -> (Person, Person, group::Group) {
+        let (alex, sam) = (person(&format!("{name}-a")), person(&format!("{name}-s")));
+        knows(&alex, "sam", &sam);
+        knows(&sam, "alex", &alex);
+        let contacts = Contacts::load(&alex.dir).unwrap().list;
+        group::create(link, &alex.dir, &alex.me, "pair", &contacts)
+            .await
+            .unwrap();
+        sync(link, &sam).await;
+        sync(link, &alex).await;
+        let g = group::Groups::load(&alex.dir)
+            .unwrap()
+            .get("pair")
+            .unwrap()
+            .clone();
+        (alex, sam, g)
+    }
+
+    /// Within an epoch, each item has its own key, deleted once read: a
+    /// copy of a member's keys taken afterwards can't read it again.
+    #[tokio::test]
+    async fn read_items_cant_be_read_with_keys_taken_later() {
+        let (link, _) = relay().await;
+        let (alex, sam, g) = a_pair_group(&link, "ratchet").await;
+        for text in ["one", "two"] {
+            group::post(&link, &alex.dir, &g, What::Message, "", text.as_bytes())
+                .await
+                .unwrap();
+        }
+        let got: Vec<String> = read(&link, &sam).await.into_iter().map(|m| m.1).collect();
+        assert_eq!(got, ["one", "two"]);
+        // Someone copies sam's folder now, but for what sam remembers
+        // having read: the keys for those are gone.
+        std::fs::remove_file(sam.dir.join("seen.json")).unwrap();
+        assert!(read(&link, &sam).await.is_empty());
+        // What comes later still reads.
+        group::post(&link, &alex.dir, &g, What::Message, "", b"three")
+            .await
+            .unwrap();
+        let got: Vec<String> = read(&link, &sam).await.into_iter().map(|m| m.1).collect();
+        assert_eq!(got, ["three"]);
+    }
+
+    #[tokio::test]
+    async fn a_group_timer_reaches_every_member() {
+        use cloak_send::timer;
+        let (link, _) = relay().await;
+        let (alex, sam, g) = a_pair_group(&link, "timer").await;
+        group::set_timer(&link, &alex.dir, &g, 86_400)
+            .await
+            .unwrap();
+        assert_eq!(timer::for_group(&alex.dir, &g.id), 86_400);
+        group::post(&link, &alex.dir, &g, What::Message, "", b"soon gone")
+            .await
+            .unwrap();
+        let got = group::collect(&link, &sam.dir, &sam.me, None, true)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].header.offer.what, What::Timer);
+        let s = timer::Setting::parse(&got[0].content).unwrap();
+        assert_eq!(
+            timer::notice(&got[0].from, s.secs),
+            "alex set messages to disappear after 1 day"
+        );
+        assert_eq!(timer::for_group(&sam.dir, &g.id), 86_400);
+        assert_eq!(got[1].expires_at(), Some(got[1].header.at + 86_400));
+    }
+
+    #[tokio::test]
+    async fn invites_only_from_contacts() {
+        let (link, _) = relay().await;
+        let (alex, sam) = (person("stranger"), person("target"));
+        // alex has sam's key, but sam never paired with alex.
+        knows(&alex, "sam", &sam);
+        let contacts = Contacts::load(&alex.dir).unwrap().list;
+        group::create(&link, &alex.dir, &alex.me, "spam", &contacts)
+            .await
+            .unwrap();
+        assert!(sync(&link, &sam).await.is_empty());
+        assert!(group::Groups::load(&sam.dir).unwrap().list.is_empty());
     }
 }

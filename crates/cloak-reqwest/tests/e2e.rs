@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use cloak_reqwest::Client;
 use cloak_reqwest::strategy::{RoundRobin, Sequential};
-use common::fake::{BIG, SERVER_IP, fake_server, fake_server_psk};
+use common::fake::{BIG, SERVER_IP, behind_udp_over_tcp, fake_entry, fake_server, fake_server_psk};
 
 fn url(path: &str) -> String {
     format!("http://{SERVER_IP}{path}")
@@ -120,6 +120,7 @@ async fn shuffled_provider_visits_every_server() {
     }
     let client = Client::builder()
         .provider(servers.shuffled())
+        .strategy(RoundRobin::default())
         .reqwest(|b| b.pool_max_idle_per_host(0))
         .build()
         .await
@@ -318,4 +319,168 @@ async fn country_filter_keeps_only_matching_exits() {
         e.contains("no endpoint exits in JP; available: CH, GB"),
         "{e}"
     );
+}
+
+#[tokio::test]
+async fn multihop_enters_through_another_provider() {
+    let (mut entry, forwarded) = fake_entry("entry").await;
+    entry.provider = "first".into();
+    let mut exit = fake_server("exit").await;
+    exit.provider = "second".into();
+
+    let client = Client::builder()
+        .provider(vec![entry, exit])
+        .entry("first", None::<&str>)
+        .build()
+        .await
+        .unwrap();
+    let names: Vec<_> = client.endpoints().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["exit"],
+        "the entry provider's servers are not exits"
+    );
+
+    let body = client.get(url("/")).send().await.unwrap().text().await;
+    assert_eq!(body.unwrap(), "exit");
+    assert!(forwarded.load(std::sync::atomic::Ordering::Relaxed) > 0);
+
+    // Full-size packets fit inside the entry tunnel.
+    let body = client.get(url("/big")).send().await.unwrap().bytes().await;
+    let body = body.unwrap();
+    assert_eq!(body.len(), BIG);
+    assert!(body.iter().all(|&b| b == b'x'));
+}
+
+/// A UDP address nothing answers on.
+async fn dead_udp_address() -> std::net::SocketAddr {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    drop(socket);
+    addr
+}
+
+#[tokio::test]
+async fn udp_over_tcp_carries_the_tunnel() {
+    let mut endpoint = fake_server("over-tcp").await;
+    let unwrapped = behind_udp_over_tcp(&mut endpoint).await;
+    // Plain UDP to the server would go nowhere.
+    endpoint.wireguard.server = dead_udp_address().await;
+    let client = Client::builder()
+        .provider(vec![endpoint])
+        .handshake_timeout(Duration::from_secs(3))
+        .build()
+        .await
+        .unwrap();
+
+    let body = client.get(url("/")).send().await.unwrap().text().await;
+    assert_eq!(body.unwrap(), "over-tcp");
+    assert!(unwrapped.load(std::sync::atomic::Ordering::Relaxed) > 0);
+
+    let body = client.get(url("/big")).send().await.unwrap().bytes().await;
+    let body = body.unwrap();
+    assert_eq!(body.len(), BIG);
+    assert!(body.iter().all(|&b| b == b'x'));
+}
+
+#[tokio::test]
+async fn multihop_entry_over_tcp() {
+    let (mut entry, forwarded) = fake_entry("entry").await;
+    entry.provider = "first".into();
+    let unwrapped = behind_udp_over_tcp(&mut entry).await;
+    entry.wireguard.server = dead_udp_address().await;
+    let mut exit = fake_server("exit").await;
+    exit.provider = "second".into();
+
+    let client = Client::builder()
+        .provider(vec![entry, exit])
+        .entry("first", None::<&str>)
+        .handshake_timeout(Duration::from_secs(3))
+        .build()
+        .await
+        .unwrap();
+    let body = client.get(url("/")).send().await.unwrap().text().await;
+    assert_eq!(body.unwrap(), "exit");
+    assert!(unwrapped.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(forwarded.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
+
+#[tokio::test]
+async fn multihop_entry_must_be_configured() {
+    let mut entry = fake_server("entry").await;
+    entry.provider = "first".into();
+    entry.country = Some("CH".into());
+    let exit = fake_server("exit").await;
+    let build = |provider: &'static str, country: &'static str| {
+        let endpoints = vec![entry.clone(), exit.clone()];
+        async move {
+            Client::builder()
+                .provider(endpoints)
+                .entry(provider, [country])
+                .build_connector()
+                .await
+                .err()
+                .map(|e| e.to_string())
+        }
+    };
+    let e = build("other", "").await.unwrap();
+    assert!(e.contains("entry provider other is not configured"), "{e}");
+    let e = build("first", "se").await.unwrap();
+    assert!(
+        e.contains("no first entry server in SE; available: CH"),
+        "{e}"
+    );
+    assert_eq!(build("first", "ch").await, None);
+}
+
+/// Tor over a VPN: Arti's own connections to Tor relays go through the VPN
+/// pool (here a fake WireGuard server on localhost, so nothing reaches the
+/// real Tor network), by IP address; the destination's name never does:
+/// only the Tor exit would look it up.
+#[cfg(feature = "tor")]
+#[tokio::test]
+async fn tor_over_vpn_reaches_relays_through_the_tunnels() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use cloak_reqwest::strategy::Selection;
+    use cloak_reqwest::tor::Tor;
+
+    let dir = std::env::temp_dir().join(format!("cloak-tor-e2e-{:x}", rand::random::<u64>()));
+    let hosts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = hosts.clone();
+    let connector = Client::builder()
+        .provider(vec![fake_server("alpha").await])
+        .strategy(move |s: &Selection<'_>| {
+            seen.lock().unwrap().push(s.host.to_string());
+            0
+        })
+        .connect_timeout(Duration::from_secs(1))
+        .tor(Tor::new().dir(&dir).over_vpn())
+        .build_connector()
+        .await
+        .unwrap();
+    assert!(connector.is_tor());
+    assert_eq!(connector.endpoints().len(), 1);
+
+    let connecting = tokio::spawn({
+        let connector = connector.clone();
+        async move { connector.connect("destination.example", 443).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while hosts.lock().unwrap().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    connecting.abort();
+
+    let hosts = hosts.lock().unwrap().clone();
+    assert!(!hosts.is_empty(), "Arti didn't connect through the VPN");
+    for host in &hosts {
+        assert!(
+            host.parse::<std::net::IpAddr>().is_ok(),
+            "{host}: only Tor relays, by address, go through the VPN"
+        );
+    }
+    drop(connector);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -186,19 +186,27 @@ impl Strategy for ProviderWeighted {
     }
 }
 
-/// Keeps each destination host on the same endpoint while it is in use, and
-/// lets `inner` pick for new hosts.
+/// How long a site keeps its endpoint after its last connection, by
+/// default: about a browsing session.
+pub const DEFAULT_STICKY: Duration = Duration::from_secs(20 * 60);
+
+/// Keeps each site on the same endpoint while it is in use, and lets `inner`
+/// pick for new sites.
 ///
-/// A website then sees one IP for as long as you keep using it, which logins
-/// and many anti-abuse systems expect; different sites still get different
-/// endpoints. A host unused for `ttl` gets a fresh pick next time, and so
-/// does one whose endpoint fails. Hosts are matched exactly, so
-/// `www.example.com` and `api.example.com` are picked separately.
+/// A site then sees one address for a browsing session, as it would from
+/// anyone else, instead of a new one on every connection (rare, so it stands
+/// out, and it breaks logins); and different sites get different endpoints,
+/// so they can't link your visits by address. A site unused for `ttl` gets a
+/// fresh pick next time, and so does one whose endpoint fails.
+///
+/// A site is the registrable domain (see [`site`]): `www.example.com` and
+/// `api.example.com` share an endpoint, as a site's own pages and APIs would
+/// otherwise see you from several addresses at once.
 #[derive(Debug)]
 pub struct Sticky<S> {
     inner: S,
     ttl: Duration,
-    hosts: Mutex<HashMap<String, (usize, Instant)>>,
+    sites: Mutex<HashMap<String, (usize, Instant)>>,
 }
 
 impl<S: Strategy> Sticky<S> {
@@ -206,7 +214,7 @@ impl<S: Strategy> Sticky<S> {
         Sticky {
             inner,
             ttl,
-            hosts: Mutex::new(HashMap::new()),
+            sites: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -214,9 +222,10 @@ impl<S: Strategy> Sticky<S> {
 impl<S: Strategy> Strategy for Sticky<S> {
     fn select(&self, s: &Selection<'_>) -> usize {
         let now = Instant::now();
-        let mut hosts = self.hosts.lock().unwrap();
+        let key = site(s.host);
+        let mut sites = self.sites.lock().unwrap();
         if s.attempt == 0
-            && let Some((index, last_used)) = hosts.get_mut(s.host)
+            && let Some((index, last_used)) = sites.get_mut(&key)
             && now.duration_since(*last_used) < self.ttl
             && *index < s.endpoints.len()
         {
@@ -224,22 +233,86 @@ impl<S: Strategy> Strategy for Sticky<S> {
             return *index;
         }
         let index = self.inner.select(s);
-        if hosts.len() >= 10_000 {
-            hosts.retain(|_, (_, t)| now.duration_since(*t) < self.ttl);
+        if sites.len() >= 10_000 {
+            sites.retain(|_, (_, t)| now.duration_since(*t) < self.ttl);
         }
-        hosts.insert(s.host.to_string(), (index, now));
+        sites.insert(key, (index, now));
         index
     }
 
     fn report(&self, endpoints: &[Endpoint], endpoint: usize, outcome: Outcome) {
         if outcome == Outcome::TunnelFailed {
-            self.hosts
+            self.sites
                 .lock()
                 .unwrap()
                 .retain(|_, (i, _)| *i != endpoint);
         }
         self.inner.report(endpoints, endpoint, outcome);
     }
+}
+
+/// The site a host belongs to: its registrable domain, lowercased, e.g.
+/// `example.co.uk` for `www.example.co.uk`. IP addresses and single labels
+/// are their own site.
+///
+/// A short built-in list stands in for the full Public Suffix List: common
+/// two-part suffixes (`co.uk`, `com.au`, ...) and hosting domains whose
+/// subdomains belong to different people (`github.io`, ...). A suffix it
+/// doesn't know makes the sites under it share an endpoint.
+pub fn site(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.parse::<std::net::IpAddr>().is_ok() || host.contains(':') {
+        return host;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() <= 2 {
+        return host;
+    }
+    let n = labels.len();
+    let last2 = format!("{}.{}", labels[n - 2], labels[n - 1]);
+    let keep = if is_shared_suffix(&last2, labels[n - 2], labels[n - 1]) {
+        3
+    } else {
+        2
+    };
+    labels[n - keep.min(n)..].join(".")
+}
+
+/// Whether `last2` (e.g. "co.uk") is a suffix under which anyone can
+/// register a name.
+fn is_shared_suffix(last2: &str, second: &str, tld: &str) -> bool {
+    // Hosting and free-subdomain services: each subdomain is someone else's.
+    const HOSTING: &[&str] = &[
+        "github.io",
+        "gitlab.io",
+        "blogspot.com",
+        "wordpress.com",
+        "tumblr.com",
+        "herokuapp.com",
+        "appspot.com",
+        "netlify.app",
+        "vercel.app",
+        "pages.dev",
+        "workers.dev",
+        "web.app",
+        "firebaseapp.com",
+        "azurewebsites.net",
+        "cloudfront.net",
+        "fly.dev",
+        "onrender.com",
+        "neocities.org",
+        "substack.com",
+    ];
+    // Second levels that country registries hand out under (co.uk, com.au,
+    // ne.jp, gob.mx, ...).
+    const SECOND: &[&str] = &[
+        "ac", "co", "com", "edu", "gov", "govt", "net", "org", "mil", "ne", "or", "go", "gob",
+        "nic", "ltd", "plc", "sch", "nhs", "nom", "asn",
+    ];
+    HOSTING.contains(&last2)
+        || (tld.len() == 2
+            && tld.bytes().all(|b| b.is_ascii_lowercase())
+            && SECOND.contains(&second))
 }
 
 /// Lets a boxed strategy be wrapped, e.g. in [`Sticky`].
@@ -278,6 +351,7 @@ mod tests {
                     dns: vec![],
                     mtu: 1420,
                     keepalive: None,
+                    obfuscation: Default::default(),
                 },
             })
             .collect()
@@ -401,5 +475,38 @@ mod tests {
         let s = Sticky::new(RoundRobin::default(), Duration::ZERO);
         let a = pick_host(&s, &e, "a.com", 0);
         assert_ne!(pick_host(&s, &e, "a.com", 0), a);
+    }
+
+    #[test]
+    fn sticky_groups_a_sites_hosts() {
+        let e = endpoints(10);
+        let s = Sticky::new(RoundRobin::default(), Duration::from_secs(60));
+        let a = pick_host(&s, &e, "www.example.co.uk", 0);
+        assert_eq!(pick_host(&s, &e, "static.example.co.uk", 0), a);
+        assert_eq!(pick_host(&s, &e, "EXAMPLE.co.uk.", 0), a);
+        assert_ne!(pick_host(&s, &e, "other.co.uk", 0), a);
+    }
+
+    #[test]
+    fn site_is_the_registrable_domain() {
+        for (host, want) in [
+            ("example.com", "example.com"),
+            ("www.example.com", "example.com"),
+            ("a.b.c.example.com", "example.com"),
+            ("WWW.Example.COM.", "example.com"),
+            ("news.bbc.co.uk", "bbc.co.uk"),
+            ("www.abc.net.au", "abc.net.au"),
+            ("shop.example.com.br", "example.com.br"),
+            ("www.example.de", "example.de"),
+            ("alice.github.io", "alice.github.io"),
+            ("docs.alice.github.io", "alice.github.io"),
+            ("github.io", "github.io"),
+            ("co.uk", "co.uk"),
+            ("localhost", "localhost"),
+            ("10.1.2.3", "10.1.2.3"),
+            ("2001:db8::1", "2001:db8::1"),
+        ] {
+            assert_eq!(site(host), want, "{host}");
+        }
     }
 }

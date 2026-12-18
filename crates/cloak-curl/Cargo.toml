@@ -10,9 +10,19 @@ readme.workspace = true
 keywords.workspace = true
 categories = ["command-line-utilities", "network-programming"]
 
+[features]
+default = ["impersonate"]
+# Look like a browser (TLS handshake, HTTP/2 settings, headers): see
+# cloak-reqwest's feature of the same name. Without it, `--impersonate` only
+# takes `none`.
+impersonate = ["cloak-reqwest/impersonate", "dep:futures-util"]
+# `--tor`: connections over Tor (Arti), instead of a VPN or through it.
+tor = ["cloak-reqwest/tor"]
+
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 cloak-reqwest = { workspace = true, features = ["cli"] }
+futures-util = { version = "0.3", default-features = false, optional = true }
 reqwest = { workspace = true, features = ["gzip", "brotli", "deflate", "zstd"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "fs", "io-std"] }
 tracing-subscriber.workspace = true

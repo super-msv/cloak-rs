@@ -32,10 +32,15 @@
 //!   each time an item in that mailbox is complete.
 //! - Mailboxes are best effort: a full mailbox drops its oldest complete
 //!   items to make room for a new one, and when all mailboxes together
-//!   pass the relay's storage limit, the oldest items anywhere are dropped.
+//!   (uploads under way included) pass the relay's storage limit, the
+//!   biggest mailbox's oldest items are dropped, complete or not.
+//! - The hosted relay also limits each address: connections a minute
+//!   (`429` past it), and bytes put into and fetched from mailboxes a day
+//!   (an error reply past it).
 
 use std::collections::HashMap;
 use std::io;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -63,12 +68,19 @@ pub const ITEM_MAX: u64 = 32 << 20;
 pub const MAILBOX_MAX: u64 = 64 << 20;
 pub const MAILBOX_ITEMS: usize = 100;
 /// Most all of a `cloak relay`'s mailboxes hold together, by default (in
-/// memory); past it, the oldest items are dropped. The hosted relay's is 4 GB.
+/// memory); past it, the biggest mailbox's oldest items are dropped. The
+/// hosted relay's is 4 GB.
 pub const STORAGE_MAX: u64 = 1 << 30;
 /// How long a mailbox keeps an item.
 pub const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How long an item that's still being uploaded is kept.
 pub const UNFINISHED: Duration = Duration::from_secs(3600);
+/// How long a new connection has to finish its WebSocket handshake.
+pub const HANDSHAKE: Duration = Duration::from_secs(10);
+/// Most connections open at once from one address (except the relay's own
+/// machine, where a TLS proxy in front of it connects from), and in all.
+pub const PER_ADDRESS: usize = 64;
+pub const CONNECTIONS: usize = 4096;
 
 type Ws = WebSocketStream<TcpStream>;
 
@@ -118,6 +130,56 @@ struct Hub {
     next_id: AtomicU64,
     tap: Option<Tap>,
     storage_max: u64,
+    conns: Conns,
+    handshake: Duration,
+}
+
+/// Open connections, by address, to cap them.
+#[derive(Default)]
+struct Conns {
+    open: Mutex<HashMap<IpAddr, usize>>,
+    per_address: usize,
+    total: usize,
+}
+
+/// One counted connection; uncounted when dropped.
+struct ConnSlot<'a> {
+    conns: &'a Conns,
+    ip: IpAddr,
+}
+
+impl Conns {
+    fn new(per_address: usize, total: usize) -> Conns {
+        Conns {
+            open: Mutex::default(),
+            per_address,
+            total,
+        }
+    }
+
+    /// A slot for a connection from `ip`, or `None` if it's over a cap.
+    fn take(&self, ip: IpAddr) -> Option<ConnSlot<'_>> {
+        let mut open = self.open.lock().unwrap();
+        let all: usize = open.values().sum();
+        let mine = open.get(&ip).copied().unwrap_or(0);
+        if all >= self.total || (mine >= self.per_address && !ip.is_loopback()) {
+            return None;
+        }
+        open.insert(ip, mine + 1);
+        Some(ConnSlot { conns: self, ip })
+    }
+}
+
+impl Drop for ConnSlot<'_> {
+    fn drop(&mut self) {
+        let mut open = self.conns.open.lock().unwrap();
+        if let Some(n) = open.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.ip);
+            }
+        }
+    }
 }
 
 /// An item in a mailbox.
@@ -150,16 +212,27 @@ pub async fn serve_tapped(listener: TcpListener, tap: Option<Tap>) -> io::Result
 }
 
 async fn run(listener: TcpListener, tap: Option<Tap>, storage_max: u64) -> io::Result<()> {
-    let hub = Arc::new(Hub {
+    let hub = Hub {
         tap,
         storage_max,
+        conns: Conns::new(PER_ADDRESS, CONNECTIONS),
+        handshake: HANDSHAKE,
         ..Hub::default()
-    });
+    };
+    accept(listener, Arc::new(hub)).await
+}
+
+async fn accept(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;
         let hub = hub.clone();
         tokio::spawn(async move {
-            if let Err(e) = connection(hub, stream).await {
+            // Over a cap: closed at once, before reading anything.
+            let Some(_slot) = hub.conns.take(peer.ip()) else {
+                tracing::debug!("{peer}: too many connections");
+                return;
+            };
+            if let Err(e) = connection(&hub, stream).await {
                 tracing::debug!("{peer}: {e}");
             }
         });
@@ -172,7 +245,7 @@ fn refuse(status: StatusCode, text: &str) -> ErrorResponse {
     r
 }
 
-async fn connection(hub: Arc<Hub>, stream: TcpStream) -> io::Result<()> {
+async fn connection(hub: &Hub, stream: TcpStream) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     // What the handshake decided: a new channel waiting for its receiver,
     // or the sender this receiver joins.
@@ -221,21 +294,29 @@ async fn connection(hub: Arc<Hub>, stream: TcpStream) -> io::Result<()> {
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE));
-    let ws = tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(config)).await;
+    // A client that never finishes its handshake doesn't hold a connection.
+    let ws = tokio::time::timeout(
+        hub.handshake,
+        tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(config)),
+    )
+    .await;
     let plan = plan;
     let mut ws = match ws {
-        Ok(ws) => ws,
-        Err(e) => {
+        Ok(Ok(ws)) => ws,
+        failed => {
             // The handshake failed after the channel was opened.
             if let Some(Plan::Open(channel, id, _)) = plan {
-                forget(&hub, channel, id);
+                forget(hub, channel, id);
             }
-            return Err(io::Error::other(e));
+            return Err(match failed {
+                Ok(Err(e)) => io::Error::other(e),
+                _ => io::Error::new(io::ErrorKind::TimedOut, "handshake timed out"),
+            });
         }
     };
     match plan {
-        Some(Plan::Mailbox(id)) => mailbox(&hub, &id, ws).await,
-        Some(Plan::Watch(id)) => watch(&hub, &id, ws).await,
+        Some(Plan::Mailbox(id)) => mailbox(hub, &id, ws).await,
+        Some(Plan::Watch(id)) => watch(hub, &id, ws).await,
         Some(Plan::Join(sender)) => {
             if let Err(mut ws) = sender.send(ws) {
                 let _ = ws.close(None).await;
@@ -249,9 +330,9 @@ async fn connection(hub: Arc<Hub>, stream: TcpStream) -> io::Result<()> {
                 () = tokio::time::sleep(WAIT) => None,
                 () = left(&mut ws) => None,
             };
-            forget(&hub, channel, id);
+            forget(hub, channel, id);
             match joined {
-                Some(other) => pair(&hub, ws, other).await,
+                Some(other) => pair(hub, ws, other).await,
                 None => {
                     let _ = ws.close(None).await;
                     Ok(())
@@ -305,7 +386,10 @@ async fn mailbox(hub: &Hub, id: &str, mut ws: Ws) -> io::Result<()> {
             });
             match msg {
                 Message::Binary(data) => match chunk(items, &data) {
-                    Ok(()) => vec![],
+                    Ok(()) => {
+                        evict(&mut boxes, hub.storage_max);
+                        vec![]
+                    }
                     Err(e) => vec![reply_error(&e)],
                 },
                 Message::Text(text) => match serde_json::from_str::<Command>(&text) {
@@ -367,26 +451,21 @@ async fn watch(hub: &Hub, id: &str, mut ws: Ws) -> io::Result<()> {
     result
 }
 
-/// Drops the oldest complete items, in any mailbox, until all of them
-/// together fit in `max`.
+/// Drops the biggest mailbox's oldest items (complete or not) until all
+/// mailboxes together fit in `max`: whoever stores the most loses first.
 fn evict(boxes: &mut HashMap<String, Vec<Item>>, max: u64) {
-    loop {
-        let total: u64 = boxes.values().flatten().map(|i| i.size).sum();
-        if total <= max {
+    let size = |items: &Vec<Item>| items.iter().map(|i| i.size).sum::<u64>();
+    while boxes.values().map(size).sum::<u64>() > max {
+        let Some(items) = boxes
+            .values_mut()
+            .filter(|items| !items.is_empty())
+            .max_by_key(|items| size(items))
+        else {
             return;
-        }
-        let oldest = boxes
-            .iter()
-            .flat_map(|(b, items)| {
-                items
-                    .iter()
-                    .filter(|i| i.done)
-                    .map(move |i| (i.created, b.clone(), i.id.clone()))
-            })
-            .min();
-        let Some((_, b, id)) = oldest else { return };
-        if let Some(items) = boxes.get_mut(&b) {
-            items.retain(|i| i.id != id);
+        };
+        let oldest = (0..items.len()).min_by_key(|&i| items[i].created);
+        if let Some(i) = oldest {
+            items.remove(i);
         }
     }
 }
@@ -569,21 +648,23 @@ mod tests {
     }
 
     #[test]
-    fn a_full_relay_drops_the_oldest_anywhere() {
+    fn a_full_relay_drops_from_the_biggest_mailbox() {
         let mut boxes = HashMap::new();
         boxes.insert(
             "a".to_string(),
-            vec![item("a1", 100, true, 50), item("a2", 100, true, 10)],
+            vec![
+                item("a1", 100, true, 50),
+                item("a2", 100, false, 10),
+                item("a3", 100, true, 5),
+            ],
         );
-        boxes.insert(
-            "b".to_string(),
-            vec![item("b1", 100, true, 30), item("up", 100, false, 60)],
-        );
+        boxes.insert("b".to_string(), vec![item("b1", 100, true, 60)]);
         evict(&mut boxes, 250);
         let mut left: Vec<_> = boxes.values().flatten().map(|i| i.id.as_str()).collect();
         left.sort();
-        // a1 (oldest complete) and then b1 go; unfinished uploads stay.
-        assert_eq!(left, ["a2", "up"]);
+        // a is biggest: its oldest go (a1, then the upload a2), not b1,
+        // the oldest anywhere.
+        assert_eq!(left, ["a3", "b1"]);
     }
 
     #[test]
@@ -595,5 +676,53 @@ mod tests {
         assert_eq!(parse_mailbox("/v1/box/abc"), None);
         assert_eq!(parse_mailbox(&format!("/v1/7/{id}")), None);
         assert_eq!(parse_path(&format!("/v1/box/{id}")), None);
+    }
+
+    #[test]
+    fn connections_are_capped() {
+        let conns = Conns::new(2, 3);
+        let (a, b): (IpAddr, IpAddr) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let a1 = conns.take(a).unwrap();
+        let _a2 = conns.take(a).unwrap();
+        assert!(conns.take(a).is_none(), "per address");
+        let _b1 = conns.take(b).unwrap();
+        assert!(conns.take(b).is_none(), "in all");
+        drop(a1);
+        assert!(conns.take(b).is_some());
+        // A proxy on the same machine only counts towards the total.
+        let conns = Conns::new(1, 3);
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let held = [conns.take(local), conns.take(local), conns.take(local)];
+        assert!(held.iter().all(Option::is_some));
+        assert!(conns.take(local).is_none());
+    }
+
+    /// A connection that never finishes its handshake is closed, and its
+    /// slot freed.
+    #[tokio::test]
+    async fn a_silent_connection_is_dropped() {
+        use tokio::io::AsyncReadExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub = Arc::new(Hub {
+            conns: Conns::new(10, 1),
+            handshake: Duration::from_millis(200),
+            ..Hub::default()
+        });
+        tokio::spawn(accept(listener, hub.clone()));
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        // Over the cap: closed at once.
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(5), second.read(&mut buf))
+            .await
+            .unwrap();
+        assert!(matches!(n, Ok(0) | Err(_)));
+        let n = tokio::time::timeout(Duration::from_secs(5), silent.read(&mut buf))
+            .await
+            .unwrap();
+        assert!(matches!(n, Ok(0) | Err(_)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(hub.conns.open.lock().unwrap().is_empty());
     }
 }

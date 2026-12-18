@@ -127,7 +127,12 @@ pub fn resolve(names: &[String]) -> Result<Vec<List>, String> {
         if name.is_empty() {
             continue;
         }
-        if name.starts_with("https://") || name.starts_with("http://") {
+        if name.starts_with("http://") {
+            return Err(format!(
+                "`{name}`: use https, so nobody on the way can change the list"
+            ));
+        }
+        if name.starts_with("https://") {
             push(List {
                 label: name.to_string(),
                 source: Source::Url(name.to_string()),
@@ -317,6 +322,31 @@ pub struct Loaded {
     pub stale: usize,
 }
 
+/// The largest list read or downloaded (the biggest presets are ~20 MB).
+pub const LIST_MAX: u64 = 64 * 1024 * 1024;
+
+/// Whether `name` is a file path rather than a preset, a group or a URL:
+/// lists from files only come from the system's own config.
+pub fn is_file(name: &str) -> bool {
+    let name = name.trim();
+    !name.starts_with("https://")
+        && !name.starts_with("http://")
+        && (name.contains(['/', '\\']) || std::path::Path::new(name).is_absolute())
+}
+
+/// Reads a list file: a regular file (not a device or a pipe), and not
+/// past [`LIST_MAX`].
+async fn read_list(path: &std::path::Path) -> std::io::Result<String> {
+    let meta = tokio::fs::metadata(path).await?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if meta.len() > LIST_MAX {
+        return Err(std::io::Error::other("too big"));
+    }
+    tokio::fs::read_to_string(path).await
+}
+
 /// Loads lists. Downloads, with `client` (give a VPN client, so list
 /// downloads don't reveal you), whatever isn't cached or is out of date;
 /// without one, uses the cache however old it is.
@@ -326,7 +356,7 @@ pub async fn load(lists: &[List], cache: &Cache, client: Option<&reqwest::Client
     let mut stale = 0;
     for list in lists {
         let text = match &list.source {
-            Source::File(path) => match tokio::fs::read_to_string(path).await {
+            Source::File(path) => match read_list(path).await {
                 Ok(text) => text,
                 Err(e) => {
                     warnings.push(format!("blocklist {}: {e}", path.display()));
@@ -342,9 +372,28 @@ pub async fn load(lists: &[List], cache: &Cache, client: Option<&reqwest::Client
                     match download(client, url).await {
                         Ok(text) => {
                             let _ = tokio::fs::create_dir_all(&cache.dir).await;
-                            let tmp = path.with_extension("part");
-                            if tokio::fs::write(&tmp, &text).await.is_ok() {
+                            // A new file of our own (never one already there,
+                            // or a link someone left), then renamed over.
+                            let nanos = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.subsec_nanos());
+                            let tmp =
+                                path.with_extension(format!("{}-{nanos}.part", std::process::id()));
+                            let written = async {
+                                use tokio::io::AsyncWriteExt;
+                                let mut f = tokio::fs::OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .open(&tmp)
+                                    .await?;
+                                f.write_all(text.as_bytes()).await?;
+                                f.flush().await
+                            }
+                            .await;
+                            if written.is_ok() {
                                 let _ = tokio::fs::rename(&tmp, &path).await;
+                            } else {
+                                let _ = tokio::fs::remove_file(&tmp).await;
                             }
                             text
                         }
@@ -399,10 +448,22 @@ async fn download(client: &reqwest::Client, url: &str) -> Result<String, String>
     if !response.status().is_success() {
         return Err(format!("downloading: HTTP {}", response.status()));
     }
-    response
-        .text()
+    if response.content_length().is_some_and(|n| n > LIST_MAX) {
+        return Err("downloading: the list is too big".into());
+    }
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| format!("downloading: {e}"))
+        .map_err(|e| format!("downloading: {e}"))?
+    {
+        body.extend_from_slice(&chunk);
+        if body.len() as u64 > LIST_MAX {
+            return Err("downloading: the list is too big".into());
+        }
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Blocklists plus your own allow and deny patterns.

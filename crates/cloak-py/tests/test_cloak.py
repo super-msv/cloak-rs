@@ -72,10 +72,31 @@ def test_dead_server_is_a_vpn_error(no_credentials, tmp_path):
             "PublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\n"
             f"Endpoint = 127.0.0.1:{port}\nAllowedIPs = 0.0.0.0/0\n"
         )
-        pool = cloak.Pool(wg_config=[f"dead={conf}"])
-        assert [e["provider"] for e in pool.endpoints] == ["dead"]
-        with pytest.raises(cloak.VpnError):
-            pool.get("http://example.com/", timeout=60)
+        for browser in ["chrome", "none"]:
+            pool = cloak.Pool(wg_config=[f"dead={conf}"], impersonate=browser)
+            assert [e["provider"] for e in pool.endpoints] == ["dead"]
+            with pytest.raises(cloak.VpnError):
+                pool.get("http://example.com/", timeout=60)
+
+
+def test_impersonate_option(no_credentials, tmp_path, monkeypatch):
+    conf = tmp_path / "wg.conf"
+    conf.write_text(
+        "[Interface]\n"
+        "PrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\n"
+        "Address = 10.0.0.2/32\n\n"
+        "[Peer]\n"
+        "PublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\n"
+        "Endpoint = 127.0.0.1:9\nAllowedIPs = 0.0.0.0/0\n"
+    )
+    wg = [f"wg={conf}"]
+    assert cloak.Pool(wg_config=wg).impersonate == "chrome"
+    assert cloak.Pool(wg_config=wg, impersonate="firefox").impersonate == "firefox"
+    assert cloak.Pool(wg_config=wg, impersonate="none").impersonate == "none"
+    monkeypatch.setenv("CLOAK_IMPERSONATE", "firefox")
+    assert cloak.Pool(wg_config=wg).impersonate == "firefox"
+    with pytest.raises(cloak.ConfigError, match="unknown browser"):
+        cloak.Pool(wg_config=wg, impersonate="netscape")
 
 
 @live

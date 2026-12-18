@@ -74,6 +74,7 @@ impl Ovpn {
                         dns: vec![DNS.parse().unwrap()],
                         mtu: 1320,
                         keepalive: Some(25),
+                        obfuscation: Default::default(),
                     },
                 });
             }

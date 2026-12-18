@@ -130,7 +130,8 @@ def inbox(
 ) -> List[dict]:
     """Collect what contacts (all, or `from_`) left in your mailboxes, oldest
     first. Each item is a dict with "from", "kind" ("message", "file",
-    "folder" or "stream"), "name", "at" (Unix time), and "text" (messages),
+    "folder" or "stream"), "name", "at" (Unix time), "forward_secret" (False
+    when it was sent before you'd left them prekeys), and "text" (messages),
     "data" (streams, and files with `as_bytes`) or "path" (files and folders,
     saved in `folder`, default here, never overwriting)."""
     return _cloak.e2e_inbox(

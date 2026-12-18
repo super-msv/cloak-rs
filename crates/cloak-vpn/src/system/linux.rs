@@ -3,7 +3,6 @@
 
 use std::io;
 use std::path::Path;
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +31,7 @@ pub struct State {
 /// Whether systemd-resolved is running (so DNS goes through `resolvectl`).
 fn resolved_running() -> bool {
     Path::new("/run/systemd/resolve/io.systemd.Resolve").exists()
-        && Command::new("resolvectl")
+        && super::command("resolvectl")
             .arg("status")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -97,8 +96,12 @@ pub fn nft_script(config: &Config) -> String {
              224.0.0.0/4, 255.255.255.255 } accept"
                 .into(),
         );
-        rules.push("udp dport { 67, 68 } accept".into());
-        rules.push("meta nfproto ipv4 reject with icmpx admin-prohibited".into());
+        // DHCP from the client's own port (which only root can use), so
+        // no program can send to "port 67" anywhere around the VPN.
+        rules.push("udp sport 68 udp dport 67 accept".into());
+        // IPv6 too, when it isn't blocked outright: only the local network.
+        rules.push("ip6 daddr { fe80::/10, ff00::/8, fc00::/7 } accept".into());
+        rules.push("reject with icmpx admin-prohibited".into());
     }
     // With udp = "direct", non-DNS UDP gets cloak's mark, so routing sends
     // it around the TUN device (which only carries TCP).
@@ -296,8 +299,9 @@ mod tests {
         let s = nft_script(&c);
         assert!(s.contains("meta mark 0xc10a accept"), "{s}");
         assert!(s.contains("oifname \"cloak0\" accept"));
-        assert!(s.contains("meta nfproto ipv4 reject"));
+        assert!(s.contains("\n    reject with icmpx"));
         assert!(s.contains("meta nfproto ipv6 reject"));
+        assert!(s.contains("udp sport 68 udp dport 67 accept"));
         assert!(!s.contains("chain route"));
         let c = Config::parse("udp = \"direct\"").unwrap();
         assert!(
@@ -306,7 +310,15 @@ mod tests {
         );
         let c = Config::parse("kill_switch = false").unwrap();
         let s = nft_script(&c);
-        assert!(!s.contains("ipv4 reject"));
+        assert!(!s.contains("\n    reject with icmpx"));
         assert!(s.contains("ipv6 reject"));
+        // Without the IPv6 block, the kill switch still covers IPv6.
+        let c = Config::parse("block_ipv6 = false").unwrap();
+        let s = nft_script(&c);
+        assert!(!s.contains("ipv6 reject"));
+        assert!(
+            s.contains("fc00::/7 } accept\n    reject with icmpx"),
+            "{s}"
+        );
     }
 }

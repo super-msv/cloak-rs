@@ -1,12 +1,12 @@
 # cloak
 
-> cloak sends each new connection through a different VPN server, picked from every provider you use: one request, one program, or your whole machine. It uses the WireGuard keys from VPN subscriptions you already have (IVPN, Proton VPN, Mullvad, NordVPN, Surfshark, Windscribe, AirVPN, OVPN, AzireVPN, Private Internet Access, or any WireGuard config). It also sends files and chat between two people, end to end encrypted. Open source, MIT, written in Rust, with Python bindings.
+> cloak sends each site you reach through a different VPN server, picked from every provider you use, and keeps it while you use it: one request, one program, or your whole machine. It uses the WireGuard keys from VPN subscriptions you already have (IVPN, Proton VPN, Mullvad, NordVPN, Surfshark, Windscribe, AirVPN, OVPN, AzireVPN, Private Internet Access, or any WireGuard config). It also sends files and chat between two people, end to end encrypted. Open source, MIT, written in Rust, with Python bindings.
 
 Key facts:
 
-- cloak is not a VPN service. It loads every server your VPN subscriptions offer and gives each new TCP connection its own, with a strategy you choose: round robin, sequential, random, weighted by provider, sticky per site, or your own.
+- cloak is not a VPN service. It loads every server your VPN subscriptions offer and gives each site its own (by default; it keeps it for 20 minutes of quiet), with a strategy you choose: round robin, sequential, random, weighted by provider, or your own; `--sticky 0` gives every connection a fresh pick.
 - Userspace WireGuard (boringtun and smoltcp). Names are resolved by the VPN's own DNS, inside the tunnel. If no tunnel works, the connection fails: nothing falls back to your real address.
-- `cloak curl` (crate cloak-curl): a curl-like tool, a new server per request.
+- `cloak curl` (crate cloak-curl): a curl-like tool, a new server per request. It looks like Chrome by default (TLS handshake, HTTP/2 settings and headers, through BoringSSL), so sites can't single it out as a script; `--impersonate firefox` or `none` changes that. The Python package does the same.
 - `cloak run`, `cloak socks`, `cloak connect` (crate cloak-tunnel): any program through the pool (Linux only for `run`), a local SOCKS5 proxy, and a `ProxyCommand` for SSH and git. No root needed.
 - `cloak up` (crate cloak-vpn): the whole system through the pool, on Linux, macOS and Windows, with rules per host, program and user, ad, tracker and malware blocking, a kill switch, and a live monitor (`cloak monitor`).
 - cloak-reqwest is the Rust library (a reqwest client whose connections go through the pool); cloak-requests is the Python package (`import cloak`, like requests). cloak-policy (rules and blocklists) and cloak-netstack (the userspace TCP/IP stack) are building blocks. cloak-cli puts every tool behind one `cloak` command.
@@ -15,7 +15,7 @@ End-to-end encrypted files and chat (crate cloak-send):
 
 - `cloak send FILE` prints a short code like `7-otter-tulip`; the other side runs `cloak receive CODE`. Files, folders, or stdin (`-`); the receiver is asked first and the checksum is verified.
 - `cloak chat` prints a code; the other side runs `cloak chat CODE`. Live, nothing stored.
-- Contacts: pair once with `cloak pair` (both see the same safety number to compare once), then `cloak send FILE --to sam`, `cloak receive --from alex`, `cloak seal FILE --to NAME` / `--passphrase` and `cloak open FILE.age` (standard age files, to send any way; contacts' keys work as age keys), `cloak share PORT` (share a local port, like a dev server or SSH, with a code or `--to NAME`; they open it with `cloak receive` and get it on their own localhost; only that port is reachable), `cloak receive --watch` (shows messages and files as they arrive; `--notify` adds desktop notifications naming the sender, not the content), `cloak chat sam` (works offline too: what you type is left in their mailbox, and the chat goes live when they join), `cloak contacts`.
+- Contacts: pair once with `cloak pair` (both see the same safety number to compare once), then `cloak send FILE --to sam`, `cloak receive --from alex`, a desktop app (desktop/, Tauri: conversations, groups, pictures and videos in place, reactions, drag and drop), `cloak group new team sam jo` then `cloak msg @team TEXT`, `cloak send FILE --to @team`, `cloak chat @team` (group messages and files, end to end encrypted and signed per member; removing a member rekeys; members someone else added show as "NAME (via WHO)" until you pair with them), `cloak devices link` (the same identity and contacts on another device; mailbox items then reach every linked device), interrupted file transfers continue where they stopped when sent and received again, `cloak seal FILE --to NAME` / `--passphrase` and `cloak open FILE.age` (standard age files, to send any way; contacts' keys work as age keys), `cloak share PORT` (share a local port, like a dev server or SSH, with a code or `--to NAME`; they open it with `cloak receive` and get it on their own localhost; only that port is reachable), `cloak receive --watch` (shows messages and files as they arrive; `--notify` adds desktop notifications naming the sender, not the content), `cloak chat sam` (works offline too: what you type is left in their mailbox, and the chat goes live when they join), `cloak contacts`.
 - Offline delivery: if a contact isn't online, `cloak send FILE --to sam` and `cloak message sam "text"` (alias `msg`) leave it in their mailbox on the relay (up to 32 MB per item, kept 7 days; best effort: when a mailbox or the relay runs out of room, the oldest items are dropped first); they collect it with `cloak receive`. `--wait` waits for them instead. Mailbox items, unlike live transfers, have no forward secrecy.
 - SPAKE2 turns the code into a key; Noise handshakes (NNpsk0 for codes, KK for contacts, one-way K for mailbox items) with ChaCha20-Poly1305, via the snow and spake2 crates. The relay only sees ciphertext, and is reached through cloak's VPN when one is set up.
 - Hosted relay at relay.cloak-rs.com, free to use; run your own with `cloak relay` and use it with `--relay ws://host:port` or `CLOAK_RELAY`.
@@ -23,7 +23,7 @@ End-to-end encrypted files and chat (crate cloak-send):
 ## Install
 
 ```sh
-cargo install cloak-cli      # the cloak command (Rust 1.88 or newer)
+cargo install cloak-cli      # the cloak command (Rust 1.98 or newer, CMake and Clang)
 pip install cloak-requests   # Python; pre-built wheels, no Rust needed
 ```
 

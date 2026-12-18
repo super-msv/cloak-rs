@@ -7,15 +7,15 @@
 //!
 //! In cloak's sublayer the heaviest matching filter decides:
 //!
-//! | weight | IPv4 (kill switch)          | IPv6 (block_ipv6)          |
-//! |--------|-----------------------------|----------------------------|
-//! | 15     | permit cloak itself         | permit cloak itself        |
-//! | 14     | permit cloak's adapter      | permit cloak's adapter     |
-//! | 13     | permit loopback             | permit loopback            |
-//! | 12     | permit DHCP                 | permit link-local, multicast |
-//! | 11     | block DNS (port 53)         |                            |
-//! | 10     | permit the local network    |                            |
-//! | 0      | block                       | block                      |
+//! | weight | IPv4 (kill switch)          | IPv6 (block_ipv6 or kill switch) |
+//! |--------|-----------------------------|----------------------------------|
+//! | 15     | permit cloak itself         | permit cloak itself              |
+//! | 14     | permit cloak's adapter      | permit cloak's adapter           |
+//! | 13     | permit loopback             | permit loopback                  |
+//! | 12     | permit DHCP (port 68 to 67) | permit link-local, multicast     |
+//! | 11     | block DNS (port 53)         |                                  |
+//! | 10     | permit the local network    | permit fc00::/7 (kill switch only) |
+//! | 0      | block                       | block                            |
 
 use std::io;
 use std::net::Ipv4Addr;
@@ -245,7 +245,7 @@ fn fill(fw: &Firewall, luid: u64, kill_switch: bool, block_ipv6: bool) -> io::Re
         };
         let layers = [
             (FWPM_LAYER_ALE_AUTH_CONNECT_V4, kill_switch),
-            (FWPM_LAYER_ALE_AUTH_CONNECT_V6, block_ipv6),
+            (FWPM_LAYER_ALE_AUTH_CONNECT_V6, block_ipv6 || kill_switch),
         ];
         for (layer, on) in layers {
             if !on {
@@ -272,6 +272,10 @@ fn fill(fw: &Firewall, luid: u64, kill_switch: bool, block_ipv6: bool) -> io::Re
                         field: FWPM_CONDITION_IP_REMOTE_PORT,
                         value: Value::U16(67),
                     },
+                    Condition {
+                        field: FWPM_CONDITION_IP_LOCAL_PORT,
+                        value: Value::U16(68),
+                    },
                 ],
             )?;
             fw.add(
@@ -295,7 +299,7 @@ fn fill(fw: &Firewall, luid: u64, kill_switch: bool, block_ipv6: bool) -> io::Re
                 fw.add(l, "local network", 10, true, vec![v4(addr, prefix)])?;
             }
         }
-        if block_ipv6 {
+        if block_ipv6 || kill_switch {
             let l = FWPM_LAYER_ALE_AUTH_CONNECT_V6;
             let mut loopback = [0u8; 16];
             loopback[15] = 1;
@@ -307,6 +311,11 @@ fn fill(fw: &Firewall, luid: u64, kill_switch: bool, block_ipv6: bool) -> io::Re
             let mut multicast = [0u8; 16];
             multicast[0] = 0xff;
             fw.add(l, "multicast", 12, true, vec![v6(multicast, 8)])?;
+            if !block_ipv6 {
+                let mut unique_local = [0u8; 16];
+                unique_local[0] = 0xfc;
+                fw.add(l, "local network", 10, true, vec![v6(unique_local, 7)])?;
+            }
         }
         Ok(())
     })();

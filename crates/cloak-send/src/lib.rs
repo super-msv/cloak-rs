@@ -23,18 +23,26 @@
 //! ```
 //!
 //! How it's built (all standard parts): SPAKE2 turns the code into a
-//! key, a Noise `NNpsk0` handshake on that key encrypts the session; see
+//! key, a Noise `NNpsk0` handshake on that key encrypts the session, and
+//! an ML-KEM-768 exchange inside it adds post-quantum keys; see
 //! [`session`]. The relay protocol is in [`relay`].
 
+pub mod backup;
 pub mod chat;
 pub mod code;
 pub mod contacts;
+pub mod group;
 pub mod mailbox;
 pub mod net;
+pub mod pad;
+mod pq;
+pub mod prekey;
+pub mod reaction;
 pub mod relay;
 pub mod seal;
 pub mod session;
 pub mod share;
+pub mod timer;
 pub mod transfer;
 
 #[cfg(feature = "cli")]
@@ -128,34 +136,40 @@ impl Link {
         me: &contacts::Identity,
         them: &contacts::Contact,
     ) -> Result<(Session, bool), String> {
-        let channel = contacts::channel(me.public(), &them.key);
         let deadline = tokio::time::Instant::now() + relay::WAIT;
-        let ws = loop {
+        let late = || format!("{} didn't come within 10 minutes", them.name);
+        let ws = 'meet: loop {
             if tokio::time::Instant::now() > deadline {
-                return Err(format!("{} didn't come within 10 minutes", them.name));
+                return Err(late());
             }
-            match net::connect(&self.relay, &self.route, channel, Role::Receive).await {
-                Ok(mut ws) => {
-                    session::wait_paired(&mut ws, Duration::from_secs(30))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    break ws;
+            // The channel changes at midnight (UTC): near it, theirs may
+            // be the other day's.
+            let t = mailbox::now();
+            let channels = contacts::channels_at(me, &them.key, t);
+            for &channel in &channels {
+                match net::connect(&self.relay, &self.route, channel, Role::Receive).await {
+                    Ok(mut ws) => {
+                        session::wait_paired(&mut ws, Duration::from_secs(30))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        break 'meet ws;
+                    }
+                    Err(ConnectError::NotFound) | Err(ConnectError::Taken) => {}
+                    Err(e) => return Err(e.to_string()),
                 }
-                Err(ConnectError::NotFound) | Err(ConnectError::Taken) => {}
-                Err(e) => return Err(e.to_string()),
             }
-            match net::connect(&self.relay, &self.route, channel, Role::Send).await {
+            match net::connect(&self.relay, &self.route, channels[0], Role::Send).await {
                 Ok(mut ws) => {
+                    // Until midnight at most, then on the new day's.
+                    let midnight = (contacts::epoch(t) + 1) * contacts::EPOCH;
+                    let today = Duration::from_secs(midnight.saturating_sub(t).max(1));
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    session::wait_paired(&mut ws, left)
-                        .await
-                        .map_err(|e| match e {
-                            session::Error::Timeout => {
-                                format!("{} didn't come within 10 minutes", them.name)
-                            }
-                            e => e.to_string(),
-                        })?;
-                    break ws;
+                    match session::wait_paired(&mut ws, left.min(today)).await {
+                        Ok(()) => break ws,
+                        Err(session::Error::Timeout) if today < left => continue,
+                        Err(session::Error::Timeout) => return Err(late()),
+                        Err(e) => return Err(e.to_string()),
+                    }
                 }
                 // They opened it meanwhile (or a meeting is still ending).
                 Err(ConnectError::Taken) => {
@@ -199,7 +213,7 @@ impl Link {
                     return Ok(Incoming::Live(Box::new(session), offer));
                 }
                 // Left in the mailbox (they found nobody waiting).
-                open = mailbox::changed(&mut watcher, mailbox::RECHECK) => {
+                open = mailbox::changed(&mut watcher, mailbox::recheck()) => {
                     if !open {
                         watcher = mailbox::Watcher::open(self, me, them).await.ok();
                     }
@@ -219,11 +233,19 @@ impl Link {
         me: &contacts::Identity,
         them: &contacts::Contact,
     ) -> Result<Option<(Session, bool)>, String> {
-        let channel = contacts::channel(me.public(), &them.key);
-        let mut ws = match net::connect(&self.relay, &self.route, channel, Role::Receive).await {
-            Ok(ws) => ws,
-            Err(ConnectError::NotFound) | Err(ConnectError::Taken) => return Ok(None),
-            Err(e) => return Err(e.to_string()),
+        let mut found = None;
+        for channel in contacts::channels_at(me, &them.key, mailbox::now()) {
+            match net::connect(&self.relay, &self.route, channel, Role::Receive).await {
+                Ok(ws) => {
+                    found = Some(ws);
+                    break;
+                }
+                Err(ConnectError::NotFound) | Err(ConnectError::Taken) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let Some(mut ws) = found else {
+            return Ok(None);
         };
         session::wait_paired(&mut ws, Duration::from_secs(30))
             .await
@@ -268,6 +290,8 @@ pub async fn pair(
             what: What::Pair,
             name: String::new(),
             size: None,
+            resume: false,
+            reply_to: None,
         };
         session
             .send(Kind::Offer, &serde_json::to_vec(&offer).expect("json"))
@@ -285,6 +309,71 @@ pub async fn pair(
         (Kind::Decline, _) => Err("the other side declined".into()),
         (k, _) => Err(format!("unexpected {k:?} from the other side")),
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DeviceBundle {
+    secret: String,
+    contacts: Vec<contacts::Contact>,
+}
+
+/// Linking a device, on a code session (the side that opened it): sends
+/// this identity and its contacts to the new device. Mark yours linked
+/// afterwards (see [`contacts`]).
+pub async fn give_device(
+    session: &mut Session,
+    me: &contacts::Identity,
+    list: &[contacts::Contact],
+) -> Result<(), String> {
+    let fail = |e: session::Error| e.to_string();
+    offer_kind(session, What::Device, String::new()).await?;
+    let bundle = DeviceBundle {
+        secret: me.secret().iter().map(|b| format!("{b:02x}")).collect(),
+        contacts: list.to_vec(),
+    };
+    let json = serde_json::to_vec(&bundle).expect("json");
+    if json.len() > session::FRAME_MAX {
+        return Err("too many contacts to send in one go".into());
+    }
+    session.send(Kind::Data, &json).await.map_err(fail)?;
+    match session.recv().await.map_err(fail)? {
+        (Kind::Done, _) => {}
+        (k, _) => return Err(format!("unexpected {k:?} from the other side")),
+    }
+    // Until the new device has prekeys of its own, senders also give it a
+    // slot for the long-term key (see [`prekey`]).
+    if let Some(dir) = me.dir()
+        && let Err(e) = prekey::linking(dir)
+    {
+        tracing::warn!("prekeys: {e}");
+    }
+    Ok(())
+}
+
+/// The new device's side of [`give_device`], once its offer is read: the
+/// identity (marked linked) and contacts.
+pub async fn take_device(
+    session: &mut Session,
+) -> Result<(contacts::Identity, Vec<contacts::Contact>), String> {
+    let fail = |e: session::Error| e.to_string();
+    let bad = || "a bad identity from the other side".to_string();
+    accept_chat(session).await?;
+    let bundle: DeviceBundle = match session.recv().await.map_err(fail)? {
+        (Kind::Data, json) => serde_json::from_slice(&json).map_err(|_| bad())?,
+        (k, _) => return Err(format!("unexpected {k:?} from the other side")),
+    };
+    if bundle.secret.len() != 64 || !bundle.secret.is_ascii() {
+        return Err(bad());
+    }
+    let mut secret = [0u8; 32];
+    for (i, b) in secret.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&bundle.secret[i * 2..i * 2 + 2], 16).map_err(|_| bad())?;
+    }
+    session.send(Kind::Done, &[]).await.map_err(fail)?;
+    Ok((
+        contacts::Identity::from_secret(secret, true),
+        bundle.contacts,
+    ))
 }
 
 impl Waiting {
@@ -324,6 +413,8 @@ async fn offer_kind(session: &mut Session, what: What, name: String) -> Result<(
         what,
         name,
         size: None,
+        resume: false,
+        reply_to: None,
     };
     session
         .send(Kind::Offer, &serde_json::to_vec(&offer).expect("json"))

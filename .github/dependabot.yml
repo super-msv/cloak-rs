@@ -1,0 +1,27 @@
+# Weekly update pull requests: the pinned workflow actions (it moves the
+# commit SHA and its version comment together) and the Rust dependencies of
+# each workspace: compatible updates together in one pull request; for
+# breaking ones (which need code changes) only security fixes, which
+# Dependabot opens whatever this says.
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directories: ["/", "/desktop", "/relay-worker"]
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

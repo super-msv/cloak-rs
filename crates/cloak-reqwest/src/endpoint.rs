@@ -51,6 +51,44 @@ pub struct WireGuard {
     pub dns: Vec<IpAddr>,
     pub mtu: usize,
     pub keepalive: Option<u16>,
+    /// How the datagrams travel to the server. Ignored when this tunnel
+    /// runs inside another one (multihop): only the outer tunnel is on the
+    /// network.
+    pub obfuscation: Obfuscation,
+}
+
+impl WireGuard {
+    /// The address this machine sends to: the server's UDP address, or the
+    /// TCP one when obfuscated.
+    pub fn remote(&self) -> SocketAddr {
+        match self.obfuscation {
+            Obfuscation::None => self.server,
+            Obfuscation::UdpOverTcp(addr) => addr,
+        }
+    }
+
+    /// [`remote`](Self::remote) for people: `1.2.3.4:51820`, or
+    /// `1.2.3.4:443/tcp`.
+    pub fn remote_label(&self) -> String {
+        match self.obfuscation {
+            Obfuscation::None => self.server.to_string(),
+            Obfuscation::UdpOverTcp(addr) => format!("{addr}/tcp"),
+        }
+    }
+}
+
+/// Ways of carrying WireGuard past networks that block or flag it. They
+/// change what the network sees, not what the VPN provider sees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Obfuscation {
+    /// Plain WireGuard over UDP to `server`.
+    #[default]
+    None,
+    /// Mullvad's udp-over-tcp (<https://github.com/mullvad/udp-over-tcp>):
+    /// one TCP connection to this address, each datagram preceded by its
+    /// length as two big-endian bytes. The server unwraps them and hands
+    /// them to its WireGuard.
+    UdpOverTcp(SocketAddr),
 }
 
 /// One VPN server that connections can be routed through.

@@ -4,7 +4,7 @@
 
     cloak.get("https://ipinfo.io/ip").text         # like requests.get, via the VPN
 
-    vpn = cloak.Session(country="ch")              # options; a new endpoint per request
+    vpn = cloak.Session(country="ch")              # options; one endpoint per site
     vpn.post("https://httpbin.org/post", json={"a": 1})
 
     session = cloak.mount(requests.Session())      # existing requests code, via the VPN
@@ -246,7 +246,9 @@ def _with_params(url: str, params: Optional[Params]) -> str:
 
 class Pool:
     """A pool of VPN endpoints. Every request (by default) opens a new
-    connection, through the endpoint the strategy picks next.
+    connection; each site keeps one endpoint while in use (``sticky``, 20
+    minutes idle by default; ``sticky=0`` picks anew every time), and new
+    sites get the endpoint the strategy picks next.
 
     Keyword arguments are the command-line tools' VPN options, with ``-``
     written as ``_``: for example ``country="ch"`` or ``["ch", "se"]``,
@@ -262,6 +264,12 @@ class Pool:
     they leave from. ``reuse_connections=True`` keeps connections open between
     requests (faster, but consecutive requests to a host then share an
     endpoint).
+
+    Requests look like they come from a browser: ``impersonate="chrome"``
+    (the default) or ``"firefox"`` copies its TLS handshake, HTTP/2 settings
+    and headers, User-Agent included unless ``user_agent`` is given.
+    ``impersonate="none"`` sends them as a plain Rust client. The
+    ``CLOAK_IMPERSONATE`` environment variable sets the default.
     """
 
     def __init__(
@@ -270,13 +278,22 @@ class Pool:
         cookies: bool = True,
         reuse_connections: bool = False,
         user_agent: Optional[str] = None,
+        impersonate: Optional[str] = None,
         load_env_files: bool = True,
         **options: Any,
     ):
         if load_env_files:
             for warning in _cloak.load_env_files():
                 warnings.warn(warning, stacklevel=2)
-        self._inner = _cloak.Pool(_flags(options), reuse_connections, user_agent, cookies)
+        self._inner = _cloak.Pool(
+            _flags(options), reuse_connections, user_agent, cookies, impersonate
+        )
+
+    @property
+    def impersonate(self) -> str:
+        """The browser requests look like (``"chrome"``, ``"firefox"``), or
+        ``"none"``."""
+        return self._inner.impersonate
 
     @property
     def endpoints(self) -> list:
@@ -429,7 +446,10 @@ def mount(
 
     Everything else about the session works as usual: cookies, auth,
     headers, hooks, redirects and ``allow_redirects``. Responses are read
-    whole, so ``stream=True`` has no effect. VPN errors
+    whole, so ``stream=True`` has no effect. When the pool impersonates a
+    browser, the headers requests adds by default (``python-requests``
+    User-Agent, Accept, Accept-Encoding, Connection) are left out, so the
+    browser's own go instead. VPN errors
     arrive as ``requests.ConnectionError`` / ``requests.Timeout``, with the
     cloak exception (e.g. ``cloak.VpnError``) as their ``__cause__``.
     """
@@ -485,6 +505,11 @@ def _requests_adapter() -> Any:
             return self._pool or _default_pool()
 
         def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+            headers = list(request.headers.items())
+            if self.pool.impersonate != "none":
+                # requests' own defaults would give the browser away.
+                defaults = {k.lower(): v for k, v in requests.utils.default_headers().items()}
+                headers = [(k, v) for k, v in headers if defaults.get(k.lower()) != v]
             if isinstance(timeout, tuple):
                 timeout = sum(t for t in timeout if t is not None) or None
             body = request.body
@@ -496,7 +521,7 @@ def _requests_adapter() -> Any:
                 inner = self.pool._inner.request(
                     request.method,
                     request.url,
-                    list(request.headers.items()),
+                    headers,
                     body.encode() if isinstance(body, str) else body,
                     timeout,
                     False,  # requests follows redirects itself, cookies and all

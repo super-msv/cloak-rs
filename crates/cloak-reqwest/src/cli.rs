@@ -466,24 +466,48 @@ pub struct VpnArgs {
     )]
     pub provider: Vec<String>,
 
+    /// Multihop across providers: reach every exit through a tunnel to this
+    /// provider, e.g. "ivpn", or "ivpn:ch,se" to enter in those countries.
+    /// It sees your address, the exit sees your destinations, neither sees
+    /// both. Its credentials must be set too; its servers then serve only as
+    /// entries.
+    #[arg(
+        long,
+        env = "CLOAK_ENTRY",
+        value_name = "PROVIDER[:COUNTRY]",
+        help_heading = "VPN"
+    )]
+    pub entry: Option<String>,
+
+    /// Disguise WireGuard on networks that block or flag it. `tcp`: wrap it
+    /// in TCP to port 443 (Mullvad). `port`: use UDP port 443 (IVPN,
+    /// Windscribe) or 53 (Mullvad). It applies to the servers this machine
+    /// connects to (with --entry, the entry provider's); other providers'
+    /// servers there are an error.
+    #[arg(long, env = "CLOAK_OBFUSCATE", value_enum, help_heading = "VPN")]
+    pub obfuscate: Option<ObfuscateArg>,
+
     /// Provider weights for --strategy provider-weighted, e.g. "ivpn=2,proton=1".
     /// Unlisted providers weigh 1; 0 excludes one.
     #[arg(long, value_delimiter = ',', help_heading = "VPN")]
     pub provider_weight: Vec<String>,
 
-    /// How each connection picks its VPN endpoint. `random` picks uniformly
-    /// among all endpoints; `provider-weighted` first picks a provider
-    /// (evenly, or by --provider-weight), then a random endpoint within it.
+    /// How a new site (or, with --sticky 0, each connection) picks its VPN
+    /// endpoint. `round-robin` takes the next one; `sequential` stays on one
+    /// until it fails; `random` picks uniformly among all endpoints;
+    /// `provider-weighted` first picks a provider (evenly, or by
+    /// --provider-weight), then a random endpoint within it.
     #[arg(long, env = "CLOAK_STRATEGY", value_enum, default_value_t = StrategyArg::RoundRobin, help_heading = "VPN")]
     pub strategy: StrategyArg,
 
-    /// Keep each destination host on the same VPN endpoint while it is used
-    /// within this many seconds (0 = off). Useful for browsers, where a site
-    /// seeing a new IP on every connection can break logins.
+    /// Keep each site (example.com, with all its subdomains) on the same VPN
+    /// endpoint until it goes unused for this many seconds; different sites
+    /// still get different endpoints. 0 gives every connection a fresh pick,
+    /// which sites can notice: one visitor from many addresses is rare.
     #[arg(
         long,
         env = "CLOAK_STICKY",
-        default_value_t = 0,
+        default_value_t = crate::strategy::DEFAULT_STICKY.as_secs(),
         value_name = "SECONDS",
         help_heading = "VPN"
     )]
@@ -505,6 +529,18 @@ pub enum StrategyArg {
     Random,
     ProviderWeighted,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ObfuscateArg {
+    /// WireGuard inside TCP, with Mullvad's udp-over-tcp.
+    Tcp,
+    /// WireGuard on a port that's rarely blocked (443 or 53).
+    Port,
+}
+
+/// The TCP port udp-over-tcp connects to: Mullvad also listens on 80 and
+/// 5001, but 443 is the one networks leave open.
+const UDP_OVER_TCP_PORT: u16 = 443;
 
 impl VpnArgs {
     /// Every environment variable these options read, e.g. for tests that
@@ -552,6 +588,16 @@ impl VpnArgs {
         };
         let mut builder = ClientBuilder::default().strategy_boxed(strategy);
         let mut any = false;
+        // Providers whose servers --obfuscate applies to but can't do it.
+        let mut unobfuscated: Vec<&str> = Vec::new();
+        let obfuscate = |name: &'static str, unobfuscated: &mut Vec<&str>| {
+            let mode = args.obfuscate.filter(|_| self.on_network(name))?;
+            if !obfuscation_modes(name).contains(&mode.name()) {
+                unobfuscated.push(name);
+                return None;
+            }
+            Some(mode)
+        };
 
         if let (Some(key), Some(address)) = (&args.ivpn_key, &args.ivpn_address) {
             let mut ivpn = Ivpn::new(key, address)
@@ -562,6 +608,14 @@ impl VpnArgs {
             }
             for c in &args.ivpn_country {
                 ivpn = ivpn.country(c);
+            }
+            if obfuscate("ivpn", &mut unobfuscated).is_some() {
+                if args.ivpn_multihop {
+                    return Err("--obfuscate port doesn't work with --ivpn-multihop, which \
+                         uses a fixed port per exit server"
+                        .into());
+                }
+                ivpn = ivpn.port(443);
             }
             if args.ivpn_multihop {
                 ivpn = ivpn.multihop();
@@ -594,6 +648,7 @@ impl VpnArgs {
             if args.proton_free_only {
                 proton = proton.free_only();
             }
+            obfuscate("proton", &mut unobfuscated);
             builder = add(builder, proton, args.no_shuffle);
             any = true;
         }
@@ -611,6 +666,20 @@ impl VpnArgs {
             }
             if args.mullvad_owned_only {
                 mullvad = mullvad.owned_only();
+            }
+            if let Some(mode) = obfuscate("mullvad", &mut unobfuscated) {
+                if args.mullvad_multihop {
+                    return Err(format!(
+                        "--obfuscate {} doesn't work with --mullvad-multihop; enter through \
+                         Mullvad with --entry mullvad instead",
+                        mode.name()
+                    ));
+                }
+                mullvad = match mode {
+                    ObfuscateArg::Tcp => mullvad.udp_over_tcp(UDP_OVER_TCP_PORT),
+                    // Mullvad's WireGuard ports: 53, 123 and most from 4000 up.
+                    ObfuscateArg::Port => mullvad.port(53),
+                };
             }
             if args.mullvad_multihop {
                 if args.mullvad_entry_country.is_empty() {
@@ -640,6 +709,7 @@ impl VpnArgs {
             if args.nordvpn_p2p {
                 nord = nord.p2p();
             }
+            obfuscate("nordvpn", &mut unobfuscated);
             builder = add(builder, nord, args.no_shuffle);
             any = true;
         }
@@ -651,6 +721,7 @@ impl VpnArgs {
             for c in &args.surfshark_country {
                 surfshark = surfshark.country(c);
             }
+            obfuscate("surfshark", &mut unobfuscated);
             builder = add(builder, surfshark, args.no_shuffle);
             any = true;
         }
@@ -672,6 +743,9 @@ impl VpnArgs {
             if args.windscribe_free_only {
                 windscribe = windscribe.free_only();
             }
+            if obfuscate("windscribe", &mut unobfuscated).is_some() {
+                windscribe = windscribe.port(443);
+            }
             builder = add(builder, windscribe, args.no_shuffle);
             any = true;
         }
@@ -691,6 +765,7 @@ impl VpnArgs {
             for c in &args.airvpn_country {
                 airvpn = airvpn.country(c);
             }
+            obfuscate("airvpn", &mut unobfuscated);
             builder = add(builder, airvpn, args.no_shuffle);
             any = true;
         }
@@ -704,6 +779,7 @@ impl VpnArgs {
             for c in &args.ovpn_country {
                 ovpn = ovpn.country(c);
             }
+            obfuscate("ovpn", &mut unobfuscated);
             builder = add(builder, ovpn, args.no_shuffle);
             any = true;
         }
@@ -717,6 +793,7 @@ impl VpnArgs {
             for c in &args.azirevpn_country {
                 azire = azire.country(c);
             }
+            obfuscate("azirevpn", &mut unobfuscated);
             builder = add(builder, azire, args.no_shuffle);
             any = true;
         }
@@ -730,6 +807,7 @@ impl VpnArgs {
                 if args.pia_port_forward_only {
                     pia = pia.port_forward_only();
                 }
+                obfuscate("pia", &mut unobfuscated);
                 builder = add(builder, pia, args.no_shuffle);
                 any = true;
             }
@@ -754,7 +832,10 @@ impl VpnArgs {
                 .map_err(|e| e.to_string())?;
                 configs.push((name, wg));
             }
-            for (_, wg) in configs {
+            for (name, wg) in configs {
+                if args.obfuscate.is_some() && self.on_network(&name) {
+                    unobfuscated.push("--wg-config files");
+                }
                 builder = add(builder, wg, args.no_shuffle);
             }
             any = true;
@@ -766,9 +847,73 @@ impl VpnArgs {
                  for every provider's options"
                 .into());
         }
-        Ok(builder
+        if let (Some(mode), false) = (args.obfuscate, unobfuscated.is_empty()) {
+            unobfuscated.dedup();
+            let supported = match mode {
+                ObfuscateArg::Tcp => "only Mullvad's servers take WireGuard over TCP",
+                ObfuscateArg::Port => {
+                    "only Mullvad, IVPN and Windscribe offer WireGuard on 443 or 53 (for a \
+                     --wg-config, change the port in the file)"
+                }
+            };
+            return Err(format!(
+                "--obfuscate {} isn't available for {}: {supported}. Leave them out with \
+                 --provider, or enter through a provider that has it with --entry",
+                mode.name(),
+                unobfuscated.join(", ")
+            ));
+        }
+        let mut builder = builder
             .countries(&args.country)
-            .only_providers(&args.provider))
+            .only_providers(&args.provider);
+        if let Some(entry) = &args.entry {
+            let (provider, countries) = entry.split_once(':').unwrap_or((entry, ""));
+            if provider.trim().is_empty() {
+                return Err("--entry needs a provider name, e.g. ivpn or ivpn:ch".into());
+            }
+            builder = builder.entry(provider, countries.split(','));
+        }
+        Ok(builder)
+    }
+}
+
+impl VpnArgs {
+    /// Whether this machine talks to `provider`'s servers directly: with
+    /// --entry only the entry provider's, else every provider --provider
+    /// lets through.
+    fn on_network(&self, provider: &str) -> bool {
+        match &self.entry {
+            Some(entry) => {
+                let name = entry.split_once(':').map_or(entry.as_str(), |(p, _)| p);
+                name.trim().eq_ignore_ascii_case(provider)
+            }
+            None => {
+                self.provider.is_empty()
+                    || self
+                        .provider
+                        .iter()
+                        .any(|p| p.trim().eq_ignore_ascii_case(provider))
+            }
+        }
+    }
+}
+
+/// The `--obfuscate` modes a provider's servers take: "tcp", "port", both
+/// or none.
+pub fn obfuscation_modes(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "mullvad" => &["tcp", "port"],
+        "ivpn" | "windscribe" => &["port"],
+        _ => &[],
+    }
+}
+
+impl ObfuscateArg {
+    fn name(self) -> &'static str {
+        match self {
+            ObfuscateArg::Tcp => "tcp",
+            ObfuscateArg::Port => "port",
+        }
     }
 }
 
@@ -786,6 +931,69 @@ fn split_wg_config(arg: &std::path::Path) -> (String, PathBuf) {
         return (name.to_ascii_lowercase(), PathBuf::from(path));
     }
     ("wireguard".into(), arg.to_path_buf())
+}
+
+/// Options to send connections over Tor instead (with the `tor` feature;
+/// without it, none). Flatten next to [`VpnArgs`] and call
+/// [`TorArgs::builder`] instead of [`VpnArgs::builder`].
+#[derive(Args, Debug, Clone, Default)]
+pub struct TorArgs {
+    /// Send connections over Tor instead of out of a VPN server: they leave
+    /// from Tor exit relays, each site on its own circuits, and names are
+    /// looked up by the exit. Your network and the first Tor relay see your
+    /// address; see --tor-over-vpn. Slower than a VPN, and many sites block
+    /// or challenge Tor.
+    #[cfg(feature = "tor")]
+    #[arg(
+        long,
+        env = "CLOAK_TOR",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "Tor"
+    )]
+    pub tor: bool,
+
+    /// Like --tor, reaching Tor through the VPN: the first Tor relay sees a
+    /// VPN address instead of yours, and your network sees only WireGuard.
+    #[cfg(feature = "tor")]
+    #[arg(
+        long,
+        env = "CLOAK_TOR_OVER_VPN",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "Tor"
+    )]
+    pub tor_over_vpn: bool,
+}
+
+impl TorArgs {
+    /// Whether connections go over Tor.
+    pub fn enabled(&self) -> bool {
+        #[cfg(feature = "tor")]
+        {
+            self.tor || self.tor_over_vpn
+        }
+        #[cfg(not(feature = "tor"))]
+        {
+            false
+        }
+    }
+
+    /// The builder for these options: `vpn`'s, with Tor on top when asked.
+    /// Plain --tor needs no VPN settings and ignores them; --sticky sets
+    /// how long a site keeps its circuits.
+    pub fn builder(&self, vpn: &VpnArgs) -> Result<ClientBuilder, String> {
+        #[cfg(feature = "tor")]
+        if self.enabled() {
+            let tor = crate::tor::Tor::new().isolation(Duration::from_secs(vpn.sticky));
+            return Ok(if self.tor_over_vpn {
+                vpn.builder()?.tor(tor.over_vpn())
+            } else {
+                ClientBuilder::default().tor(tor)
+            });
+        }
+        vpn.builder()
+    }
 }
 
 fn add(builder: ClientBuilder, provider: impl crate::Provider, no_shuffle: bool) -> ClientBuilder {
@@ -806,6 +1014,8 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         vpn: VpnArgs,
+        #[command(flatten)]
+        tor: TorArgs,
     }
 
     fn parse(args: &[&str]) -> VpnArgs {
@@ -830,6 +1040,22 @@ mod tests {
         ] {
             assert!(vars.iter().any(|v| v == want), "{want}");
         }
+    }
+
+    #[cfg(feature = "tor")]
+    #[test]
+    fn tor_needs_no_vpn_but_tor_over_vpn_does() {
+        let cli = Cli::try_parse_from(["x", "--tor"]).unwrap();
+        assert!(cli.tor.enabled());
+        assert!(cli.tor.builder(&cli.vpn).is_ok());
+
+        let cli = Cli::try_parse_from(["x", "--tor-over-vpn"]).unwrap();
+        assert!(cli.tor.enabled());
+        let err = cli.tor.builder(&cli.vpn).err().unwrap();
+        assert!(err.starts_with("no VPN configured"), "{err}");
+
+        let cli = Cli::try_parse_from(["x"]).unwrap();
+        assert!(!cli.tor.enabled());
     }
 
     #[test]
@@ -865,5 +1091,90 @@ mod tests {
             parse(&["--nordvpn-token", "t"]).builder().is_ok(),
             "a token alone configures NordVPN"
         );
+        let err = parse(&["--nordvpn-token", "t", "--entry", ":ch"])
+            .builder()
+            .err()
+            .unwrap();
+        assert!(err.contains("--entry needs a provider"), "{err}");
+        assert!(
+            parse(&["--nordvpn-token", "t", "--entry", "ivpn:ch"])
+                .builder()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn obfuscation_only_where_the_provider_has_it() {
+        const KEY: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+        let with = |extra: &[&str]| {
+            let mut args = vec!["--mullvad-key", KEY, "--mullvad-address", "10.64.0.2"];
+            args.extend_from_slice(extra);
+            parse(&args).builder().err()
+        };
+        assert_eq!(with(&["--obfuscate", "tcp"]), None);
+        assert_eq!(with(&["--obfuscate", "port"]), None);
+
+        let err = with(&["--nordvpn-token", "t", "--obfuscate", "tcp"]).unwrap();
+        assert!(err.contains("isn't available for nordvpn"), "{err}");
+        assert!(err.contains("only Mullvad's servers"), "{err}");
+        // Left out by --provider, or only reached through a Mullvad entry.
+        let only = [
+            "--nordvpn-token",
+            "t",
+            "--obfuscate",
+            "tcp",
+            "--provider",
+            "mullvad",
+        ];
+        assert_eq!(with(&only), None);
+        let entry = [
+            "--nordvpn-token",
+            "t",
+            "--obfuscate",
+            "tcp",
+            "--entry",
+            "mullvad:se",
+        ];
+        assert_eq!(with(&entry), None);
+        // An entry provider without it is the one that counts.
+        let entry = [
+            "--nordvpn-token",
+            "t",
+            "--obfuscate",
+            "tcp",
+            "--entry",
+            "nordvpn",
+        ];
+        assert!(with(&entry).unwrap().contains("nordvpn"));
+
+        let ivpn = [
+            "--ivpn-key",
+            KEY,
+            "--ivpn-address",
+            "172.27.0.2",
+            "--obfuscate",
+            "port",
+        ];
+        assert_eq!(with(&ivpn), None);
+        let err = with(&[
+            "--ivpn-key",
+            KEY,
+            "--ivpn-address",
+            "172.27.0.2",
+            "--obfuscate",
+            "tcp",
+        ])
+        .unwrap();
+        assert!(err.contains("ivpn"), "{err}");
+
+        let err = with(&[
+            "--mullvad-multihop",
+            "--mullvad-entry-country",
+            "se",
+            "--obfuscate",
+            "tcp",
+        ])
+        .unwrap();
+        assert!(err.contains("--entry mullvad"), "{err}");
     }
 }

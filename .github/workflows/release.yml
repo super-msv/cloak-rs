@@ -7,9 +7,14 @@ name: Release binaries
 # - stable: pushing a version tag (v0.3.0) makes a normal release.
 #   Links: https://github.com/OWNER/REPO/releases/latest/download/<file>
 #
-# File names carry no version, so both kinds of link never change. Each
-# build uploads its own file, so one slow or failed platform doesn't hold
-# the others back.
+# File names carry no version, so both kinds of link never change.
+#
+# The build jobs only read the repository: they hold no token that can write
+# to it, so a dependency's build script can't touch the releases. They hand
+# their files to the publish job, which writes SHA256SUMS, records a build
+# provenance attestation for every file, signs SHA256SUMS with Sigstore and
+# uploads it all. A failed platform doesn't stop the others from being
+# published.
 
 on:
   push:
@@ -21,23 +26,34 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
-permissions:
-  contents: write
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
-  GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
+  # A plain clone (the repository uses SHA-256 objects, which actions/checkout
+  # can't fetch) of the tag, or of main for nightly, at the exact commit this
+  # run is for, so the provenance names the commit the files were built from.
+  CLONE: |
+    git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" .
+    if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+      git fetch --depth 1 origin "$GITHUB_SHA" && git checkout -q --detach FETCH_HEAD
+    fi
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release, move the nightly tag
     outputs:
       tag: ${{ steps.channel.outputs.tag }}
       build: ${{ steps.channel.outputs.build }}
     steps:
       - name: Channel
         id: channel
+        env:
+          # The commit's own date, so a rebuild of it is the same build.
+          COMMIT_TIME: ${{ github.event.head_commit.timestamp }}
         run: |
           short=${GITHUB_SHA:0:7}
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
@@ -45,9 +61,12 @@ jobs:
             echo "build=stable, $short" >> "$GITHUB_OUTPUT"
           else
             echo "tag=nightly" >> "$GITHUB_OUTPUT"
-            echo "build=nightly $(date -u +%Y-%m-%d), $short" >> "$GITHUB_OUTPUT"
+            day=$(date -u -d "$COMMIT_TIME" +%Y-%m-%d 2>/dev/null || date -u +%Y-%m-%d)
+            echo "build=nightly $day, $short" >> "$GITHUB_OUTPUT"
           fi
       - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
@@ -67,6 +86,8 @@ jobs:
 
   build:
     needs: prepare
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -85,9 +106,35 @@ jobs:
       CLOAK_BUILD: ${{ needs.prepare.outputs.build }}
     steps:
       - name: Check out
-        # A plain clone (the repository uses SHA-256 objects, which
-        # actions/checkout can't fetch): the tag, or main for nightly.
-        run: git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" .
+        run: eval "$CLONE"
+      - name: Build settings
+        # Reproducible output: no machine paths (the cargo home with every
+        # dependency's source, the checkout), the commit's time instead of the
+        # clock, no incremental state, no symbols.
+        run: |
+          cargo_home=${CARGO_HOME:-$HOME/.cargo}
+          ws=$PWD
+          if command -v cygpath >/dev/null; then cargo_home=$(cygpath -w "$cargo_home"); ws=$(cygpath -w "$ws"); fi
+          flags="--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$ws=/build"
+          {
+            echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_PROFILE_RELEASE_STRIP=symbols"
+            echo "RUSTFLAGS=$flags"
+            # The same for BoringSSL's C and C++ (browser impersonation).
+            if ! command -v cygpath >/dev/null; then
+              echo "CFLAGS=-ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$ws=/build"
+              echo "CXXFLAGS=-ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$ws=/build"
+            fi
+          } >> "$GITHUB_ENV"
+      - name: BoringSSL build tools
+        # CMake and Clang (for bindgen) come with the runners; Linux gets
+        # libclang's headers and Windows NASM.
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update -qq && sudo apt-get install -y -qq cmake clang libclang-dev ;;
+            Windows) choco install nasm -y --no-progress && echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH" ;;
+          esac
       - name: Build
         run: |
           rustup target add ${{ matrix.target }}
@@ -105,12 +152,135 @@ jobs:
             7z x -y wintun.zip >/dev/null
             cp wintun/bin/${{ matrix.wintun }}/wintun.dll dist/cloak/
             cp wintun/LICENSE.txt dist/cloak/WINTUN-LICENSE.txt
-            (cd dist && 7z a -tzip ../${{ matrix.file }} cloak >/dev/null)
           else
             cp target/${{ matrix.target }}/release/cloak dist/cloak/
-            tar -C dist -czf ${{ matrix.file }} cloak
           fi
-          sha256sum ${{ matrix.file }} 2>/dev/null > ${{ matrix.file }}.sha256 ||
-            shasum -a 256 ${{ matrix.file }} > ${{ matrix.file }}.sha256
+          # Same archive for the same files: fixed times, owners and order.
+          stamp=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S 2>/dev/null || date -u -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S)
+          find dist -exec env TZ=UTC touch -t "$stamp" {} +
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            (cd dist && 7z a -tzip ../${{ matrix.file }} cloak >/dev/null)
+          elif tar --version 2>/dev/null | grep -q GNU; then
+            tar -C dist --sort=name --owner=0 --group=0 --numeric-owner -cf - cloak | gzip -9n > ${{ matrix.file }}
+          else
+            tar -C dist --uid 0 --gid 0 --numeric-owner -cf - cloak | gzip -9n > ${{ matrix.file }}
+          fi
+      - name: Hand over
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ matrix.file }}
+          retention-days: 3
+          if-no-files-found: error
+
+  # The desktop app (desktop/, Tauri), unsigned for now: a .deb and an
+  # AppImage for Linux, a .dmg per Mac, an installer for Windows.
+  desktop:
+    needs: prepare
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, bundles: "deb,appimage", name: linux-x86_64 }
+          - { os: macos-15-intel, target: aarch64-apple-darwin, bundles: dmg, name: macos-arm64 }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, bundles: dmg, name: macos-x86_64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, bundles: nsis, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        run: eval "$CLONE"
+      - name: Tools
+        run: |
+          rustup target add ${{ matrix.target }}
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev \
+              libayatana-appindicator3-dev patchelf gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+          fi
+          cargo install tauri-cli --version 2.13.1 --locked
+      - name: Build settings
+        # As for the command-line builds above.
+        run: |
+          cargo_home=${CARGO_HOME:-$HOME/.cargo}
+          ws=$PWD
+          if command -v cygpath >/dev/null; then cargo_home=$(cygpath -w "$cargo_home"); ws=$(cygpath -w "$ws"); fi
+          flags="--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$ws=/build"
+          {
+            echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_PROFILE_RELEASE_STRIP=symbols"
+            echo "RUSTFLAGS=$flags"
+          } >> "$GITHUB_ENV"
+      - name: Build
+        working-directory: desktop
+        run: |
+          # The same as --locked: fails if Cargo.lock doesn't match.
+          cargo fetch --locked
+          cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+      - name: Package
+        run: |
+          b=desktop/target/${{ matrix.target }}/release/bundle
+          n=cloak-desktop-${{ matrix.name }}
+          mkdir out
+          for pair in "deb/*.deb:$n.deb" "appimage/*.AppImage:$n.AppImage" "dmg/*.dmg:$n.dmg" "nsis/*-setup.exe:$n-setup.exe"; do
+            pattern=${pair%%:*}; name=${pair##*:}
+            for f in $b/$pattern; do
+              [ -f "$f" ] || continue
+              cp "$f" "out/$name"
+            done
+          done
+          [ -n "$(ls out)" ] || { echo "nothing was built"; exit 1; }
+      - name: Hand over
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-desktop-${{ matrix.name }}
+          path: out/*
+          retention-days: 3
+          if-no-files-found: error
+
+  # Everything that writes: checksums, attestations, the signature and the
+  # upload. Runs even when a build failed, to publish the ones that worked.
+  publish:
+    needs: [prepare, build, desktop]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # upload release files
+      id-token: write # Sigstore signing certificate for the attestations and SHA256SUMS
+      attestations: write # store the attestations
+    steps:
+      - name: Collect
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          [ -n "$(ls)" ] || { echo "nothing was built"; exit 1; }
+          sha256sum -- * > ../SHA256SUMS
+          cat ../SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: SHA256SUMS
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign SHA256SUMS
+        # Keyless: a short-lived certificate for this workflow run, from the
+        # run's OIDC token, logged in Sigstore's public transparency log.
+        run: cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
       - name: Upload
-        run: gh release upload "${{ needs.prepare.outputs.tag }}" ${{ matrix.file }} ${{ matrix.file }}.sha256 --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A .sha256 next to each file too, for a quick check of one download.
+          (cd dist && for f in *; do sha256sum -- "$f" > "$f.sha256"; done)
+          gh release upload "${{ needs.prepare.outputs.tag }}" dist/* SHA256SUMS SHA256SUMS.sigstore.json --clobber

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use cloak_reqwest::cli::VpnArgs;
-use cloak_reqwest::{Connector, SocksAuth, SocksServer};
+use cloak_reqwest::{Connector, Impersonate, SocksAuth, SocksServer};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
@@ -86,9 +86,17 @@ struct Options {
 struct Pool {
     runtime: Arc<Runtime>,
     connector: Connector,
-    following: reqwest::Client,
-    manual: reqwest::Client,
+    following: Http,
+    manual: Http,
+    impersonate: Impersonate,
     _server: SocksServer,
+}
+
+/// reqwest with rustls, or wreq looking like a browser.
+enum Http {
+    Plain(reqwest::Client),
+    #[cfg(feature = "impersonate")]
+    Browser(cloak_reqwest::BrowserClient),
 }
 
 #[pymethods]
@@ -96,19 +104,23 @@ impl Pool {
     /// `args` are command-line style options (`--country=ch`). Returns
     /// warnings about the env files as `(pool, warnings)` via `create`.
     #[new]
-    #[pyo3(signature = (args, reuse_connections = false, user_agent = None, cookies = false))]
+    #[pyo3(signature = (args, reuse_connections = false, user_agent = None, cookies = false, impersonate = None))]
     fn new(
         py: Python<'_>,
         args: Vec<String>,
         reuse_connections: bool,
         user_agent: Option<String>,
         cookies: bool,
+        impersonate: Option<String>,
     ) -> PyResult<Self> {
         let options =
             Options::try_parse_from(&args).map_err(|e| ConfigError::new_err(clean_clap(&e)))?;
         let builder = options.vpn.builder().map_err(ConfigError::new_err)?;
-        let user_agent =
-            user_agent.unwrap_or_else(|| format!("cloak-requests/{}", env!("CARGO_PKG_VERSION")));
+        let impersonate = match impersonate {
+            Some(name) => name.parse(),
+            None => Impersonate::from_env(),
+        }
+        .map_err(ConfigError::new_err)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -129,7 +141,50 @@ impl Pool {
             })
             .map_err(|e| ConfigError::new_err(e.to_string()))?;
 
-        let client = |follow: bool, cookies: bool| -> PyResult<reqwest::Client> {
+        #[cfg(feature = "impersonate")]
+        if impersonate != Impersonate::None {
+            let client = |follow: bool, cookies: bool| -> PyResult<Http> {
+                let user_agent = user_agent.clone();
+                let configure = move |mut b: cloak_reqwest::wreq::ClientBuilder| {
+                    use cloak_reqwest::wreq::redirect::Policy;
+                    b = b
+                        .cookie_store(cookies)
+                        // Browsers always ask for compressed responses.
+                        .gzip(true)
+                        .brotli(true)
+                        .deflate(true)
+                        .zstd(true)
+                        .redirect(if follow {
+                            Policy::default()
+                        } else {
+                            Policy::none()
+                        });
+                    if let Some(ua) = user_agent {
+                        b = b.user_agent(ua);
+                    }
+                    if !reuse_connections {
+                        // A fresh connection, and so the next VPN endpoint, per request.
+                        b = b.pool_max_idle_per_host(0);
+                    }
+                    b
+                };
+                py.detach(|| runtime.block_on(connector.browser_client(impersonate, configure)))
+                    .map(Http::Browser)
+                    .map_err(|e| CloakError::new_err(e.to_string()))
+            };
+            return Ok(Pool {
+                following: client(true, cookies)?,
+                manual: client(false, false)?,
+                runtime: Arc::new(runtime),
+                connector,
+                impersonate,
+                _server: server,
+            });
+        }
+
+        let user_agent =
+            user_agent.unwrap_or_else(|| format!("cloak-requests/{}", env!("CARGO_PKG_VERSION")));
+        let client = |follow: bool, cookies: bool| -> PyResult<Http> {
             let proxy = reqwest::Proxy::all(format!("socks5h://{}", server.addr()))
                 .map_err(|e| CloakError::new_err(e.to_string()))?
                 .basic_auth(&auth.username, &auth.password);
@@ -145,18 +200,27 @@ impl Pool {
                     reqwest::redirect::Policy::none()
                 });
             if !reuse_connections {
-                // A fresh connection, and so the next VPN endpoint, per request.
+                // A fresh connection, and so a fresh pick (unless sticky), per request.
                 b = b.pool_max_idle_per_host(0);
             }
-            b.build().map_err(|e| CloakError::new_err(e.to_string()))
+            b.build()
+                .map(Http::Plain)
+                .map_err(|e| CloakError::new_err(e.to_string()))
         };
         Ok(Pool {
             following: client(true, cookies)?,
             manual: client(false, false)?,
             runtime: Arc::new(runtime),
             connector,
+            impersonate,
             _server: server,
         })
+    }
+
+    /// The browser requests look like (`chrome`, `firefox`), or `none`.
+    #[getter]
+    fn impersonate(&self) -> String {
+        self.impersonate.to_string()
     }
 
     /// Sends one request; the GIL is released while it runs.
@@ -179,45 +243,56 @@ impl Pool {
         } else {
             &self.manual
         };
-        let mut request = client.request(method, url);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        if let Some(body) = body {
-            request = request.body(body);
-        }
-        if let Some(t) = timeout {
-            let t = Duration::try_from_secs_f64(t)
-                .map_err(|_| ConfigError::new_err("timeout must be a positive number"))?;
-            request = request.timeout(t);
-        }
-
-        let result = py.detach(|| {
-            self.runtime.block_on(async {
-                let response = request.send().await?;
-                let status = response.status().as_u16();
-                let reason = response
-                    .status()
-                    .canonical_reason()
-                    .unwrap_or("")
-                    .to_string();
-                let url = response.url().to_string();
-                let headers = response
-                    .headers()
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into()))
-                    .collect();
-                let content = response.bytes().await?.to_vec();
-                Ok::<_, reqwest::Error>(Response {
-                    status,
-                    reason,
-                    url,
-                    headers,
-                    content,
-                })
+        let timeout = timeout
+            .map(|t| {
+                Duration::try_from_secs_f64(t)
+                    .map_err(|_| ConfigError::new_err("timeout must be a positive number"))
             })
-        });
-        result.map_err(request_error)
+            .transpose()?;
+
+        // Both clients' builders and responses have the same shape.
+        macro_rules! send {
+            ($client:expr, $url:ident, $error:ty) => {{
+                let mut request = $client.request(method, url);
+                for (name, value) in headers {
+                    request = request.header(name, value);
+                }
+                if let Some(body) = body {
+                    request = request.body(body);
+                }
+                if let Some(t) = timeout {
+                    request = request.timeout(t);
+                }
+                py.detach(|| {
+                    self.runtime.block_on(async {
+                        let response = request.send().await?;
+                        let status = response.status();
+                        let url = response.$url().to_string();
+                        let headers = response
+                            .headers()
+                            .iter()
+                            .map(|(k, v)| {
+                                (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into())
+                            })
+                            .collect();
+                        let content = response.bytes().await?.to_vec();
+                        Ok::<_, $error>(Response {
+                            status: status.as_u16(),
+                            reason: status.canonical_reason().unwrap_or("").to_string(),
+                            url,
+                            headers,
+                            content,
+                        })
+                    })
+                })
+                .map_err(|e| request_error(e.to_string(), &e, e.is_timeout()))
+            }};
+        }
+        match client {
+            Http::Plain(c) => send!(c, url, reqwest::Error),
+            #[cfg(feature = "impersonate")]
+            Http::Browser(c) => send!(c, uri, cloak_reqwest::wreq::Error),
+        }
     }
 
     /// Every endpoint in the pool, as dicts.
@@ -231,7 +306,7 @@ impl Pool {
                 d.set_item("name", &e.name)?;
                 d.set_item("country", &e.country)?;
                 d.set_item("city", &e.city)?;
-                d.set_item("server", e.wireguard.server.to_string())?;
+                d.set_item("server", e.wireguard.remote_label())?;
                 Ok(d)
             })
             .collect()
@@ -314,29 +389,31 @@ impl Response {
     }
 }
 
-/// Turns a reqwest failure into the matching Python exception. The local
-/// SOCKS proxy's reply code says which side failed (see cloak-reqwest's socks
-/// module).
-fn request_error(e: reqwest::Error) -> PyErr {
-    let mut message = e.to_string();
-    let mut source = std::error::Error::source(&e);
+/// Turns a request failure (`message`, from `e`) into the matching Python
+/// exception. The local SOCKS proxy's reply code says which side failed (see
+/// cloak-reqwest's socks module): reqwest words it "SOCKS error: network
+/// unreachable", wreq "Network unreachable".
+fn request_error(mut message: String, e: &dyn std::error::Error, timeout: bool) -> PyErr {
+    let mut source = e.source();
     while let Some(s) = source {
         message = format!("{message}: {s}");
         source = s.source();
     }
-    if message.contains("SOCKS error: network unreachable") {
+    let lower = message.to_ascii_lowercase();
+    let socks = |needle: &str| lower.contains("socks") && lower.contains(needle);
+    if socks("network unreachable") {
         VpnError::new_err(format!(
             "no working VPN tunnel could be established ({message})"
         ))
-    } else if message.contains("SOCKS error: host unreachable") {
+    } else if socks("host unreachable") {
         NameNotFound::new_err(format!("the host name doesn't exist ({message})"))
-    } else if message.contains("SOCKS error: connection refused") {
+    } else if socks("connection refused") {
         ConnectionRefused::new_err(format!(
             "the destination refused the connection ({message})"
         ))
-    } else if message.contains("SOCKS error: ttl expired") {
+    } else if socks("ttl expired") {
         DestinationTimeout::new_err(format!("the destination did not respond ({message})"))
-    } else if e.is_timeout() {
+    } else if timeout {
         Timeout::new_err(message)
     } else {
         RequestError::new_err(message)

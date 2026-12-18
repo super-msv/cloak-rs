@@ -27,6 +27,9 @@ use crate::session::{Error, Kind, Session};
 use crate::transfer::What;
 use crate::transfer::clean;
 
+/// The error a chat ends with when it has shown the real one already.
+pub const SHOWN: &str = "(the chat ended with an error)";
+
 const PROMPT: &str = "  › ";
 const PROMPT_W: usize = 4;
 /// Before each history line: the margin, the time, and gaps.
@@ -57,6 +60,26 @@ pub async fn run_offline(offline: Offline<'_>, note: &str) -> Result<(), String>
 enum Start<'a> {
     Live(Box<Session>),
     Offline(Offline<'a>),
+    Group(GroupChat<'a>),
+}
+
+/// A group, for [`run_group`].
+pub struct GroupChat<'a> {
+    pub link: &'a Link,
+    pub me: &'a Identity,
+    /// The contacts folder.
+    pub dir: &'a std::path::Path,
+    /// The group's name.
+    pub name: String,
+    /// The widest member name, to line messages up.
+    pub name_w: usize,
+}
+
+/// Chats in a group: what you type goes to every member (now, or when
+/// they're next online), and what they send shows up as it arrives.
+pub async fn run_group(chat: GroupChat<'_>, note: &str) -> Result<(), String> {
+    let title = format!("@{}", chat.name);
+    start(&title, note, Start::Group(chat)).await
 }
 
 async fn start(peer: &str, note: &str, how: Start<'_>) -> Result<(), String> {
@@ -70,6 +93,10 @@ async fn start(peer: &str, note: &str, how: Start<'_>) -> Result<(), String> {
     let reader = read_events(events_tx, stop.clone());
     let result = match how {
         Start::Live(session) => ui.chat(*session, &mut events).await,
+        Start::Group(g) => {
+            ui.name_w = ui.name_w.max(g.name_w.min(24));
+            ui.group(&g, &mut events).await
+        }
         Start::Offline(o) => match ui.offline(&o, &mut events).await {
             Ok(Some(session)) => ui.chat(session, &mut events).await,
             Ok(None) => Ok(()),
@@ -87,6 +114,28 @@ async fn start(peer: &str, note: &str, how: Start<'_>) -> Result<(), String> {
 struct Raw;
 
 static RAW: AtomicBool = AtomicBool::new(false);
+
+/// Debug output (`-v`) to stderr, lined up while the chat screen is in raw
+/// mode (where a newline doesn't go back to the start of the line).
+pub struct LogWriter;
+
+impl Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut err = io::stderr().lock();
+        if RAW.load(Ordering::Relaxed) {
+            let text = String::from_utf8_lossy(buf).replace('\n', "\r\n");
+            err.write_all(b"\r\x1b[2K")?;
+            err.write_all(text.as_bytes())?;
+        } else {
+            err.write_all(buf)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stderr().flush()
+    }
+}
 
 impl Raw {
     fn enable() -> io::Result<Raw> {
@@ -150,10 +199,12 @@ enum Paint {
     Bad,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Who {
     Peer,
     You,
+    /// Someone in a group.
+    Member(String),
 }
 
 enum Offset {
@@ -366,6 +417,7 @@ impl Ui {
         let (name, paint) = match who {
             Who::Peer => (self.peer.clone(), Paint::Peer),
             Who::You => ("you".to_string(), Paint::You),
+            Who::Member(name) => (clean(&name), Paint::Peer),
         };
         let time = self.clock_at(at);
         let indent = MARGIN.len() + 5 + 2 + self.name_w + 2;
@@ -374,7 +426,7 @@ impl Ui {
         let mut out = String::new();
         for (i, row) in wrap(&text, room).iter().enumerate() {
             if i == 0 {
-                let pad = " ".repeat(self.name_w - width(&name));
+                let pad = " ".repeat(self.name_w.saturating_sub(width(&name)));
                 out += &format!(
                     "{MARGIN}{}  {}{pad}  {row}\r\n",
                     self.paint(&time, Paint::Dim),
@@ -592,7 +644,7 @@ impl Ui {
                     }
                     self.prompt().map_err(io)?;
                 }
-                open = mailbox::changed(&mut watcher, mailbox::RECHECK) => {
+                open = mailbox::changed(&mut watcher, mailbox::recheck()) => {
                     if !open {
                         watcher = mailbox::Watcher::open(o.link, o.me, o.them).await.ok();
                     }
@@ -603,29 +655,163 @@ impl Ui {
         }
     }
 
-    /// Shows the messages the contact left (a failed check is tried again
-    /// at the next).
-    async fn show_left(&mut self, o: &Offline<'_>) -> io::Result<()> {
-        let mut choose = |h: &mailbox::Header| {
-            Ok(if h.offer.what == What::Message {
-                Choice::Memory(mailbox::CONTENT_MAX)
-            } else {
-                Choice::Leave
-            })
+    /// A group chat (see [`run_group`]).
+    async fn group(
+        &mut self,
+        g: &GroupChat<'_>,
+        events: &mut mpsc::Receiver<TermEvent>,
+    ) -> Result<(), String> {
+        let io = |e: io::Error| e.to_string();
+        let current = || {
+            crate::group::Groups::load(g.dir)?
+                .get(&g.name)
+                .cloned()
+                .ok_or_else(|| format!("you're no longer in @{}", g.name))
         };
-        let got = mailbox::collect(o.link, o.me, o.them, o.dir, &mut choose, &mut |_, _| {}).await;
+        let mut group = current()?;
+        let mut watcher = mailbox::Watcher::open_id(g.link, &group.mailbox_id())
+            .await
+            .ok();
+        self.show_group(g).await.map_err(io)?;
+        self.prompt().map_err(io)?;
+        loop {
+            tokio::select! {
+                ev = events.recv() => {
+                    match ev.map_or(Action::Leave, |ev| self.input(ev)) {
+                        Action::None => {}
+                        Action::Send(text) => {
+                            self.message(Who::You, &text).map_err(io)?;
+                            let posted = crate::group::post(
+                                g.link, g.dir, &group, What::Message, "", text.as_bytes(),
+                            )
+                            .await;
+                            if let Err(e) = posted {
+                                self.status(&format!("✗ not sent: {e}"), Paint::Bad).map_err(io)?;
+                            }
+                        }
+                        Action::Leave => {
+                            self.status("you left the chat", Paint::Dim).map_err(io)?;
+                            return Ok(());
+                        }
+                    }
+                    self.prompt().map_err(io)?;
+                }
+                open = mailbox::changed(&mut watcher, mailbox::recheck()) => {
+                    if !open {
+                        // A while passed, or the connection ended: members
+                        // may have changed too.
+                        if let Ok(changes) = crate::group::sync(g.link, g.dir, g.me).await {
+                            for c in changes {
+                                self.status(&change_text(&c), Paint::Dim).map_err(io)?;
+                            }
+                        }
+                        match current() {
+                            Ok(now) => group = now,
+                            Err(e) => return self.fail(e),
+                        }
+                        watcher = mailbox::Watcher::open_id(g.link, &group.mailbox_id()).await.ok();
+                    }
+                    self.show_group(g).await.map_err(io)?;
+                    self.prompt().map_err(io)?;
+                }
+            }
+        }
+    }
+
+    /// Shows the group's new messages (files wait for `cloak receive`).
+    async fn show_group(&mut self, g: &GroupChat<'_>) -> io::Result<()> {
+        let got = crate::group::collect(g.link, g.dir, g.me, Some(&g.name), true).await;
         for item in got.unwrap_or_default() {
-            if let Some(data) = item.data {
-                let text = clean(&String::from_utf8_lossy(&data));
-                self.message_at(Who::Peer, &text, Some(item.header.at))?;
+            if item.header.offer.what == What::Reaction {
+                if let Some(r) = crate::reaction::Reaction::parse(&item.content) {
+                    self.status(
+                        &clean(&format!("{} {}", item.from, r.describe())),
+                        Paint::Dim,
+                    )?;
+                }
+                continue;
+            }
+            if item.header.offer.what == What::Timer {
+                if let Some(s) = crate::timer::Setting::parse(&item.content) {
+                    let notice = crate::timer::notice(&item.from, s.secs);
+                    self.status(&clean(&notice), Paint::Dim)?;
+                }
+                continue;
+            }
+            let text = clean(&String::from_utf8_lossy(&item.content));
+            self.message_at(Who::Member(item.from), &text, Some(item.header.at))?;
+        }
+        if let Ok(groups) = crate::group::Groups::load(g.dir)
+            && let Some(group) = groups.get(&g.name)
+        {
+            let lost = crate::group::missing(g.dir, &group.id);
+            if lost > 0 {
+                self.status(&missing_text(lost), Paint::Bad)?;
             }
         }
         Ok(())
     }
 
+    /// Shows the messages the contact left (a failed check is tried again
+    /// at the next).
+    async fn show_left(&mut self, o: &Offline<'_>) -> io::Result<()> {
+        let mut choose = |h: &mailbox::Header| {
+            Ok(match h.offer.what {
+                What::Message => Choice::Memory(mailbox::CONTENT_MAX),
+                What::Reaction => Choice::Memory(4096),
+                _ => Choice::Leave,
+            })
+        };
+        let got = mailbox::collect(o.link, o.me, o.them, o.dir, &mut choose, &mut |_, _| {}).await;
+        for item in got.unwrap_or_default() {
+            if let Some(data) = item.data {
+                if item.header.offer.what == What::Reaction {
+                    if let Some(r) = crate::reaction::Reaction::parse(&data) {
+                        let line = format!("{} {}", o.them.name, r.describe());
+                        self.status(&clean(&line), Paint::Dim)?;
+                    }
+                    continue;
+                }
+                if item.header.offer.what == What::Timer {
+                    if let Some(s) = crate::timer::Setting::parse(&data) {
+                        let line = crate::timer::notice(&o.them.name, s.secs);
+                        self.status(&clean(&line), Paint::Dim)?;
+                    }
+                    continue;
+                }
+                let text = clean(&String::from_utf8_lossy(&data));
+                self.message_at(Who::Peer, &text, Some(item.header.at))?;
+            }
+        }
+        let lost = mailbox::missing(o.dir, &o.them.key);
+        if lost > 0 {
+            self.status(&missing_text(lost), Paint::Bad)?;
+        }
+        Ok(())
+    }
+
     fn fail(&mut self, e: String) -> Result<(), String> {
-        let _ = self.status(&format!("✗ {e}"), Paint::Bad);
-        Err(e)
+        if self.status(&format!("✗ {e}"), Paint::Bad).is_err() {
+            return Err(e);
+        }
+        Err(SHOWN.to_string())
+    }
+}
+
+/// Says that `n` items never arrived (see [`mailbox::missing`]).
+pub fn missing_text(n: u64) -> String {
+    format!("some messages may be missing ({n} didn't arrive: the relay may have dropped them)")
+}
+
+/// A group change, as a line.
+pub fn change_text(c: &crate::group::Change) -> String {
+    use crate::group::Change;
+    match c {
+        Change::Joined(g, by) => format!("{by} added you to the group @{g}"),
+        Change::Members(g) => format!("the members of @{g} changed"),
+        Change::Removed(g) => format!("you were removed from @{g}"),
+        Change::Left(g, who) => format!("{who} left @{g}"),
+        Change::Quiet | Change::Ignored => String::new(),
     }
 }
 

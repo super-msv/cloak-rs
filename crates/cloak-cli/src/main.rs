@@ -3,6 +3,9 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+mod doctor;
+mod vault;
+
 const HELP: &str = "\
 cloak: every connection through a different VPN tunnel
 
@@ -10,6 +13,9 @@ Usage: cloak <COMMAND> [ARGS]...
 
 Start here
   setup                Save your VPN provider's credentials, step by step
+  vault                Your encrypted settings: where the key is, edit a file
+  doctor               Check for leaks: your address, DNS, IPv6, the system
+                       VPN and your settings (--compare-direct, --json)
 
 Requests
   curl URL...          Fetch URLs, curl-style (`cloak curl --help`)
@@ -32,6 +38,9 @@ End to end encrypted, with a short code or a contact
   seal FILE --to NAME  Encrypt a file for contacts (or --passphrase), to send
                        any way; `cloak open FILE.age` opens it
   contacts             Who you've paired with
+  group new NAME ...   A group of contacts; then `msg @NAME`, `chat @NAME`,
+                       `send FILE --to @NAME`
+  devices link [CODE]  Use the same identity on another device too
   relay                Run your own relay for these
 
 The whole system (root or Administrator to start)
@@ -122,11 +131,13 @@ fn main() -> ExitCode {
     match command.as_str() {
         "curl" => cloak_curl::main_from(rest(2, "cloak curl")),
         "setup" => setup(),
+        "vault" => vault::main(rest(2, "cloak vault")),
+        "doctor" => doctor::main(rest(2, "cloak doctor")),
         "tunnel" => cloak_tunnel::main_from(rest(2, "cloak tunnel"), &["tunnel"]),
         "run" | "socks" | "connect" => cloak_tunnel::main_from(rest(1, "cloak"), &["tunnel"]),
         "vpn" => cloak_vpn::main_from(rest(2, "cloak vpn"), &["vpn"]),
         "send" | "receive" | "chat" | "pair" | "message" | "msg" | "share" | "seal" | "open"
-        | "contacts" | "relay" => cloak_send::main_from(rest(1, "cloak")),
+        | "group" | "devices" | "contacts" | "relay" => cloak_send::main_from(rest(1, "cloak")),
         c if VPN.contains(&c) => cloak_vpn::main_from(rest(1, "cloak"), &["vpn"]),
         "-V" | "--version" | "version" => {
             // Release builds say which channel they're from.

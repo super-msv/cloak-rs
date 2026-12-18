@@ -4,12 +4,16 @@
 //! messages between them. It stores nothing, and hibernates while idle.
 //! Each mailbox (offline delivery) is a Durable Object too, keeping
 //! encrypted items in its own SQLite database for at most 7 days.
+//! Each client (by a hash of its address) has limits on how often it
+//! connects and how much it puts into and fetches from mailboxes.
 
 use std::time::Duration;
 
 use worker::*;
 
+mod limit;
 mod mailbox;
+pub use limit::Limiter;
 pub use mailbox::{Mailbox, Quota};
 
 const PAIRED: &str = "paired";
@@ -49,11 +53,24 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     if !upgrade.eq_ignore_ascii_case("websocket") {
         return Response::error("this is a WebSocket endpoint", 426);
     }
+    let ip = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
+    // Set at deploy (`CLIENT_SALT`, see relay.yml); empty without it.
+    let salt = env
+        .secret("CLIENT_SALT")
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let client = limit::client_key(&ip, &salt);
+    if !limit::open(&env, &client).await? {
+        return Response::error(
+            "too many connections from your address; try again in a minute",
+            429,
+        );
+    }
     if let Some(id) = mailbox {
         return env
             .durable_object("MAILBOXES")?
-            .get_by_name(&id)?
-            .fetch_with_request(req)
+            .get_by_name(&mailbox::box_name(&id))?
+            .fetch_with_request(without_address(&req, &client)?)
             .await;
     }
     let (channel, _) = channel.expect("checked above");
@@ -61,6 +78,22 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .get_by_name(&channel.to_string())?
         .fetch_with_request(req)
         .await
+}
+
+/// `req` as passed on to a mailbox: the client's key in place of its
+/// address, which mailboxes never see.
+fn without_address(req: &Request, client: &str) -> Result<Request> {
+    let headers = Headers::new();
+    for (name, value) in req.headers().entries() {
+        let name = name.to_ascii_lowercase();
+        if !limit::ADDRESS_HEADERS.contains(&name.as_str()) && name != limit::CLIENT_HEADER {
+            headers.set(&name, &value)?;
+        }
+    }
+    headers.set(limit::CLIENT_HEADER, client)?;
+    let mut init = RequestInit::new();
+    init.with_headers(headers);
+    Request::new_with_init(req.url()?.as_str(), &init)
 }
 
 /// One channel.

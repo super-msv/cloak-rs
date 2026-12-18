@@ -12,21 +12,40 @@ categories = ["network-programming", "web-programming::http-client"]
 
 [features]
 # Shared command-line VPN options (clap) for the cloak tools.
-cli = ["dep:clap"]
+cli = ["dep:clap", "keychain"]
+# Keep the vault's key in the system keychain (Secret Service, Keychain,
+# Credential Manager); without it, in a file.
+keychain = ["dep:keyring"]
+# HTTP clients whose TLS handshake and HTTP/2 settings match a real browser's
+# (BoringSSL, through wreq). Building it needs CMake and Clang, and NASM on
+# Windows.
+impersonate = ["dep:wreq", "dep:wreq-util"]
+# Tor as a route, through Arti (a large dependency, so off by default).
+tor = ["dep:arti-client", "dep:tor-rtcompat", "dep:futures-core", "dep:futures-io", "dep:rustls"]
 
 [dependencies]
+arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "compression", "static-sqlite"], optional = true }
 base64 = "0.22"
 boringtun.workspace = true
+chacha20poly1305 = "0.10.1"
 clap = { version = "4", features = ["derive", "env"], optional = true }
+futures-core = { version = "0.3", optional = true }
+futures-io = { version = "0.3", optional = true }
+keyring = { version = "3", optional = true, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 bytes = "1"
 rand.workspace = true
 reqwest = { workspace = true, features = ["json"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smoltcp.workspace = true
 thiserror = "2"
 tokio.workspace = true
+tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio", "rustls"], optional = true }
 tracing.workspace = true
+zeroize = "1.9.2"
+wreq = { version = "0.16.5", default-features = false, features = ["socks", "tokio-rt", "webpki-roots", "gzip", "brotli", "deflate", "zstd", "cookies", "stream"], optional = true }
+wreq-util = { version = "0.2.1", default-features = false, features = ["emulation", "tokio-rt"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -36,5 +55,6 @@ windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 rand.workspace = true
+sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 tracing-subscriber.workspace = true

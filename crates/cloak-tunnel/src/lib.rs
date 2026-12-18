@@ -19,7 +19,7 @@ use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use cloak_policy::Filter;
 use cloak_policy::cli::BlockArgs;
-use cloak_reqwest::cli::VpnArgs;
+use cloak_reqwest::cli::{TorArgs, VpnArgs};
 use cloak_reqwest::{Connector, SocksAuth};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -56,6 +56,9 @@ enum Command {
         vpn: VpnArgs,
 
         #[command(flatten)]
+        tor: TorArgs,
+
+        #[command(flatten)]
         block: BlockArgs,
 
         /// Connect to these hosts directly instead of through the VPN (with
@@ -86,6 +89,9 @@ enum Command {
         #[command(flatten)]
         vpn: VpnArgs,
 
+        #[command(flatten)]
+        tor: TorArgs,
+
         /// Address to listen on. Anything that can reach it can use your VPN,
         /// so keep it on 127.0.0.1 unless you add --auth.
         #[arg(long, env = "CLOAK_SOCKS_LISTEN", default_value = "127.0.0.1:1080")]
@@ -103,6 +109,9 @@ enum Command {
     Connect {
         #[command(flatten)]
         vpn: VpnArgs,
+
+        #[command(flatten)]
+        tor: TorArgs,
 
         #[arg(required_unless_present = "list_endpoints")]
         host: Option<String>,
@@ -138,7 +147,14 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
     let _ = REEXEC.set(reexec.iter().map(|s| s.to_string()).collect());
     // Settings from ~/.config/cloak/*.env, under real environment variables.
     // Done before anything else: it sets environment variables.
-    let warnings = cloak_reqwest::envfile::load_default();
+    // Not the namespace's child, which runs your program: it needs none of
+    // them, and the program mustn't get your credentials.
+    let child = args.get(1).is_some_and(|a| a == "__child");
+    let warnings = if child {
+        Vec::new()
+    } else {
+        cloak_reqwest::envfile::load_default()
+    };
     let cli = match Cli::try_parse_from(args) {
         Ok(c) => c,
         Err(e) => e.exit(),
@@ -202,9 +218,9 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
     }
 }
 
-async fn connector(vpn: &VpnArgs) -> Result<Option<Connector>, String> {
-    let connector = vpn
-        .builder()?
+async fn connector(vpn: &VpnArgs, tor: &TorArgs) -> Result<Option<Connector>, String> {
+    let connector = tor
+        .builder(vpn)?
         .build_connector()
         .await
         .map_err(|e| e.to_string())?;
@@ -215,7 +231,7 @@ async fn connector(vpn: &VpnArgs) -> Result<Option<Connector>, String> {
                 e.provider,
                 e.country.as_deref().unwrap_or("-"),
                 e.name,
-                e.wireguard.server
+                e.wireguard.remote_label()
             );
         }
         return Ok(None);
@@ -227,6 +243,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
     match command {
         Command::Run {
             vpn,
+            tor,
             block,
             direct_host,
             command,
@@ -235,7 +252,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                 print!("{}", cloak_policy::blocklist::describe());
                 return Ok(ExitCode::SUCCESS);
             }
-            let Some(connector) = connector(&vpn).await? else {
+            let Some(connector) = connector(&vpn, &tor).await? else {
                 return Ok(ExitCode::SUCCESS);
             };
             let filter = if block.enabled() {
@@ -253,8 +270,13 @@ async fn run(command: Command) -> Result<ExitCode, String> {
             };
             run_program(policy, &command).await
         }
-        Command::Socks { vpn, listen, auth } => {
-            let Some(connector) = connector(&vpn).await? else {
+        Command::Socks {
+            vpn,
+            tor,
+            listen,
+            auth,
+        } => {
+            let Some(connector) = connector(&vpn, &tor).await? else {
                 return Ok(ExitCode::SUCCESS);
             };
             let auth = auth
@@ -274,16 +296,25 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                 .map_err(|e| format!("listening on {listen}: {e}"))?;
             // Machine-readable first line (the port may have been 0).
             println!("listening on {}", server.addr());
+            let route = match (connector.is_tor(), connector.endpoints().len()) {
+                (false, n) => format!("{n} VPN endpoints"),
+                (true, 0) => "over Tor".to_string(),
+                (true, n) => format!("over Tor, reached through {n} VPN endpoints"),
+            };
             eprintln!(
-                "SOCKS5 proxy ready: use socks5h://{} ({} VPN endpoints). Ctrl-C to stop.",
+                "SOCKS5 proxy ready: use socks5h://{} ({route}). Ctrl-C to stop.",
                 server.addr(),
-                connector.endpoints().len()
             );
             tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Connect { vpn, host, port } => {
-            let Some(connector) = connector(&vpn).await? else {
+        Command::Connect {
+            vpn,
+            tor,
+            host,
+            port,
+        } => {
+            let Some(connector) = connector(&vpn, &tor).await? else {
                 return Ok(ExitCode::SUCCESS);
             };
             let (host, port) = (host.unwrap_or_default(), port.unwrap_or_default());

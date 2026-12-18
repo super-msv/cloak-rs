@@ -4,6 +4,8 @@ on:
   push:
     tags: ["v*"]
 
+permissions: {}
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -26,8 +28,13 @@ jobs:
           fi
 
       - name: Get a short-lived crates.io token
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
+
+      # Publishing builds each crate: BoringSSL (browser impersonation)
+      # needs CMake and Clang.
+      - name: Build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake clang libclang-dev
 
       # Only crates whose version isn't on crates.io yet: a brand-new crate
       # is published once by hand (trusted publishing can't create one), and

@@ -25,6 +25,10 @@
 //! # Ok(()) }
 //! ```
 //!
+//! With the `impersonate` feature, `Connector::browser_client` gives a wreq
+//! client instead, whose TLS handshake and HTTP/2 settings match a real
+//! browser's (see [`Impersonate`]).
+//!
 //! See the repository README for the command-line tools (`cloak-curl`,
 //! `cloak-tunnel`) and `docs/providers.md` for every supported VPN.
 
@@ -35,22 +39,32 @@ mod client;
 #[doc(hidden)]
 pub mod dns;
 mod endpoint;
-#[cfg(feature = "cli")]
 pub mod envfile;
 mod error;
+mod impersonate;
 mod pool;
 pub mod provider;
 #[cfg(feature = "cli")]
 pub mod setup;
 mod socks;
 pub mod strategy;
+#[cfg(feature = "tor")]
+pub mod tor;
 mod tunnel;
+mod udp_over_tcp;
+pub mod vault;
 
 pub use bypass::{Bypass, set_mark as set_socket_mark};
 pub use client::{Client, ClientBuilder, Connector};
-pub use endpoint::{Endpoint, Key, WireGuard};
+pub use endpoint::{Endpoint, Key, Obfuscation, WireGuard};
 pub use error::{Error, Result};
+#[cfg(feature = "impersonate")]
+pub use impersonate::BrowserClient;
+pub use impersonate::Impersonate;
 pub use provider::Provider;
 pub use socks::{SocksAuth, SocksServer};
 pub use strategy::Strategy;
 pub use tunnel::{Stream, StreamRx, StreamTx};
+/// The HTTP client behind [`BrowserClient`], re-exported so its types match.
+#[cfg(feature = "impersonate")]
+pub use wreq;

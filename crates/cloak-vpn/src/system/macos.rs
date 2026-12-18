@@ -154,7 +154,8 @@ pub fn pf_rules(config: &Config, interface: &str) -> String {
     }
     if config.kill_switch {
         rules.push(format!("pass out quick inet to <{TABLE}>"));
-        rules.push("pass out quick inet proto udp to any port { 67, 68 }".into());
+        // DHCP from the client's own port, which only root can use.
+        rules.push("pass out quick inet proto udp from any port 68 to any port 67".into());
         // DNS must go through cloak, even to a server on the local network.
         rules.push("block return out quick proto { tcp, udp } to any port 53".into());
         rules.push(
@@ -163,6 +164,9 @@ pub fn pf_rules(config: &Config, interface: &str) -> String {
                 .into(),
         );
         rules.push("block return out quick inet all".into());
+        // IPv6 too, when it isn't blocked outright: only the local network.
+        rules.push("pass out quick inet6 to { fe80::/10, ff00::/8, fc00::/7 }".into());
+        rules.push("block return out quick inet6 all".into());
     }
     rules.join("\n") + "\n"
 }

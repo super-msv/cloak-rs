@@ -286,7 +286,6 @@ mode = "{dns}"
 [block]
 lists = ["{d}/blocklist.txt"]
 deny = ["denied.test"]
-cache_dir = "{d}/cache"
 [profiles.vpn]
 wg_config = ["{d}/wg"]
 [[rule]]

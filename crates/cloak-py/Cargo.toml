@@ -13,10 +13,15 @@ publish = false
 name = "_cloak"
 crate-type = ["cdylib"]
 
+[features]
+default = ["impersonate"]
+# Requests look like a browser by default (see cloak-reqwest's feature).
+impersonate = ["cloak-reqwest/impersonate"]
+
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 cloak-reqwest = { workspace = true, features = ["cli"] }
-cloak-send = { path = "../cloak-send", version = "0.6.0", default-features = false }
+cloak-send = { path = "../cloak-send", version = "0.7.0", default-features = false }
 pyo3 = { version = "0.30.1", features = ["abi3-py39", "extension-module"] }
 reqwest = { workspace = true, features = ["cookies", "json"] }
 serde_json = "1.0.157"

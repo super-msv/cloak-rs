@@ -67,6 +67,16 @@ pub enum Request {
     Monitor {
         history: usize,
     },
+    /// Replaces the rules added at runtime (tried before the config's).
+    Rules {
+        rules: Vec<cloak_policy::RuleConfig>,
+    },
+    /// Network settings for the next start; `None` is the config's.
+    Advanced {
+        kill_switch: Option<bool>,
+        block_ipv6: Option<bool>,
+        udp: Option<crate::config::Udp>,
+    },
     Reload,
     Shutdown,
 }

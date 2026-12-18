@@ -67,8 +67,14 @@ impl Config {
     /// Profiles that something routes to (the default or a rule), the only
     /// ones worth connecting.
     pub fn used_profiles(&self) -> Vec<String> {
+        self.used_profiles_with(&[])
+    }
+
+    /// The same, with rules added at runtime.
+    pub fn used_profiles_with(&self, extra: &[RuleConfig]) -> Vec<String> {
         let mut used: Vec<String> = std::iter::once(&self.default)
             .chain(self.rules.iter().map(|r| &r.route))
+            .chain(extra.iter().map(|r| &r.route))
             .filter(|r| *r != DIRECT && *r != BLOCK)
             .cloned()
             .collect();
@@ -90,7 +96,7 @@ pub enum Routes {
     Cloak,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Udp {
     #[default]
@@ -220,7 +226,7 @@ pub fn default_path() -> PathBuf {
 
 /// Windows: %ProgramData%\cloak, where everything system-wide lives.
 #[cfg(windows)]
-fn program_data() -> PathBuf {
+pub(crate) fn program_data() -> PathBuf {
     std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| r"C:\ProgramData".into())
@@ -323,8 +329,9 @@ fn default_refresh() -> u64 {
 fn default_cache_dir() -> PathBuf {
     #[cfg(target_os = "linux")]
     return "/var/cache/cloak".into();
+    // Not /Library/Caches: anyone may write there.
     #[cfg(target_os = "macos")]
-    return "/Library/Caches/cloak".into();
+    return "/Library/Application Support/cloak-vpn/cache".into();
     #[cfg(windows)]
     return program_data().join("cache");
 }

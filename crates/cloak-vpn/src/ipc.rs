@@ -31,13 +31,18 @@ mod imp {
     pub struct Listener(UnixListener);
 
     impl Listener {
-        /// Listens; only root (and `group`, if given) may connect.
-        pub fn bind(runtime_dir: &Path, group: Option<&str>) -> Result<Listener, String> {
+        /// Listens; only root (and `group`, and `user`, if given) may
+        /// connect.
+        pub fn bind(
+            runtime_dir: &Path,
+            group: Option<&str>,
+            user: Option<&str>,
+        ) -> Result<Listener, String> {
             let sock = runtime_dir.join(SOCKET);
             let _ = std::fs::remove_file(&sock);
             let listener =
                 UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
-            restrict(&sock, group)?;
+            restrict(&sock, group, user)?;
             Ok(Listener(listener))
         }
 
@@ -51,11 +56,24 @@ mod imp {
         let _ = std::fs::remove_file(runtime_dir.join(SOCKET));
     }
 
-    fn restrict(path: &Path, group: Option<&str>) -> Result<(), String> {
+    fn restrict(path: &Path, group: Option<&str>, user: Option<&str>) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let mode = if group.is_some() { 0o660 } else { 0o600 };
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
             .map_err(|e| e.to_string())?;
+        if let Some(user) = user {
+            let c = std::ffi::CString::new(user).map_err(|_| "bad control user".to_string())?;
+            // SAFETY: getpwnam with a valid C string; read at once.
+            let pw = unsafe { libc::getpwnam(c.as_ptr()) };
+            if pw.is_null() {
+                return Err(format!("--control-user: no user named `{user}`"));
+            }
+            let uid = unsafe { (*pw).pw_uid };
+            std::os::unix::fs::chown(path, Some(uid), None).map_err(|e| e.to_string())?;
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
+            }
+        }
         if let Some(group) = group {
             let c = std::ffi::CString::new(group).map_err(|_| "bad control_group".to_string())?;
             // SAFETY: getgrnam with a valid C string; read at once.
@@ -121,9 +139,15 @@ mod imp {
     impl Listener {
         /// Listens. The pipe's default security lets only Administrators
         /// and SYSTEM write to it, so only they can send requests.
-        pub fn bind(runtime_dir: &Path, group: Option<&str>) -> Result<Listener, String> {
-            if group.is_some() {
-                tracing::warn!("control_group isn't supported on Windows; ignored");
+        pub fn bind(
+            runtime_dir: &Path,
+            group: Option<&str>,
+            user: Option<&str>,
+        ) -> Result<Listener, String> {
+            if group.is_some() || user.is_some() {
+                tracing::warn!(
+                    "control_group and --control-user aren't supported on Windows; ignored"
+                );
             }
             let name = endpoint(runtime_dir);
             // first_pipe_instance: fails if anyone else already made a pipe

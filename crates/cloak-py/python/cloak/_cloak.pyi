@@ -34,7 +34,10 @@ class Pool:
         reuse_connections: bool = False,
         user_agent: Optional[str] = None,
         cookies: bool = False,
+        impersonate: Optional[str] = None,
     ) -> None: ...
+    @property
+    def impersonate(self) -> str: ...
     def request(
         self,
         method: str,

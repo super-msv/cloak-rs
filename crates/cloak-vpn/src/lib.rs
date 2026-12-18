@@ -5,6 +5,8 @@
 pub mod config;
 pub mod control;
 pub mod daemon;
+pub mod doctor;
+mod folders;
 pub mod ipc;
 pub mod monitor;
 pub mod procinfo;
@@ -77,6 +79,24 @@ enum Command {
         /// More logging.
         #[arg(short, long)]
         verbose: bool,
+        /// Read the VPN credentials from this folder (a user's settings
+        /// folder) instead of the system's.
+        #[arg(long, value_name = "DIR")]
+        credentials: Option<PathBuf>,
+        /// Let this user control and watch it too, as root can (Linux and
+        /// macOS; what the desktop app asks for when it starts the VPN).
+        #[arg(long, value_name = "USER")]
+        control_user: Option<String>,
+        /// Start with the hosts, lists, rules and settings in this file
+        /// instead of the ones kept from last time (what the desktop app
+        /// passes on when they were changed while the VPN was off).
+        #[arg(long, value_name = "FILE")]
+        runtime: Option<PathBuf>,
+        /// Read the key that opens the encrypted credentials from this file
+        /// or pipe (`-`: standard input), as hex: root can't open the
+        /// keychain they're kept in, so whoever starts it hands it over.
+        #[arg(long, value_name = "FILE", requires = "credentials")]
+        key_from: Option<PathBuf>,
     },
     /// Stop the VPN and put the system's network back as it was.
     Down,
@@ -258,6 +278,28 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
         }
     );
     if daemon_here {
+        if let Command::Up {
+            credentials: Some(dir),
+            ..
+        } = &cli.command
+        {
+            // SAFETY: still single-threaded.
+            unsafe { std::env::set_var("CLOAK_CONFIG_DIR", dir) };
+        }
+        if let Command::Up {
+            credentials: Some(dir),
+            key_from: Some(from),
+            ..
+        } = &cli.command
+        {
+            match read_key(from) {
+                Ok(k) => cloak_reqwest::vault::set_key(dir, k),
+                Err(e) => {
+                    eprintln!("cloak-vpn: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
         if std::env::var_os("CLOAK_CONFIG_DIR").is_none()
             && let Ok(config) = Config::load(&config_path())
         {
@@ -301,6 +343,8 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
 #[cfg(windows)]
 fn run_as_service() -> Result<(), String> {
     service::run_service(|| {
+        // Before writing anything there (the log, as SYSTEM).
+        folders::secure_program_data(&Config::load(&config_path())?)?;
         let dir = runtime_dir();
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(file) = std::fs::File::create(dir.join("log")) {
@@ -313,7 +357,7 @@ fn run_as_service() -> Result<(), String> {
         }
         tokio::runtime::Runtime::new()
             .map_err(|e| e.to_string())?
-            .block_on(up(None, false))
+            .block_on(up(None, false, None, None))
     })
 }
 
@@ -325,7 +369,8 @@ fn run_as_service() -> Result<(), String> {
     )
 }
 
-fn runtime_dir() -> PathBuf {
+/// Where the running daemon's control socket is.
+pub fn runtime_dir() -> PathBuf {
     Config::load(&config_path())
         .map(|c| c.network.runtime_dir)
         .unwrap_or_else(|_| config::default_runtime_dir())
@@ -352,11 +397,23 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
             foreground,
             default,
             verbose,
+            credentials,
+            control_user,
+            runtime,
+            key_from,
         } => {
             if foreground {
-                up(default, verbose).await
+                up(default, verbose, control_user, runtime).await
             } else {
-                start_background(default, verbose, reexec).await
+                // Read here (it may be a pipe), passed on to the daemon.
+                let key = key_from.as_deref().map(read_key).transpose()?;
+                let extra = Extra {
+                    credentials,
+                    control_user,
+                    runtime,
+                    key,
+                };
+                start_background(default, verbose, &extra, reexec).await
             }
         }
         Command::Down => down().await,
@@ -441,7 +498,9 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
                 ServiceAction::Install => {
                     need_root()?;
                     let path = config_path();
-                    Config::load(&path)?;
+                    let _config = Config::load(&path)?;
+                    #[cfg(windows)]
+                    folders::secure_program_data(&_config)?;
                     if control::is_up(&runtime_dir()).await && !service::installed() {
                         return Err(
                             "cloak-vpn is already running: stop it with `cloak down` first, \
@@ -603,13 +662,38 @@ async fn stop_signal() {
     }
 }
 
+/// Options `up` passes on to the daemon it starts.
+struct Extra {
+    credentials: Option<PathBuf>,
+    control_user: Option<String>,
+    runtime: Option<PathBuf>,
+    key: Option<cloak_reqwest::vault::Key>,
+}
+
+/// The vault key for `--key-from`: one line of hex from a file, a pipe, or
+/// standard input (`-`).
+fn read_key(from: &std::path::Path) -> Result<cloak_reqwest::vault::Key, String> {
+    let mut line = cloak_reqwest::vault::Zeroizing::new(String::new());
+    let read = if from == std::path::Path::new("-") {
+        io::stdin().read_line(&mut line).map(|_| ())
+    } else {
+        std::fs::read_to_string(from).map(|t| *line = t)
+    };
+    read.map_err(|e| format!("--key-from {}: {e}", from.display()))?;
+    cloak_reqwest::vault::unhex(&line)
+        .ok_or_else(|| format!("--key-from {}: not a key", from.display()))
+}
+
 async fn start_background(
     default: Option<String>,
     verbose: bool,
+    extra: &Extra,
     reexec: &[&str],
 ) -> Result<(), String> {
     need_root()?;
     let config = Config::load(&config_path())?;
+    #[cfg(windows)]
+    folders::secure_program_data(&config)?;
     let dir = config.network.runtime_dir.clone();
     if control::request(&dir, &Request::Status).await.is_ok() {
         return Err("already running (`cloak-vpn status`)".into());
@@ -630,11 +714,33 @@ async fn start_background(
     if verbose {
         cmd.arg("--verbose");
     }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(log.try_clone().map_err(|e| e.to_string())?)
-        .stderr(log);
+    if let Some(dir) = &extra.credentials {
+        cmd.arg("--credentials").arg(dir);
+    }
+    if let Some(user) = &extra.control_user {
+        cmd.args(["--control-user", user]);
+    }
+    if let Some(file) = &extra.runtime {
+        cmd.arg("--runtime").arg(file);
+    }
+    if extra.key.is_some() {
+        cmd.args(["--key-from", "-"]);
+    }
+    cmd.stdin(if extra.key.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    })
+    .stdout(log.try_clone().map_err(|e| e.to_string())?)
+    .stderr(log);
     detach(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let (Some(k), Some(mut stdin)) = (&extra.key, child.stdin.take()) {
+        use std::io::Write;
+        stdin
+            .write_all(cloak_reqwest::vault::key_line(k).as_bytes())
+            .map_err(|e| format!("handing over the key: {e}"))?;
+    }
     eprint!("starting cloak-vpn…");
     for _ in 0..600 {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -665,7 +771,12 @@ async fn start_background(
     ))
 }
 
-async fn up(default: Option<String>, verbose: bool) -> Result<(), String> {
+async fn up(
+    default: Option<String>,
+    verbose: bool,
+    control_user: Option<String>,
+    runtime: Option<PathBuf>,
+) -> Result<(), String> {
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| {
         if verbose {
             "cloak_vpn=debug,cloak_reqwest=debug"
@@ -683,6 +794,10 @@ async fn up(default: Option<String>, verbose: bool) -> Result<(), String> {
 
     need_root()?;
     let mut config = Config::load(&config_path())?;
+    #[cfg(windows)]
+    folders::secure_program_data(&config)?;
+    #[cfg(unix)]
+    folders::private_dir(&config.block.cache_dir)?;
     if let Some(d) = default {
         config.default = d;
         config.validate().map_err(|e| format!("--default: {e}"))?;
@@ -690,6 +805,9 @@ async fn up(default: Option<String>, verbose: bool) -> Result<(), String> {
     let dir = config.network.runtime_dir.clone();
     if control::request(&dir, &Request::Status).await.is_ok() {
         return Err("already running".into());
+    }
+    if let Some(file) = runtime {
+        daemon::Runtime::read(&file)?.adopt(&config)?;
     }
     if let Some(state) = system::leftover(&dir) {
         tracing::warn!("cleaning up after a previous run that didn't stop properly");
@@ -712,7 +830,7 @@ async fn up(default: Option<String>, verbose: bool) -> Result<(), String> {
     daemon.allow_servers();
     let watcher = tokio::spawn(system::watch(bypass, tun.name().to_string()));
 
-    let result = serve(daemon.clone(), &config, tun).await;
+    let result = serve(daemon.clone(), &config, tun, control_user.as_deref()).await;
 
     tracing::info!("stopping");
     watcher.abort();
@@ -727,9 +845,10 @@ async fn serve(
     daemon: Arc<daemon::Daemon>,
     config: &Config,
     tun: cloak_netstack::Tun,
+    control_user: Option<&str>,
 ) -> Result<(), String> {
     let dir = &config.network.runtime_dir;
-    let listener = ipc::Listener::bind(dir, config.control_group.as_deref())?;
+    let listener = ipc::Listener::bind(dir, config.control_group.as_deref(), control_user)?;
     tokio::spawn(daemon.clone().serve(listener));
     tokio::spawn(daemon.clone().refresh_blocklists());
 

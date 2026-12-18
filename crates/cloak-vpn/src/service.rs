@@ -35,7 +35,7 @@ fn absolute(config: &Path) -> PathBuf {
 
 #[cfg(unix)]
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
-    let out = std::process::Command::new(program)
+    let out = crate::system::command(program)
         .args(args)
         .output()
         .map_err(|e| format!("running {program}: {e}"))?;
@@ -185,10 +185,85 @@ mod imp {
             .map_err(|e| format!("opening the service manager: {e}"))
     }
 
+    /// The DLL the TUN device needs, next to the program.
+    const WINTUN: &str = "wintun.dll";
+
+    /// Stops the service if it's running, and waits until it has.
+    fn stop(m: &ServiceManager) -> Result<(), String> {
+        let Ok(s) = m.open_service(NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP) else {
+            return Ok(());
+        };
+        if s.query_status()
+            .is_ok_and(|st| st.current_state != ServiceState::Stopped)
+        {
+            let _ = s.stop();
+            for _ in 0..300 {
+                if s.query_status()
+                    .is_ok_and(|st| st.current_state == ServiceState::Stopped)
+                {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            return Err("the running cloak-vpn service didn't stop".into());
+        }
+        Ok(())
+    }
+
+    /// Copies `from` into `dir` (whose access it inherits), replacing what
+    /// was there.
+    fn copy_into(from: &Path, dir: &Path) -> Result<PathBuf, String> {
+        let name = from.file_name().ok_or("no file name")?;
+        let to = dir.join(name);
+        let mut tmp = to.as_os_str().to_owned();
+        tmp.push(".new");
+        let tmp = PathBuf::from(tmp);
+        std::fs::copy(from, &tmp)
+            .and_then(|_| std::fs::rename(&tmp, &to))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("copying {} to {}: {e}", from.display(), dir.display())
+            })?;
+        Ok(to)
+    }
+
+    /// Copies this program and wintun.dll to %ProgramFiles%\cloak, which
+    /// only administrators can change, and returns the copy. The service
+    /// runs as SYSTEM: run from a folder its user can write to (Downloads),
+    /// that user could swap in their own program or DLL.
+    fn install_program(m: &ServiceManager, exe: &Path) -> Result<PathBuf, String> {
+        let dir = crate::folders::program_files();
+        crate::folders::secure_tree(&dir, crate::folders::READABLE)?;
+        let from = exe.parent().ok_or("can't tell where this program is")?;
+        let dll = from.join(WINTUN);
+        let same = |a: &Path, b: &Path| a.canonicalize().ok() == b.canonicalize().ok();
+        if same(from, &dir) {
+            // Already the installed copy.
+        } else if !dll.is_file() {
+            return Err(format!(
+                "{} is missing: download Wintun from https://www.wintun.net and put \
+                 wintun.dll for your architecture next to {}",
+                dll.display(),
+                exe.display()
+            ));
+        } else {
+            // The running service holds the old copy open.
+            stop(m)?;
+            copy_into(&dll, &dir)?;
+            copy_into(exe, &dir)?;
+        }
+        if !dir.join(WINTUN).is_file() {
+            return Err(format!("{} is missing", dir.join(WINTUN).display()));
+        }
+        // What was copied is checked as the folder is.
+        crate::folders::secure_tree(&dir, crate::folders::READABLE)?;
+        Ok(dir.join(exe.file_name().ok_or("no file name")?))
+    }
+
     pub fn install(reexec: &[&str], config: &Path) -> Result<String, String> {
         let mut args = command_line(reexec, &absolute(config), &["service", "run"])?;
-        let exe = PathBuf::from(args.remove(0));
         let m = manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
+        let exe = install_program(&m, Path::new(&args.remove(0)))?;
         let info = ServiceInfo {
             name: NAME.into(),
             display_name: "cloak VPN".into(),

@@ -3,19 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>cloak: every connection through a different VPN server</title>
-<meta name="description" content="cloak sends each new connection through a different VPN server: one request, one program, or your whole machine. Ad and tracker blocking, per-app rules, a live monitor, and end-to-end encrypted file transfer and chat. Open source, MIT.">
+<title>cloak: every site through a different VPN server</title>
+<meta name="description" content="cloak sends each site you reach through a different VPN server: one request, one program, or your whole machine. Ad and tracker blocking, per-app rules, a live monitor, and end-to-end encrypted file transfer and chat. Open source, MIT.">
 <meta name="referrer" content="no-referrer">
-<meta property="og:title" content="cloak: every connection, a different exit">
+<meta property="og:title" content="cloak: every site, a different exit">
 <meta property="og:description" content="Rotating VPN tunnels for curl, any program, or your whole machine. Ad blocking, per-app rules, a live monitor. Open source.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://cloak-rs.com/">
 <meta property="og:image" content="https://cloak-rs.com/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="cloak: every connection through a different VPN server. Windows, macOS, Linux.">
+<meta property="og:image:alt" content="cloak: every site through a different VPN server. Windows, macOS, Linux.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="cloak: every connection, a different exit">
+<meta name="twitter:title" content="cloak: every site, a different exit">
 <meta name="twitter:description" content="Rotating VPN tunnels for curl, any program, or your whole machine. Ad blocking, per-app rules, a live monitor. Open source.">
 <meta name="twitter:image" content="https://cloak-rs.com/og.png">
 <meta name="theme-color" content="#05040c">
@@ -52,11 +52,11 @@
   <canvas id="exits" aria-hidden="true"></canvas>
   <div class="floor-sky" aria-hidden="true"></div>
   <div class="floor" aria-hidden="true"></div>
-  <div class="hud" aria-hidden="true"><span class="tl">// cloak&nbsp;&nbsp;round-robin</span><span class="tr" data-clock>T+00.00&nbsp;&nbsp;SIG ||||</span><span class="bl" data-hex>CLOAK // 000000000000</span><span class="br" data-exits>EXITS 2,114 · COUNTRIES 61</span></div>
+  <div class="hud" aria-hidden="true"><span class="tl">// cloak&nbsp;&nbsp;per-site</span><span class="tr" data-clock>T+00.00&nbsp;&nbsp;SIG ||||</span><span class="bl" data-hex>CLOAK // 000000000000</span><span class="br" data-exits>EXITS 2,114 · COUNTRIES 61</span></div>
   <div class="wrap">
     <div class="eyebrow" data-reveal="blur"><b>NEW</b> cloak send &nbsp;//&nbsp; files and chat, end to end encrypted</div>
-    <h1 data-decode><span class="neon-c">Every connection</span> <span class="neon-m">a different exit.</span></h1>
-    <p class="lede" data-reveal="up" style="--d:.35s">cloak sends each new connection through a different VPN server, picked from every provider you use. One request, one program, or your whole machine. With ad blocking, per-app rules, and a live view of everything leaving your computer.</p>
+    <h1 data-decode><span class="neon-c">Every site</span> <span class="neon-m">a different exit.</span></h1>
+    <p class="lede" data-reveal="up" style="--d:.35s">cloak sends each site you reach through a different VPN server, picked from every provider you use. One request, one program, or your whole machine. With ad blocking, per-app rules, and a live view of everything leaving your computer.</p>
     <div class="cta" data-reveal="up" style="--d:.5s">
       <div class="install"><span class="p">$</span><code id="cmd">cargo install cloak-cli</code><button class="copy" data-copy="cargo install cloak-cli">Copy</button></div>
       <a class="btn btn-primary" href="#install">Download</a>
@@ -78,7 +78,7 @@
     <div>
       <span class="kicker">How it works</span>
       <h2 data-decode>One VPN server is a pattern. <em>Thousands aren't.</em></h2>
-      <p class="muted" style="margin-top:1.2rem;font-size:var(--t-md);line-height:1.5;--d:.1s" data-reveal="up">A normal VPN puts all of your traffic behind one address, so everything you do is still tied together. cloak loads every server your VPN subscriptions offer and gives each new connection its own, round robin, random, weighted, or sticky per site when a login needs it.</p>
+      <p class="muted" style="margin-top:1.2rem;font-size:var(--t-md);line-height:1.5;--d:.1s" data-reveal="up">A normal VPN puts all of your traffic behind one address, so everything you do is still tied together. cloak loads every server your VPN subscriptions offer and gives each site its own, so sites can't link your visits by address, and none sees you jump between countries mid-session. Or a new one for every connection: round robin, random or weighted.</p>
       <p class="muted" data-reveal="up">If a server stops answering, it's benched and the connection moves on. If none work, the connection fails. Nothing ever falls back to your real address.</p>
     </div>
     <div class="flow panel" data-flow aria-label="Requests going out through different servers">
@@ -95,7 +95,7 @@
   </div>
   <div class="wrap" style="margin-top:4rem">
     <div class="trio">
-      <div class="panel" data-reveal="up"><div class="icon"><svg viewBox="0 0 24 24"><path d="M4 12h16M12 4l8 8-8 8"/></svg></div><h3>A new exit for each connection</h3><p>Every TCP connection picks its own server across all your providers. Pin a site to one exit with <code>--sticky</code>, or only exit in the countries you choose.</p></div>
+      <div class="panel" data-reveal="up"><div class="icon"><svg viewBox="0 0 24 24"><path d="M4 12h16M12 4l8 8-8 8"/></svg></div><h3>A different exit for each site</h3><p>Each site gets its own server across all your providers, and keeps it while you use it, so sites can't link your visits by address and none sees you hop around. Rotate on every connection with <code>--sticky 0</code>, or only exit in the countries you choose.</p></div>
       <div class="panel" data-reveal="up" style="--d:.1s"><div class="icon"><svg viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div><h3>No leaks, by construction</h3><p>Names are resolved by the VPN's own DNS, inside the tunnel. The system-wide mode adds a kill switch that holds even if cloak crashes.</p></div>
       <div class="panel" data-reveal="up" style="--d:.2s"><div class="icon"><svg viewBox="0 0 24 24"><path d="M12 3v18M3 12h18"/><circle cx="12" cy="12" r="9"/></svg></div><h3>Userspace WireGuard</h3><p>Built on boringtun and smoltcp. Tunnels open lazily and close when idle, so ten thousand servers cost nothing until used. No root for the tools.</p></div>
     </div>
@@ -306,7 +306,11 @@ Starting a chat. The other person runs:
 <span class="p">$</span> cloak receive --from alex   <span class="c"># sam: http://localhost:3000</span></pre></div>
       <div class="panel c3" data-reveal="up" style="--d:.08s"><span class="tag">cloak receive --watch</span><h3>As it arrives</h3><p>Keep it running and messages and files show up the moment they land: the relay says so, nothing polls. <code>--notify</code> adds desktop notifications that say who, never what.</p>
 <pre class="snippet"><span class="p">$</span> cloak receive --watch --notify</pre></div>
-      <div class="panel c6" data-reveal="up"><span class="tag">cloak seal · cloak open</span><h3>Seal a file, send it any way</h3><p>For email, a USB stick or a shared folder: only the contacts you name (or whoever has the passphrase) can open it. Sealed files are standard <a href="https://age-encryption.org">age</a> files, so the age tool works with them too.</p>
+      <div class="panel c3" data-reveal="up"><span class="tag">cloak group</span><h3>Groups</h3><p>Messages, files and chat with several contacts at once, offline members included. Everyone signs what they send, and removing someone gives the group new keys.</p>
+<pre class="snippet"><span class="p">$</span> cloak group new team sam jo
+<span class="p">$</span> cloak msg @team <span class="s">"standup in 5"</span>
+<span class="p">$</span> cloak chat @team</pre></div>
+      <div class="panel c3" data-reveal="up" style="--d:.08s"><span class="tag">cloak seal · cloak open</span><h3>Seal a file, send it any way</h3><p>For email, a USB stick or a shared folder: only the contacts you name (or whoever has the passphrase) can open it. Sealed files are standard <a href="https://age-encryption.org">age</a> files, so the age tool works with them too.</p>
 <pre class="snippet"><span class="p">$</span> cloak seal taxes.pdf --to sam    <span class="c"># taxes.pdf.age</span>
 <span class="p">$</span> cloak open taxes.pdf.age         <span class="c"># sam</span></pre></div>
       <div class="panel c4" data-reveal="up"><span class="tag">pip install cloak-requests</span><h3>Python</h3><p>The same in a few lines. Chat messages arrive as bytes.</p>
@@ -326,10 +330,10 @@ cloak.contacts()</pre></div>
     </div>
     <div class="mon-notes">
       <div><b>Code to key</b>SPAKE2 turns the short code into a strong key. A wrong code fails right away; someone guessing gets one try.</div>
-      <div><b>Noise handshakes</b>NNpsk0 for codes, KK for contacts, one-way K for mailbox items, all with ChaCha20-Poly1305. Standard libraries (snow, spake2), no home-made crypto.</div>
+      <div><b>Noise handshakes</b>NNpsk0 for codes, KK for contacts, one-way Kpsk0 (or K) for mailbox items, all with ChaCha20-Poly1305, and ML-KEM-768 mixed in for post-quantum keys. Standard libraries (snow, spake2, ml-kem), no home-made crypto.</div>
       <div><b>Ciphertext only</b>The relay only ever sees encrypted bytes. It's reached through cloak's VPN when one is set up; without one, cloak connects directly and says so.</div>
       <div><b>Private mailboxes</b>A mailbox's name comes from the two contacts' shared X25519 secret, so only they can find it, and only the recipient can read what's in it.</div>
-      <div><b>One caveat</b>Unlike live transfers, items left in a mailbox have no forward secrecy: someone who later gets the recipient's private key, and kept the ciphertext, could read them.</div>
+      <div><b>Prekeys</b>Mailbox items go to one-time keys the recipient left, deleted once the item is collected, so a key stolen later can't read a recording. Without any (the recipient hasn't checked for mail in a week, or is on several devices), they go to the long-term key alone, with no forward secrecy.</div>
       <div><b>Your own relay</b>The hosted relay at <code>relay.cloak-rs.com</code> is free to use. Or run <code>cloak relay</code> and point clients at it with <code>--relay ws://host:port</code> or <code>CLOAK_RELAY</code>.</div>
     </div>
   </div>
@@ -345,7 +349,7 @@ cloak.contacts()</pre></div>
     </div>
     <ol class="spec" data-reveal="up">
       <li>Userspace WireGuard</li>
-      <li>A new exit per connection</li>
+      <li>A different exit per site</li>
       <li>10 providers built in</li>
       <li>Ads &amp; trackers blocked</li>
       <li>Rules per host, app &amp; user</li>

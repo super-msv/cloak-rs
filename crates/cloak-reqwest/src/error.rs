@@ -8,8 +8,13 @@ pub enum Error {
     InvalidKey,
     #[error("invalid configuration: {0}")]
     Config(String),
+    #[error("Tor: {0}")]
+    Tor(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Http(#[from] reqwest::Error),
+    #[cfg(feature = "impersonate")]
+    #[error(transparent)]
+    Browser(#[from] wreq::Error),
 }

@@ -167,6 +167,7 @@ impl Proton {
                     dns: vec!["10.2.0.1".parse().unwrap()],
                     mtu: 1420,
                     keepalive: Some(25),
+                    obfuscation: Default::default(),
                 },
             });
         }

@@ -273,6 +273,7 @@ struct Item {
     at: u64,
     data: Option<Vec<u8>>,
     path: Option<String>,
+    forward_secret: bool,
 }
 
 fn what_name(w: &What) -> &'static str {
@@ -284,6 +285,10 @@ fn what_name(w: &What) -> &'static str {
         What::Chat => "chat",
         What::Pair => "pair",
         What::Share => "share",
+        What::Device => "device",
+        What::Group => "group",
+        What::Reaction => "reaction",
+        What::Timer => "timer",
     }
 }
 
@@ -336,6 +341,7 @@ pub fn e2e_inbox(
                     what: what_name(&c.header.offer.what),
                     name: c.header.offer.safe_name().unwrap_or_default(),
                     at: c.header.at,
+                    forward_secret: c.forward_secret,
                     data: c.data,
                     path: match c.saved {
                         Some(Target::File(p) | Target::Folder(p)) => Some(p.display().to_string()),
@@ -354,6 +360,7 @@ pub fn e2e_inbox(
             d.set_item("kind", i.what)?;
             d.set_item("name", i.name)?;
             d.set_item("at", i.at)?;
+            d.set_item("forward_secret", i.forward_secret)?;
             match (i.what, i.data, i.path) {
                 ("message", Some(data), _) => d.set_item("text", String::from_utf8_lossy(&data))?,
                 (_, Some(data), _) => d.set_item("data", PyBytes::new(py, &data))?,
@@ -524,8 +531,12 @@ pub fn e2e_pair(
             return Err("that's your own key".into());
         }
         let mut list = Contacts::load(&store()?).map_err(|e| e.to_string())?;
-        list.add(Contact { name, key });
+        let contact = Contact { name, key };
+        list.add(contact.clone());
         list.save().map_err(|e| e.to_string())?;
+        // So what they leave you is forward secret from the first item. If
+        // the relay can't be reached now, collecting leaves them later.
+        let _ = mailbox::publish_prekeys(&link, &me, &contact, &store()?).await;
         Ok(contacts::safety_number(me.public(), &key))
     })
 }

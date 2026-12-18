@@ -15,6 +15,7 @@ bindings = [
   { name = "CHANNELS", class_name = "Channel" },
   { name = "MAILBOXES", class_name = "Mailbox" },
   { name = "QUOTA", class_name = "Quota" },
+  { name = "LIMITER", class_name = "Limiter" },
 ]
 
 # SQLite-backed, so it runs on the Workers free plan. Channels store nothing.
@@ -27,11 +28,18 @@ new_sqlite_classes = ["Channel"]
 tag = "v2"
 new_sqlite_classes = ["Mailbox"]
 
-# One object counting what all mailboxes hold, to drop the oldest items
-# past 4 GB (the free plan's storage is 5 GB).
+# One object counting what all mailboxes hold, to drop the biggest
+# mailbox's oldest items past 4 GB (the free plan's storage is 5 GB).
 [[migrations]]
 tag = "v3"
 new_sqlite_classes = ["Quota"]
+
+# One object per client (named by a hash of its address), counting its
+# connections a minute and its mailbox bytes a day. Done here rather than
+# with a Rate Limiting binding, which can't count bytes.
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["Limiter"]
 
 [observability]
 enabled = false

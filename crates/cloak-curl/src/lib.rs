@@ -7,10 +7,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use cloak_reqwest::Client;
-use cloak_reqwest::cli::VpnArgs;
+use cloak_reqwest::cli::{TorArgs, VpnArgs};
+use cloak_reqwest::{Client, Endpoint, Impersonate};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Method, redirect};
+use reqwest::{Method, StatusCode, Version, redirect};
 use tokio::io::AsyncWriteExt;
 
 #[derive(Parser, Debug)]
@@ -19,8 +19,9 @@ use tokio::io::AsyncWriteExt;
     version,
     about = "curl, but every connection goes out through a rotating VPN tunnel",
     after_help = "VPN settings can also come from the environment variables shown \
-                  above. Each URL is fetched on a new connection, so with \
-                  several URLs each one goes through the next VPN endpoint."
+                  above. Each URL is fetched on a new connection; URLs on the \
+                  same site go through the same VPN endpoint, others through \
+                  the next one (--sticky 0: every URL through the next one)."
 )]
 struct Args {
     /// URLs to fetch.
@@ -107,11 +108,22 @@ struct Args {
     #[arg(short = 'k', long)]
     insecure: bool,
 
-    /// Request a compressed response and decompress it.
+    /// Request a compressed response and decompress it (always on when
+    /// looking like a browser, as browsers do).
     #[arg(long)]
     compressed: bool,
+
+    /// Look like this browser to websites: its TLS handshake, HTTP/2
+    /// settings and headers (User-Agent included, unless -A is given).
+    /// chrome, firefox, or none for a plain Rust client. Default: chrome,
+    /// in builds that can impersonate.
+    #[arg(long, env = "CLOAK_IMPERSONATE", value_name = "BROWSER")]
+    impersonate: Option<Impersonate>,
+
     #[command(flatten)]
     vpn: VpnArgs,
+    #[command(flatten)]
+    tor: TorArgs,
 }
 
 /// A failure, with curl's exit code for it.
@@ -129,53 +141,90 @@ impl Failure {
     }
 }
 
+/// Set when connections go over Tor, so errors name the right culprit.
+static TOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl From<reqwest::Error> for Failure {
     fn from(e: reqwest::Error) -> Self {
-        // curl: 3 bad URL, 7 couldn't connect, 28 timeout, 47 too many redirects.
-        let code = if e.is_builder() {
-            3
-        } else if e.is_timeout() {
-            28
-        } else if e.is_connect() {
-            7
-        } else if e.is_redirect() {
-            47
-        } else {
-            56
-        };
+        let code = curl_code(
+            e.is_builder(),
+            e.is_timeout(),
+            e.is_connect(),
+            e.is_redirect(),
+        );
+        Failure::request(code, &e)
+    }
+}
+
+#[cfg(feature = "impersonate")]
+impl From<cloak_reqwest::wreq::Error> for Failure {
+    fn from(e: cloak_reqwest::wreq::Error) -> Self {
+        let code = curl_code(
+            e.is_builder(),
+            e.is_timeout(),
+            e.is_connect(),
+            e.is_redirect(),
+        );
+        Failure::request(code, &e)
+    }
+}
+
+/// curl: 3 bad URL, 7 couldn't connect, 28 timeout, 47 too many redirects.
+fn curl_code(builder: bool, timeout: bool, connect: bool, redirect: bool) -> u8 {
+    if builder {
+        3
+    } else if timeout {
+        28
+    } else if connect {
+        7
+    } else if redirect {
+        47
+    } else {
+        56
+    }
+}
+
+impl Failure {
+    /// A failed request, either client's.
+    fn request(code: u8, e: &dyn std::error::Error) -> Self {
         // The source chain holds the useful part, e.g. the VPN or SOCKS error.
         let mut message = e.to_string();
-        let mut source = std::error::Error::source(&e);
+        let mut source = e.source();
         while let Some(s) = source {
             message = format!("{message}: {s}");
             source = s.source();
         }
-        // The local proxy's reply code says which side failed.
-        let verdicts = [
+        // The local proxy's reply code says which side failed. reqwest words
+        // it "SOCKS error: network unreachable", wreq "Network unreachable".
+        let tor = TOR.load(std::sync::atomic::Ordering::Relaxed);
+        let (unreachable, working, resolved) = if tor {
             (
-                "SOCKS error: network unreachable",
-                97,
+                "Tor problem: couldn't connect to the Tor network",
+                "Tor is working",
+                "looked up by the Tor exit",
+            )
+        } else {
+            (
                 "VPN problem: no working VPN tunnel could be established",
-            ),
-            (
-                "SOCKS error: host unreachable",
-                6,
-                "could not resolve host: the name doesn't exist (looked up through the VPN)",
-            ),
-            (
-                "SOCKS error: connection refused",
-                7,
-                "the destination refused the connection (the VPN is working)",
-            ),
-            (
-                "SOCKS error: ttl expired",
-                28,
-                "the destination did not respond (the VPN is working)",
-            ),
+                "the VPN is working",
+                "looked up through the VPN",
+            )
+        };
+        let refused = format!("the destination refused the connection ({working})");
+        let silent = format!("the destination did not respond ({working})");
+        let unresolved = format!("could not resolve host: the name doesn't exist ({resolved})");
+        let verdicts = [
+            ("network unreachable", 97, unreachable),
+            ("host unreachable", 6, unresolved.as_str()),
+            ("connection refused", 7, refused.as_str()),
+            ("ttl expired", 28, silent.as_str()),
         ];
-        for (needle, code, verdict) in verdicts {
-            if message.contains(needle) {
-                return Failure::new(code, format!("{verdict}; run with -v for details"));
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("socks") {
+            for (needle, code, verdict) in verdicts {
+                if lower.contains(needle) {
+                    return Failure::new(code, format!("{verdict}; run with -v for details"));
+                }
             }
         }
         Failure::new(code, message)
@@ -232,6 +281,7 @@ pub fn main_from(args: Vec<std::ffi::OsString>) -> ExitCode {
 }
 
 async fn run(args: Args) -> Result<(), Failure> {
+    TOR.store(args.tor.enabled(), std::sync::atomic::Ordering::Relaxed);
     if args.output.is_some() && args.urls.len() > 1 {
         return Err(Failure::new(2, "-o can only be used with a single URL"));
     }
@@ -246,7 +296,7 @@ async fn run(args: Args) -> Result<(), Failure> {
                 e.provider,
                 e.country.as_deref().unwrap_or("-"),
                 e.name,
-                e.wireguard.server
+                e.wireguard.remote_label()
             );
             // A closed pipe (e.g. `| head`) just means nobody wants the rest.
             if line.is_err() {
@@ -264,8 +314,28 @@ async fn run(args: Args) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn build_client(args: &Args) -> Result<Client, Failure> {
-    let mut builder = args.vpn.builder().map_err(|e| Failure::new(2, e))?;
+/// The HTTP client: reqwest with rustls, or wreq looking like a browser.
+enum Http {
+    Plain(Client),
+    #[cfg(feature = "impersonate")]
+    Browser(cloak_reqwest::BrowserClient),
+}
+
+impl Http {
+    fn endpoints(&self) -> &[Endpoint] {
+        match self {
+            Http::Plain(c) => c.endpoints(),
+            #[cfg(feature = "impersonate")]
+            Http::Browser(c) => c.endpoints(),
+        }
+    }
+}
+
+async fn build_client(args: &Args) -> Result<Http, Failure> {
+    let mut builder = args
+        .tor
+        .builder(&args.vpn)
+        .map_err(|e| Failure::new(2, e))?;
 
     let (insecure, compressed, location, max_redirs) = (
         args.insecure,
@@ -275,17 +345,58 @@ async fn build_client(args: &Args) -> Result<Client, Failure> {
     );
     let max_time = seconds(args.max_time)?;
     let connect_timeout = seconds(args.connect_timeout)?;
-    let user_agent = args
-        .user_agent
-        .clone()
-        .unwrap_or_else(|| format!("cloak-curl/{}", env!("CARGO_PKG_VERSION")));
 
     if let Some(t) = connect_timeout {
         builder = builder.connect_timeout(t);
     }
+
+    let impersonate = args.impersonate.unwrap_or_else(Impersonate::build_default);
+    #[cfg(feature = "impersonate")]
+    if impersonate != Impersonate::None {
+        use cloak_reqwest::wreq::redirect::Policy;
+        let user_agent = args.user_agent.clone();
+        let connector = builder.build_connector().await?;
+        let client = connector
+            .browser_client(impersonate, move |mut b| {
+                b = b
+                    // A fresh connection, and so the next VPN endpoint, per request.
+                    .pool_max_idle_per_host(0)
+                    .tls_cert_verification(!insecure)
+                    .tls_verify_hostname(!insecure)
+                    // Browsers always ask for compressed responses.
+                    .gzip(true)
+                    .brotli(true)
+                    .deflate(true)
+                    .zstd(true)
+                    .redirect(if location {
+                        Policy::limited(max_redirs)
+                    } else {
+                        Policy::none()
+                    });
+                if let Some(ua) = user_agent {
+                    b = b.user_agent(ua);
+                }
+                if let Some(t) = max_time {
+                    b = b.timeout(t);
+                }
+                if let Some(t) = connect_timeout {
+                    b = b.connect_timeout(t);
+                }
+                b
+            })
+            .await?;
+        return Ok(Http::Browser(client));
+    }
+    // Without the feature, only `none` parses.
+    debug_assert_eq!(impersonate, Impersonate::None);
+
+    let user_agent = args
+        .user_agent
+        .clone()
+        .unwrap_or_else(|| format!("cloak-curl/{}", env!("CARGO_PKG_VERSION")));
     builder = builder.reqwest(move |mut b| {
         b = b
-            // A fresh connection, and so the next VPN endpoint, per request.
+            // A fresh connection, and so a fresh pick (unless sticky), per request.
             .pool_max_idle_per_host(0)
             .user_agent(user_agent)
             .danger_accept_invalid_certs(insecure)
@@ -307,7 +418,7 @@ async fn build_client(args: &Args) -> Result<Client, Failure> {
         b
     });
 
-    Ok(builder.build().await?)
+    Ok(Http::Plain(builder.build().await?))
 }
 
 fn seconds(value: Option<f64>) -> Result<Option<Duration>, Failure> {
@@ -389,7 +500,7 @@ fn parse_headers(raw: &[String]) -> Result<HeaderMap, Failure> {
 }
 
 async fn fetch(
-    client: &Client,
+    client: &Http,
     args: &Args,
     url: &str,
     headers: &HeaderMap,
@@ -403,22 +514,29 @@ async fn fetch(
         (None, false, None) => Method::GET,
     };
 
-    let mut request = client.request(method.clone(), url).headers(headers.clone());
+    let mut request_headers = headers.clone();
     if let Some(body) = body {
         if !headers.contains_key(CONTENT_TYPE) {
-            request = request.header(CONTENT_TYPE, body.content_type);
+            request_headers.insert(CONTENT_TYPE, HeaderValue::from_static(body.content_type));
         }
         if body.json && !headers.contains_key(reqwest::header::ACCEPT) {
-            request = request.header(reqwest::header::ACCEPT, "application/json");
+            request_headers.insert(
+                reqwest::header::ACCEPT,
+                HeaderValue::from_static("application/json"),
+            );
         }
-        request = request.body(body.bytes.clone());
     }
-    if let Some(user) = &args.user {
-        let (name, password) = user.split_once(':').unwrap_or((user, ""));
-        request = request.basic_auth(name, Some(password));
-    }
+    let bytes = body.map(|b| b.bytes.clone());
+    let user = args
+        .user
+        .as_deref()
+        .map(|u| u.split_once(':').unwrap_or((u, "")));
 
     if args.verbose {
+        #[cfg(feature = "impersonate")]
+        if let Http::Browser(c) = client {
+            eprintln!("* looking like {}", c.browser());
+        }
         eprintln!("> {method} {url}");
         for (name, value) in headers {
             eprintln!("> {name}: {}", String::from_utf8_lossy(value.as_bytes()));
@@ -426,7 +544,29 @@ async fn fetch(
         eprintln!(">");
     }
 
-    let mut response = request.send().await?;
+    let response = match client {
+        Http::Plain(c) => {
+            let mut request = c.request(method, url).headers(request_headers);
+            if let Some(bytes) = bytes {
+                request = request.body(bytes);
+            }
+            if let Some((name, password)) = user {
+                request = request.basic_auth(name, Some(password));
+            }
+            Reply::Plain(request.send().await?)
+        }
+        #[cfg(feature = "impersonate")]
+        Http::Browser(c) => {
+            let mut request = c.request(method, url).headers(request_headers);
+            if let Some(bytes) = bytes {
+                request = request.body(bytes);
+            }
+            if let Some((name, password)) = user {
+                request = request.basic_auth(name, Some(password));
+            }
+            Reply::Browser(request.send().await?)
+        }
+    };
     let status = response.status();
 
     let mut head = format!("{:?} {}\r\n", response.version(), status);
@@ -456,19 +596,73 @@ async fn fetch(
         ),
         None => Box::new(tokio::io::stdout()),
     };
-    let write_err = |e: io::Error| match e.kind() {
-        // The reader went away (e.g. `| head`): stop quietly, like curl.
-        io::ErrorKind::BrokenPipe => Failure::new(23, ""),
-        _ => Failure::new(23, format!("write error: {e}")),
-    };
 
     if args.include || args.head {
         out.write_all(head.as_bytes()).await.map_err(write_err)?;
     }
     if !args.head {
-        while let Some(chunk) = response.chunk().await? {
-            out.write_all(&chunk).await.map_err(write_err)?;
-        }
+        response.copy_body(&mut out).await?;
     }
     out.flush().await.map_err(write_err)
+}
+
+fn write_err(e: io::Error) -> Failure {
+    match e.kind() {
+        // The reader went away (e.g. `| head`): stop quietly, like curl.
+        io::ErrorKind::BrokenPipe => Failure::new(23, ""),
+        _ => Failure::new(23, format!("write error: {e}")),
+    }
+}
+
+/// A response from either client.
+enum Reply {
+    Plain(reqwest::Response),
+    #[cfg(feature = "impersonate")]
+    Browser(cloak_reqwest::wreq::Response),
+}
+
+impl Reply {
+    fn status(&self) -> StatusCode {
+        match self {
+            Reply::Plain(r) => r.status(),
+            #[cfg(feature = "impersonate")]
+            Reply::Browser(r) => r.status(),
+        }
+    }
+
+    fn version(&self) -> Version {
+        match self {
+            Reply::Plain(r) => r.version(),
+            #[cfg(feature = "impersonate")]
+            Reply::Browser(r) => r.version(),
+        }
+    }
+
+    fn headers(&self) -> &HeaderMap {
+        match self {
+            Reply::Plain(r) => r.headers(),
+            #[cfg(feature = "impersonate")]
+            Reply::Browser(r) => r.headers(),
+        }
+    }
+
+    /// Writes the body to `out` as it arrives.
+    async fn copy_body(self, out: &mut (dyn tokio::io::AsyncWrite + Unpin)) -> Result<(), Failure> {
+        match self {
+            Reply::Plain(mut r) => {
+                while let Some(chunk) = r.chunk().await? {
+                    out.write_all(&chunk).await.map_err(write_err)?;
+                }
+            }
+            #[cfg(feature = "impersonate")]
+            Reply::Browser(r) => {
+                use futures_util::StreamExt;
+                let mut body = std::pin::pin!(r.bytes_stream());
+                while let Some(chunk) = body.next().await {
+                    out.write_all(&chunk?).await.map_err(write_err)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
