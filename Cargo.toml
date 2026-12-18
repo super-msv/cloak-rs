@@ -16,7 +16,7 @@ cloak-reqwest = { path = "crates/cloak-reqwest", version = "0.7.0" }
 cloak-netstack = { path = "crates/cloak-netstack", version = "0.7.0" }
 cloak-policy = { path = "crates/cloak-policy", version = "0.7.0" }
 boringtun = "0.7"
-rand = "0.9"
+rand = "0.10"
 reqwest = { version = "0.13", features = ["socks"] }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 tokio = { version = "1.54", features = ["net", "rt", "sync", "time", "macros", "io-util"] }
