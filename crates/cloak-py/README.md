@@ -109,9 +109,9 @@ encrypted bytes, and through the VPN nobody sees anyone's address.
 ```python
 import cloak
 
-cloak.send("report.pdf", on_code=print)              # prints a code like 7-crimson-harbor
-path = cloak.receive("7-crimson-harbor")             # on the other side: saved here
-data = cloak.receive("7-crimson-harbor", as_bytes=True)
+cloak.send("report.pdf", on_code=print)              # prints a code like 7-otter-tulip
+path = cloak.receive("7-otter-tulip")             # on the other side: saved here
+data = cloak.receive("7-otter-tulip", as_bytes=True)
 
 with cloak.Chat.start(on_code=print) as chat:        # they: cloak.Chat.join(code)
     chat.send("hello")
@@ -123,7 +123,21 @@ Pair once and skip the codes: `cloak.pair(name="sam", on_code=print)` on
 one side, `cloak.pair(code, name="alex")` on the other (both return the same
 safety number, to compare once). Then `cloak.send(b"...", to="sam")`,
 `cloak.receive(from_="alex")`, `cloak.Chat.with_contact("sam")`.
-`cloak.contacts()` lists them. The same works from the command line (`cloak
+`cloak.contacts()` lists them.
+
+When a contact isn't online, `cloak.send(..., to="sam")` leaves it in their
+mailbox on the relay (end-to-end encrypted, up to 32 MB, kept 7 days) and
+returns `False` (`True` when it went straight to them; `wait=True` waits for
+them instead). `cloak.message("sam", "call me")` leaves a message. On the other
+side, `cloak.inbox()` collects everything waiting, oldest first:
+
+```python
+for item in cloak.inbox():       # or cloak.inbox(from_="alex")
+    if item["kind"] == "message":
+        print(item["from"], item["text"])
+    else:
+        print(item["from"], "sent", item["path"])   # saved here; folder= elsewhere
+``` The same works from the command line (`cloak
 send`, `cloak receive`, `cloak chat`, `cloak pair`).
 
 ## Options

@@ -50,7 +50,7 @@ pub async fn run(
 }
 
 /// A line in pieces that fit a frame, split on character boundaries.
-fn chunks(line: &str) -> Vec<&str> {
+pub(crate) fn chunks(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = line;
     while rest.len() > FRAME_MAX {

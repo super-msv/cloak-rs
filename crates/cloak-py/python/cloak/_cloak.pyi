@@ -63,7 +63,18 @@ def e2e_send(
     name: Optional[str] = None,
     to: Optional[str] = None,
     on_code: Optional[Callable[[str], Any]] = None,
-) -> None: ...
+    stay: bool = False,
+) -> bool: ...
+def e2e_message(args: list[str], relay: Optional[str], direct: bool, name: str, text: str) -> None: ...
+def e2e_inbox(
+    args: list[str],
+    relay: Optional[str],
+    direct: bool,
+    from_: Optional[str] = None,
+    folder: Optional[str] = None,
+    as_bytes: bool = False,
+    limit: int = ...,
+) -> list[dict[str, Any]]: ...
 def e2e_receive(
     args: list[str],
     relay: Optional[str],

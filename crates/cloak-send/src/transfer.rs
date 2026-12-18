@@ -24,6 +24,8 @@ pub enum What {
     Chat,
     /// Pairing: exchanging long-term keys.
     Pair,
+    /// A text message, left in a mailbox.
+    Message,
 }
 
 /// The sender's first message.
@@ -127,7 +129,7 @@ impl Source {
         })
     }
 
-    async fn reader(&self) -> io::Result<Pin<Box<dyn AsyncRead + Send>>> {
+    pub(crate) async fn reader(&self) -> io::Result<Pin<Box<dyn AsyncRead + Send>>> {
         Ok(match self {
             Source::File(p) => Box::pin(tokio::fs::File::open(p).await?),
             Source::Stdin => Box::pin(tokio::io::stdin()),
@@ -236,7 +238,10 @@ pub async fn send(
 }
 
 /// Fills `buf` as far as the reader allows (fewer bytes only at the end).
-async fn read_full(r: &mut (impl AsyncRead + Unpin + ?Sized), buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) async fn read_full(
+    r: &mut (impl AsyncRead + Unpin + ?Sized),
+    buf: &mut [u8],
+) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
         match r.read(&mut buf[n..]).await? {
@@ -264,6 +269,7 @@ impl Target {
         let target = match (&offer.what, output) {
             (What::Chat, _) => return Err("that's a chat: use `cloak chat`".into()),
             (What::Pair, _) => return Err("that's for pairing: use `cloak pair`".into()),
+            (What::Message, _) => return Err("that's a message, not a file".into()),
             (What::Stream, None) => return Ok(Target::Stdout),
             (_, Some(p)) if p == Path::new("-") => return Ok(Target::Stdout),
             (What::Folder, out) => Target::Folder(match out {
@@ -298,7 +304,7 @@ fn part_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.cloak-part"))
 }
 
-enum Sink {
+pub(crate) enum Sink {
     File(tokio::fs::File, PathBuf, PathBuf),
     Folder(
         tokio::io::DuplexStream,
@@ -312,7 +318,7 @@ enum Sink {
 }
 
 impl Sink {
-    async fn open(target: &Target) -> io::Result<Sink> {
+    pub(crate) async fn open(target: &Target) -> io::Result<Sink> {
         Ok(match target {
             Target::Stdout => Sink::Stdout(tokio::io::stdout()),
             Target::File(path) => {
@@ -355,7 +361,7 @@ impl Sink {
         })
     }
 
-    async fn write(&mut self, data: &[u8]) -> io::Result<()> {
+    pub(crate) async fn write(&mut self, data: &[u8]) -> io::Result<()> {
         match self {
             Sink::File(f, ..) => f.write_all(data).await,
             Sink::Folder(w, ..) => w.write_all(data).await,
@@ -373,7 +379,7 @@ impl Sink {
     }
 
     /// Done: keeps the content if `ok`, removes it otherwise.
-    async fn finish(self, ok: bool) -> io::Result<()> {
+    pub(crate) async fn finish(self, ok: bool) -> io::Result<()> {
         match self {
             Sink::Stdout(mut s) => s.flush().await,
             Sink::Memory(..) => Ok(()),

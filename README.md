@@ -21,15 +21,22 @@ untouched. When you want the whole machine covered, `cloak-vpn` does it
 system-wide, with rules per host, program and user, ad and tracker blocking,
 a kill switch and a live monitor.
 
+It also sends files and chat between two people, end to end encrypted:
+`cloak send` with a short code like `7-otter-tulip`, `cloak chat`, and
+contacts you pair with once, who can receive while they're offline
+(`cloak-send`).
+
 | Crate | What it is |
 |---|---|
 | [`cloak-cli`](crates/cloak-cli) | `cloak`: every tool below behind one command |
 | [`cloak-curl`](crates/cloak-curl) | A `curl`-like command line tool |
 | [`cloak-tunnel`](crates/cloak-tunnel) | Runs *any* program through the pool (Firefox, `git`, `ssh`, …), or serves it as a SOCKS5 proxy, optionally blocking ads |
 | [`cloak-vpn`](crates/cloak-vpn) | The whole system through the pool: per-host/program/user rules, ad, tracker and malware blocking, pause and switch countries on the fly, a live monitor |
+| [`cloak-send`](crates/cloak-send) | End-to-end encrypted file transfer, chat and messages: `cloak send`, `receive`, `chat`, `pair`, `message`, with codes or contacts, live or offline through a mailbox; the relay (`cloak relay`) and a Rust library |
 | [`cloak-reqwest`](crates/cloak-reqwest) | Rust library: a [`reqwest`](https://docs.rs/reqwest) client whose connections go through the VPN pool |
-| [`cloak-requests` on PyPI](crates/cloak-py) | Python bindings: `import cloak`, like `requests` |
+| [`cloak-requests` on PyPI](crates/cloak-py) | Python bindings: `import cloak`, like `requests`, plus `cloak.send`, `receive`, `Chat`, `message` and `inbox` |
 | [`cloak-policy`](crates/cloak-policy), [`cloak-netstack`](crates/cloak-netstack) | Building blocks: rules and blocklists; the userspace TCP/IP stack behind `run` and `cloak-vpn` |
+| [`relay-worker`](relay-worker) | The hosted relay at `relay.cloak-rs.com` for `cloak-send`, a Rust Cloudflare Worker (not published as a crate) |
 
 Built-in providers: **IVPN** (including every multi-hop route), **Proton VPN**
 (including Secure Core), **Mullvad**, **NordVPN**, **Surfshark**,
@@ -656,9 +663,9 @@ up for:
 $ cloak send report.pdf
 Sending report.pdf (2.4 MB). On the other computer, run:
 
-    cloak receive 7-crimson-harbor
+    cloak receive 7-otter-tulip
 
-$ cloak receive 7-crimson-harbor          # on the other computer
+$ cloak receive 7-otter-tulip          # on the other computer
 Receive report.pdf (2.4 MB)? [Y/n]
 Received report.pdf, checksum verified.
 ```
@@ -674,8 +681,8 @@ lines to each other until one of you presses Ctrl-D.
   wrong code fails right away; someone guessing gets one try.
 - **Neither of you sees the other's address**, and nor does the relay, when
   you both have a VPN set up: the connection to the relay goes through it.
-- **The relay** passes encrypted messages between the two of you and stores
-  nothing. The default one runs on Cloudflare at `relay.cloak-rs.com`; run
+- **The relay** passes encrypted messages between the two of you, and stores
+  nothing except what you leave for an offline contact (below). The default one runs on Cloudflare at `relay.cloak-rs.com`; run
   your own with `cloak relay --listen 0.0.0.0:4000` (behind a TLS proxy for
   `wss://`) and use it with `--relay wss://your.host`.
 - Everything arrives in a temporary file and only gets its name once the
@@ -697,6 +704,39 @@ number: compare it with them once to rule out anyone in the middle. Later
 meetings need both keys to find each other on the relay and to get through
 the handshake, so nobody else can join or pose as either of you. Keys live in
 `~/.config/cloak/send/` (private files).
+
+**When they're offline.** `cloak send --to sam FILE` goes straight to sam if
+they're waiting for it (`cloak receive`), and otherwise leaves it in sam's
+mailbox on the relay and returns. Messages work the same way:
+
+```console
+$ cloak send --to sam plans.pdf
+sam isn't online, so it's waiting in their mailbox (end to end encrypted, kept 7 days) until they run `cloak receive`.
+$ cloak message sam "plans are in, call me"          # or: echo ... | cloak msg sam
+
+$ cloak receive                                      # sam, later: from all contacts
+alex left you plans.pdf (2.4 MB) 3 h ago. Save it? [Y/n]
+Saved plans.pdf from alex, checksum verified.
+alex (3 h ago): plans are in, call me
+```
+
+`cloak receive --from alex` collects from one contact (then waits for them if
+there was nothing), `cloak chat sam` shows sam's messages before the chat
+starts, and `cloak send --to sam --wait FILE` waits for sam instead of leaving
+it.
+
+- Each direction between two contacts has its own mailbox, named by a hash of
+  their X25519 shared secret: only the two of them can find it, and the name
+  says nothing about who they are.
+- Each item is a one-way Noise `K` message from the sender's key to the
+  recipient's, so only the recipient can read it, and it's certainly from the
+  sender. A checksum covers the content, and items collected once are never
+  accepted again.
+- Items are up to 32 MB, and the relay deletes them after 7 days (or once
+  collected). Bigger things need you both online.
+- Unlike a live transfer, an item has no forward secrecy: whoever later gets
+  the recipient's private key, and kept a copy of the ciphertext, could read
+  it.
 
 The library, `cloak-send`, does the same in your own program (see its docs).
 

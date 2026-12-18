@@ -1,4 +1,4 @@
-//! Transfer codes like `7-crimson-harbor`: a channel number on the relay,
+//! Transfer codes like `7-otter-tulip`: a channel number on the relay,
 //! and two words that only the two people know.
 
 use std::fmt;
@@ -44,8 +44,8 @@ impl Code {
         }
     }
 
-    /// Reads a code as people type it: `7-crimson-harbor`, `7 Crimson
-    /// Harbor`, with stray spaces. The words must be in the word list, so a
+    /// Reads a code as people type it: `7-otter-tulip`, `7 Otter
+    /// Tulip`, with stray spaces. The words must be in the word list, so a
     /// typo is caught here instead of failing the transfer.
     pub fn parse(text: &str) -> Result<Code, String> {
         let parts: Vec<String> = text
@@ -55,7 +55,7 @@ impl Code {
             .collect();
         let shape = || {
             format!(
-                "`{}` isn't a transfer code: it looks like 7-crimson-harbor (a number, then {WORDS} words)",
+                "`{}` isn't a transfer code: it looks like 7-otter-tulip (a number, then {WORDS} words)",
                 text.trim()
             )
         };

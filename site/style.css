@@ -220,6 +220,7 @@ h2 em { --n: var(--acc); }
 #blocking { --acc: var(--rose); }
 #rules { --acc: var(--cyan); }
 #control { --acc: var(--magenta); }
+#send { --acc: var(--cyan); }
 .manifesto { --acc: var(--violet); }
 #install { --acc: var(--cyan); }
 #faq { --acc: var(--violet); }
@@ -368,7 +369,7 @@ h2 em { --n: var(--acc); }
 .spec li::before { content: counter(spec, decimal-leading-zero); font: 500 0.78rem/1 var(--mono); color: rgb(var(--x)); text-shadow: 0 0 8px rgba(var(--x), 0.8); min-width: 1.6rem; }
 .spec li:nth-child(3n + 2) { --x: var(--violet); }
 .spec li:nth-child(4) { --x: var(--rose); }
-.spec li:nth-child(9) { --x: var(--magenta); }
+.spec li:nth-child(10) { --x: var(--magenta); }
 
 /* ------------------------------------------------------------ install tabs */
 .tabs { max-width: 52rem; margin-inline: auto; }

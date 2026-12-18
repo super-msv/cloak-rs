@@ -11,6 +11,23 @@
 //!   then passes binary messages from one to the other, unchanged.
 //! - When one side leaves, the relay closes the other. A channel nobody
 //!   joins closes after [`WAIT`].
+//!
+//! Mailboxes, for delivery while the other side is offline
+//! (`crate::mailbox`):
+//!
+//! - A WebSocket at `/v1/box/<id>` (64 hex digits) opens a mailbox. The
+//!   client sends commands as JSON text messages, and gets one JSON text
+//!   reply to each: `{"ok":true}` or `{"error":"..."}`.
+//! - `{"op":"list"}`: replies `{"items":[{"id":ID,"size":N}, ...]}`, the
+//!   complete items, oldest first. An item ID is 32 hex digits.
+//! - `{"op":"put","id":ID}` starts an item; then binary messages of the
+//!   item's ID (16 bytes) followed by a chunk; then `{"op":"end","id":ID}`
+//!   completes it. An item over [`ITEM_MAX`], or a mailbox over
+//!   [`MAILBOX_MAX`] or [`MAILBOX_ITEMS`], gets an error and is dropped.
+//! - `{"op":"get","id":ID}`: the item's chunks as binary messages, in
+//!   order, then the reply.
+//! - `{"op":"delete","id":ID}`.
+//! - Complete items are kept for [`KEEP`], unfinished ones for [`UNFINISHED`].
 
 use std::collections::HashMap;
 use std::io;
@@ -35,6 +52,16 @@ pub const PAIRED: &str = "paired";
 /// Largest message the relay passes on (a Noise message is at most 64 KiB).
 pub const MAX_MESSAGE: usize = 65_535 + 1024;
 
+/// Largest item in a mailbox (its chunks' total size).
+pub const ITEM_MAX: u64 = 32 << 20;
+/// Most a mailbox holds, in bytes and in items.
+pub const MAILBOX_MAX: u64 = 64 << 20;
+pub const MAILBOX_ITEMS: usize = 100;
+/// How long a mailbox keeps an item.
+pub const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+/// How long an item that's still being uploaded is kept.
+pub const UNFINISHED: Duration = Duration::from_secs(3600);
+
 type Ws = WebSocketStream<TcpStream>;
 
 /// Where a WebSocket request wants to go.
@@ -57,6 +84,18 @@ pub fn parse_path(path: &str) -> Option<(u32, Role)> {
     (parts.next()? == "v1").then_some((channel, role))
 }
 
+/// `/v1/box/<64 hex digits>`, after an optional prefix: the mailbox ID.
+pub fn parse_mailbox(path: &str) -> Option<String> {
+    let path = path.split('?').next()?;
+    let mut parts = path.trim_end_matches('/').rsplit('/');
+    let id = parts.next()?;
+    let ok = id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (ok && parts.next()? == "box" && parts.next()? == "v1").then(|| id.to_string())
+}
+
 struct Waiting {
     id: u64,
     receiver: oneshot::Sender<Ws>,
@@ -65,8 +104,18 @@ struct Waiting {
 #[derive(Default)]
 struct Hub {
     channels: Mutex<HashMap<u32, Waiting>>,
+    mailboxes: Mutex<HashMap<String, Vec<Item>>>,
     next_id: AtomicU64,
     tap: Option<Tap>,
+}
+
+/// An item in a mailbox.
+struct Item {
+    id: String,
+    chunks: Vec<Vec<u8>>,
+    size: u64,
+    done: bool,
+    created: std::time::Instant,
 }
 
 /// For tests: a copy of every message the relay passes on.
@@ -109,9 +158,14 @@ async fn connection(hub: Arc<Hub>, stream: TcpStream) -> io::Result<()> {
     enum Plan {
         Open(u32, u64, oneshot::Receiver<Ws>),
         Join(oneshot::Sender<Ws>),
+        Mailbox(String),
     }
     let mut plan = None;
     let callback = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        if let Some(id) = parse_mailbox(req.uri().path()) {
+            plan = Some(Plan::Mailbox(id));
+            return Ok(resp);
+        }
         let (channel, role) = parse_path(req.uri().path()).ok_or_else(|| {
             refuse(
                 StatusCode::BAD_REQUEST,
@@ -154,6 +208,7 @@ async fn connection(hub: Arc<Hub>, stream: TcpStream) -> io::Result<()> {
         }
     };
     match plan {
+        Some(Plan::Mailbox(id)) => mailbox(&hub, &id, ws).await,
         Some(Plan::Join(sender)) => {
             if let Err(mut ws) = sender.send(ws) {
                 let _ = ws.close(None).await;
@@ -194,6 +249,138 @@ fn forget(hub: &Hub, channel: u32, id: u64) {
     let mut channels = hub.channels.lock().unwrap();
     if channels.get(&channel).is_some_and(|w| w.id == id) {
         channels.remove(&channel);
+    }
+}
+
+fn reply_ok() -> Message {
+    Message::text(r#"{"ok":true}"#)
+}
+
+fn reply_error(e: &str) -> Message {
+    Message::text(serde_json::json!({ "error": e }).to_string())
+}
+
+/// Serves a mailbox's commands (see the module docs).
+async fn mailbox(hub: &Hub, id: &str, mut ws: Ws) -> io::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Command {
+        op: String,
+        #[serde(default)]
+        id: String,
+    }
+    while let Some(Ok(msg)) = ws.next().await {
+        let replies: Vec<Message> = {
+            let mut boxes = hub.mailboxes.lock().unwrap();
+            let items = boxes.entry(id.to_string()).or_default();
+            items.retain(|i| {
+                let age = i.created.elapsed();
+                if i.done { age < KEEP } else { age < UNFINISHED }
+            });
+            match msg {
+                Message::Binary(data) => match chunk(items, &data) {
+                    Ok(()) => vec![],
+                    Err(e) => vec![reply_error(&e)],
+                },
+                Message::Text(text) => match serde_json::from_str::<Command>(&text) {
+                    Err(_) => vec![reply_error("bad command")],
+                    Ok(c) => command(items, &c.op, &c.id),
+                },
+                Message::Close(_) => break,
+                _ => vec![],
+            }
+        };
+        for r in replies {
+            ws.send(r).await.map_err(io::Error::other)?;
+        }
+    }
+    let mut boxes = hub.mailboxes.lock().unwrap();
+    if boxes.get(id).is_some_and(|items| items.is_empty()) {
+        boxes.remove(id);
+    }
+    Ok(())
+}
+
+fn valid_item(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn chunk(items: &mut Vec<Item>, data: &[u8]) -> Result<(), String> {
+    if data.len() < 16 {
+        return Err("bad chunk".into());
+    }
+    let id: String = data[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let total: u64 = items.iter().map(|i| i.size).sum();
+    let Some(item) = items.iter_mut().find(|i| i.id == id && !i.done) else {
+        return Ok(()); // dropped earlier: already answered
+    };
+    let len = (data.len() - 16) as u64;
+    if item.size + len > ITEM_MAX || total + len > MAILBOX_MAX {
+        items.retain(|i| i.id != id);
+        return Err("too big for the mailbox".into());
+    }
+    item.size += len;
+    item.chunks.push(data[16..].to_vec());
+    Ok(())
+}
+
+fn command(items: &mut Vec<Item>, op: &str, id: &str) -> Vec<Message> {
+    if op != "list" && !valid_item(id) {
+        return vec![reply_error("bad item id")];
+    }
+    match op {
+        "list" => {
+            let list: Vec<_> = items
+                .iter()
+                .filter(|i| i.done)
+                .map(|i| serde_json::json!({ "id": i.id, "size": i.size }))
+                .collect();
+            vec![Message::text(
+                serde_json::json!({ "items": list }).to_string(),
+            )]
+        }
+        "put" => {
+            if items.iter().any(|i| i.id == id) {
+                return vec![reply_error("that item exists")];
+            }
+            if items.len() >= MAILBOX_ITEMS {
+                return vec![reply_error("the mailbox is full")];
+            }
+            items.push(Item {
+                id: id.to_string(),
+                chunks: Vec::new(),
+                size: 0,
+                done: false,
+                created: std::time::Instant::now(),
+            });
+            vec![reply_ok()]
+        }
+        "end" => match items.iter_mut().find(|i| i.id == id && !i.done) {
+            Some(item) => {
+                item.done = true;
+                vec![reply_ok()]
+            }
+            None => vec![reply_error("no such upload")],
+        },
+        "get" => match items.iter().find(|i| i.id == id && i.done) {
+            Some(item) => {
+                let mut out: Vec<Message> = item
+                    .chunks
+                    .iter()
+                    .map(|c| Message::binary(c.clone()))
+                    .collect();
+                out.push(reply_ok());
+                out
+            }
+            None => vec![reply_error("no such item")],
+        },
+        "delete" => {
+            items.retain(|i| i.id != id);
+            vec![reply_ok()]
+        }
+        _ => vec![reply_error("unknown command")],
     }
 }
 
@@ -242,5 +429,16 @@ mod tests {
         assert_eq!(parse_path("/v1/x/send"), None);
         assert_eq!(parse_path("/v2/7/send"), None);
         assert_eq!(parse_path("/v1/7/other"), None);
+    }
+
+    #[test]
+    fn mailbox_paths() {
+        let id = "ab".repeat(32);
+        assert_eq!(parse_mailbox(&format!("/v1/box/{id}")), Some(id.clone()));
+        assert_eq!(parse_mailbox(&format!("/x/v1/box/{id}/")), Some(id.clone()));
+        assert_eq!(parse_mailbox(&format!("/v1/box/{}", "AB".repeat(32))), None);
+        assert_eq!(parse_mailbox("/v1/box/abc"), None);
+        assert_eq!(parse_mailbox(&format!("/v1/7/{id}")), None);
+        assert_eq!(parse_path(&format!("/v1/box/{id}")), None);
     }
 }

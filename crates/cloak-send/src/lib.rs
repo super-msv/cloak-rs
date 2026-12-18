@@ -1,5 +1,5 @@
 //! End-to-end encrypted file transfer and chat between two people, with a
-//! short code like `7-crimson-harbor`, through a relay that only ever sees
+//! short code like `7-otter-tulip`, through a relay that only ever sees
 //! ciphertext, and through cloak's VPN tunnels when there are any.
 //!
 //! ```no_run
@@ -15,7 +15,7 @@
 //! transfer::send(&mut session, &source, &mut |_, _| {}).await?;
 //!
 //! // Receiver, elsewhere.
-//! let code = cloak_send::Code::parse("7-crimson-harbor")?;
+//! let code = cloak_send::Code::parse("7-otter-tulip")?;
 //! let (mut session, offer) = link.join(&code).await?;
 //! let target = transfer::Target::for_offer(&offer, None)?;
 //! transfer::receive(&mut session, &offer, &target, &mut |_, _| {}).await?;
@@ -29,13 +29,19 @@
 pub mod chat;
 pub mod code;
 pub mod contacts;
+pub mod mailbox;
 pub mod net;
 pub mod relay;
 pub mod session;
 pub mod transfer;
 
 #[cfg(feature = "cli")]
+mod chat_ui;
+#[cfg(feature = "cli")]
 mod cli;
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub mod logo;
 #[cfg(feature = "cli")]
 pub use cli::main_from;
 
@@ -162,6 +168,73 @@ impl Link {
             .map_err(|e| e.to_string())?;
         Ok((session, leads))
     }
+
+    /// Waits for something from a contact: what they left in your mailbox
+    /// (checked first, then every few seconds), or a live transfer if they
+    /// send while you wait. `choose` and `progress` are as for
+    /// [`mailbox::collect`]; `dir` is the contacts folder.
+    pub async fn wait_for(
+        &self,
+        me: &contacts::Identity,
+        them: &contacts::Contact,
+        dir: &std::path::Path,
+        choose: &mut (dyn FnMut(&mailbox::Header) -> Result<mailbox::Choice, String> + Send),
+        progress: transfer::Progress<'_>,
+    ) -> Result<Incoming, String> {
+        let got = mailbox::collect(self, me, them, dir, choose, progress).await?;
+        if !got.is_empty() {
+            return Ok(Incoming::Left(got));
+        }
+        let meet = self.meet(me, them);
+        tokio::pin!(meet);
+        loop {
+            tokio::select! {
+                met = &mut meet => {
+                    let (mut session, _) = met?;
+                    let offer = read_offer(&mut session).await?;
+                    return Ok(Incoming::Live(Box::new(session), offer));
+                }
+                () = tokio::time::sleep(Duration::from_secs(5)) => {
+                    // Left just as you started waiting (they found nobody).
+                    let got = mailbox::collect(self, me, them, dir, choose, progress).await?;
+                    if !got.is_empty() {
+                        return Ok(Incoming::Left(got));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Like [`meet`](Link::meet), but only if the contact is waiting right
+    /// now (they ran `cloak receive --from` you, say): `None` otherwise.
+    pub async fn meet_now(
+        &self,
+        me: &contacts::Identity,
+        them: &contacts::Contact,
+    ) -> Result<Option<(Session, bool)>, String> {
+        let channel = contacts::channel(me.public(), &them.key);
+        let mut ws = match net::connect(&self.relay, &self.route, channel, Role::Receive).await {
+            Ok(ws) => ws,
+            Err(ConnectError::NotFound) | Err(ConnectError::Taken) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        session::wait_paired(&mut ws, Duration::from_secs(30))
+            .await
+            .map_err(|e| e.to_string())?;
+        let leads = me.public() < &them.key;
+        let session = Session::establish_known(ws, me, &them.key, leads)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Some((session, leads)))
+    }
+}
+
+/// What [`Link::wait_for`] got.
+pub enum Incoming {
+    /// Items from the mailbox.
+    Left(Vec<mailbox::Collected>),
+    /// A live transfer: the session and its offer (not yet accepted).
+    Live(Box<Session>, Offer),
 }
 
 /// Reads the other side's offer.

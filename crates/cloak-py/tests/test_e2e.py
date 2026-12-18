@@ -117,3 +117,61 @@ def test_pair_then_send_by_name(relay, tmp_path):
     assert theirs == mine, "safety numbers differ"
     assert message == "no code needed"
     assert cloak.forget("sam") and not cloak.contacts()
+
+
+OFFLINE_SAM = """
+import sys, cloak
+relay, code = sys.argv[1], sys.argv[2]
+cloak.pair(code, name="alex", relay=relay, direct=True)
+"""
+
+
+def test_offline_mailbox(relay, tmp_path):
+    codes = queue.Queue()
+    paired = in_thread(cloak.pair, name="sam", on_code=codes.put, relay=relay, direct=True)
+    env = dict(os.environ, CLOAK_CONFIG_DIR=str(tmp_path / "sam"))
+    subprocess.run([sys.executable, "-c", OFFLINE_SAM, relay, code_from(codes)], env=env, check=True, timeout=60)
+    paired()
+    # sam is offline: both wait in sam's mailbox.
+    assert cloak.send(b"left for you", name="note.txt", to="sam", relay=relay, direct=True) is False
+    cloak.message("sam", "call me", relay=relay, direct=True)
+    collect = f"""
+import json, cloak
+items = cloak.inbox(relay={relay!r}, direct=True, folder={str(tmp_path)!r})
+print(json.dumps([{{k: v for k, v in i.items() if k != "at"}} for i in items]))
+"""
+    out = subprocess.run([sys.executable, "-c", collect], env=env, capture_output=True, text=True, timeout=60, check=True)
+    items = __import__("json").loads(out.stdout)
+    assert [i["kind"] for i in items] == ["file", "message"]
+    assert items[0]["from"] == "alex" and items[0]["name"] == "note.txt"
+    assert open(items[0]["path"], "rb").read() == b"left for you"
+    assert items[1]["text"] == "call me"
+
+
+OFFLINE_SAM = """
+import sys, cloak
+relay, code = sys.argv[1], sys.argv[2]
+cloak.pair(code, name="alex", relay=relay, direct=True)
+"""
+
+
+def test_offline_mailbox(relay, tmp_path):
+    codes = queue.Queue()
+    paired = in_thread(cloak.pair, name="sam", on_code=codes.put, relay=relay, direct=True)
+    env = dict(os.environ, CLOAK_CONFIG_DIR=str(tmp_path / "sam"))
+    subprocess.run([sys.executable, "-c", OFFLINE_SAM, relay, code_from(codes)], env=env, check=True, timeout=60)
+    paired()
+    # sam is offline: both wait in sam's mailbox.
+    assert cloak.send(b"left for you", name="note.txt", to="sam", relay=relay, direct=True) is False
+    cloak.message("sam", "call me", relay=relay, direct=True)
+    collect = f"""
+import json, cloak
+items = cloak.inbox(relay={relay!r}, direct=True, folder={str(tmp_path)!r})
+print(json.dumps([{{k: v for k, v in i.items() if k != "at"}} for i in items]))
+"""
+    out = subprocess.run([sys.executable, "-c", collect], env=env, capture_output=True, text=True, timeout=60, check=True)
+    items = __import__("json").loads(out.stdout)
+    assert [i["kind"] for i in items] == ["file", "message"]
+    assert items[0]["from"] == "alex" and items[0]["name"] == "note.txt"
+    assert open(items[0]["path"], "rb").read() == b"left for you"
+    assert items[1]["text"] == "call me"

@@ -11,6 +11,7 @@ use cloak_reqwest::cli::VpnArgs;
 
 use crate::chat::{self, Event};
 use crate::contacts::{Contact, Contacts, Identity, safety_number, valid_name};
+use crate::mailbox::{self, Choice, Content};
 use crate::transfer::{self, Source, Target};
 use crate::{Code, Link, RelayUrl, Route, What, net};
 
@@ -27,7 +28,10 @@ enum Command {
     #[command(
         after_help = "The other side runs `cloak receive CODE` with the code this prints. \
         Only the two of you can read what's sent: the relay in the middle sees \
-        encrypted bytes, and through the VPN, neither side sees the other's address."
+        encrypted bytes, and through the VPN, neither side sees the other's address.\n\n\
+        With --to, it goes straight to them if they're waiting (`cloak receive`), and \
+        otherwise into their mailbox on the relay (encrypted, up to 32 MB, kept 7 days) \
+        for `cloak receive` to collect."
     )]
     Send {
         /// What to send: a file, a folder, or `-` for stdin.
@@ -35,15 +39,24 @@ enum Command {
         /// Send to a contact (see `cloak pair`): no code needed.
         #[arg(long, value_name = "NAME")]
         to: Option<String>,
+        /// With --to: wait for them to come online, rather than leaving it
+        /// in their mailbox.
+        #[arg(long, requires = "to")]
+        wait: bool,
         #[command(flatten)]
         link: LinkArgs,
     },
-    /// Receive what someone sends you with `cloak send`, using their code
+    /// Receive what someone sends you: with their code, or what your
+    /// contacts left for you
+    #[command(
+        after_help = "Without a code, collects what your contacts left in your mailboxes \
+        (`cloak send --to`, `cloak message`). With --from, then waits for them to send \
+        if they haven't."
+    )]
     Receive {
-        /// The code the sender gave you, like 7-crimson-harbor.
-        #[arg(required_unless_present = "from", num_args = 1..)]
+        /// The code the sender gave you, like 7-otter-tulip.
         code: Vec<String>,
-        /// Receive from a contact (see `cloak pair`) instead.
+        /// Receive from this contact (see `cloak pair`).
         #[arg(long, value_name = "NAME", conflicts_with = "code")]
         from: Option<String>,
         /// Where to save it (`-` for stdout). Default: its own name, here.
@@ -63,6 +76,20 @@ enum Command {
     Chat {
         /// The code of a chat to join, or a contact's name.
         code: Vec<String>,
+        #[command(flatten)]
+        link: LinkArgs,
+    },
+    /// Leave an end-to-end encrypted message for a contact
+    #[command(
+        visible_alias = "msg",
+        after_help = "It waits in their mailbox on the relay (kept 7 days) until they \
+        run `cloak receive` or `cloak chat`. Without TEXT, reads it from stdin."
+    )]
+    Message {
+        /// The contact (see `cloak pair`).
+        name: String,
+        /// The message.
+        text: Vec<String>,
         #[command(flatten)]
         link: LinkArgs,
     },
@@ -174,7 +201,12 @@ pub fn main_from(args: Vec<OsString>) -> ExitCode {
 
 async fn run(command: Command) -> Result<(), String> {
     match command {
-        Command::Send { path, to, link } => send(&path, to.as_deref(), &link).await,
+        Command::Send {
+            path,
+            to,
+            wait,
+            link,
+        } => send(&path, to.as_deref(), wait, &link).await,
         Command::Receive {
             code,
             from: Some(name),
@@ -184,10 +216,73 @@ async fn run(command: Command) -> Result<(), String> {
         } if code.is_empty() => {
             let (me, them) = (me()?, contact(&name)?);
             let link = link.link().await?;
+            if collect(&link, &me, &them, output.as_deref(), yes, false).await? > 0 {
+                return Ok(());
+            }
             eprintln!("Waiting for {} to send (Ctrl-C to cancel)...", them.name);
-            let (mut session, _) = link.meet(&me, &them).await?;
-            let offer = crate::read_offer(&mut session).await?;
-            receive_offer(session, offer, output, yes).await
+            let meet = link.meet(&me, &them);
+            tokio::pin!(meet);
+            loop {
+                tokio::select! {
+                    met = &mut meet => {
+                        let (mut session, _) = met?;
+                        let offer = crate::read_offer(&mut session).await?;
+                        return receive_offer(session, offer, output, yes).await;
+                    }
+                    // Left in the mailbox just as you started waiting.
+                    () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                        if collect(&link, &me, &them, output.as_deref(), yes, false).await? > 0 {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        Command::Receive {
+            code,
+            output,
+            yes,
+            link,
+            ..
+        } if code.is_empty() => {
+            let me = me()?;
+            let list = Contacts::load(&store()?).map_err(|e| e.to_string())?;
+            if list.list.is_empty() {
+                return Err(
+                    "give the code the sender gave you (or pair with someone: `cloak pair`)".into(),
+                );
+            }
+            let link = link.link().await?;
+            let mut got = 0;
+            for them in &list.list {
+                got += collect(&link, &me, them, output.as_deref(), yes, false).await?;
+            }
+            if got == 0 {
+                eprintln!(
+                    "Nothing waiting for you. (To receive with a code: `cloak receive CODE`.)"
+                );
+            }
+            Ok(())
+        }
+        Command::Message { name, text, link } => {
+            let text = if text.is_empty() {
+                if io::stdin().is_terminal() {
+                    return Err("type the message after the name, or pipe it in".into());
+                }
+                let mut t = String::new();
+                io::Read::read_to_string(&mut io::stdin(), &mut t).map_err(|e| e.to_string())?;
+                t.trim_end().to_string()
+            } else {
+                text.join(" ")
+            };
+            if text.is_empty() {
+                return Err("an empty message".into());
+            }
+            let (me, them) = (me()?, contact(&name)?);
+            let link = link.link().await?;
+            mailbox::leave(&link, &me, &them, Content::Message(&text), &mut |_, _| {}).await?;
+            eprintln!("Left for {}, end to end encrypted.", them.name);
+            Ok(())
         }
         Command::Receive {
             code,
@@ -280,10 +375,40 @@ fn end_progress() {
     }
 }
 
-async fn send(path: &str, to: Option<&str>, args: &LinkArgs) -> Result<(), String> {
+async fn send(path: &str, to: Option<&str>, wait: bool, args: &LinkArgs) -> Result<(), String> {
     let source = Source::from_arg(path).map_err(|e| e.to_string())?;
     let offer = source.offer().map_err(|e| e.to_string())?;
     let mut session = match to {
+        Some(name) if !wait => {
+            let (me, them) = (me()?, contact(name)?);
+            let link = args.link().await?;
+            match link.meet_now(&me, &them).await? {
+                Some((session, _)) => session,
+                None => {
+                    if offer.size.is_some_and(|s| s > mailbox::CONTENT_MAX) {
+                        return Err(format!(
+                            "{} isn't online, and {} is too big to leave in a mailbox (at most {} MB): \
+                             use --wait to wait for them",
+                            them.name,
+                            describe(&offer),
+                            mailbox::CONTENT_MAX / 1_000_000
+                        ));
+                    }
+                    let mut progress = progress();
+                    let result =
+                        mailbox::leave(&link, &me, &them, Content::Source(&source), &mut progress)
+                            .await;
+                    end_progress();
+                    result?;
+                    eprintln!(
+                        "{} isn't online, so it's waiting in their mailbox (end to end encrypted, kept 7 days) \
+                         until they run `cloak receive`.",
+                        them.name
+                    );
+                    return Ok(());
+                }
+            }
+        }
         Some(name) => {
             let (me, them) = (me()?, contact(name)?);
             let link = args.link().await?;
@@ -349,7 +474,12 @@ async fn receive_offer(
 ) -> Result<(), String> {
     if offer.what == What::Chat {
         crate::accept_chat(&mut session).await?;
-        return talk(session).await;
+        return talk(
+            session,
+            "them",
+            "joined with a one-time code · nothing is stored",
+        )
+        .await;
     }
     let target = match Target::for_offer(&offer, output.as_deref()) {
         Ok(t) => t,
@@ -385,10 +515,16 @@ async fn host_chat(args: &LinkArgs) -> Result<(), String> {
     );
     let mut session = waiting.establish().await?;
     crate::offer_chat(&mut session).await?;
-    talk(session).await
+    talk(session, "them", &format!("code {code} · nothing is stored")).await
 }
 
-async fn talk(session: crate::Session) -> Result<(), String> {
+/// Chats: in the terminal with [`chat_ui`](crate::chat_ui), calling the
+/// other side `peer` (with `note` in the header), or line by line when
+/// stdin or stdout isn't a terminal.
+async fn talk(session: crate::Session, peer: &str, note: &str) -> Result<(), String> {
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return crate::chat_ui::run(session, peer, note).await;
+    }
     eprintln!("Connected, end to end encrypted. Type a message and press Enter; Ctrl-D leaves.");
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     std::thread::spawn(move || {
@@ -516,9 +652,92 @@ async fn pair(code: &str, name: Option<String>, args: &LinkArgs) -> Result<(), S
     Ok(())
 }
 
+/// How long ago, roughly.
+fn ago(at: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let s = now.saturating_sub(at);
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", s / 60),
+        3600..86_400 => format!("{} h ago", s / 3600),
+        _ => format!("{} days ago", s / 86_400),
+    }
+}
+
+/// Collects what `them` left for you: messages are printed; files are
+/// saved (asking first, unless `yes`), or left for later with
+/// `messages_only`. Returns how many items it collected.
+async fn collect(
+    link: &Link,
+    me: &Identity,
+    them: &Contact,
+    output: Option<&std::path::Path>,
+    yes: bool,
+    messages_only: bool,
+) -> Result<usize, String> {
+    let mut left = 0;
+    let mut choose = |h: &mailbox::Header| -> Result<Choice, String> {
+        let offer = &h.offer;
+        if offer.what == What::Message {
+            return Ok(Choice::Memory(mailbox::CONTENT_MAX));
+        }
+        if messages_only || !matches!(offer.what, What::File | What::Folder | What::Stream) {
+            left += 1;
+            return Ok(Choice::Leave);
+        }
+        let target = Target::for_offer(offer, output)?;
+        let question = format!(
+            "{} left you {} {}. Save it?",
+            them.name,
+            describe(offer),
+            ago(h.at)
+        );
+        if !yes && !confirm(&question)? {
+            eprintln!("Left in the mailbox for later.");
+            left += 1;
+            return Ok(Choice::Leave);
+        }
+        Ok(Choice::Save(target))
+    };
+    let mut progress = progress();
+    let result = mailbox::collect(link, me, them, &store()?, &mut choose, &mut progress).await;
+    end_progress();
+    let collected = result?;
+    for c in &collected {
+        match (&c.data, &c.saved) {
+            (Some(data), _) => println!(
+                "{} ({}): {}",
+                them.name,
+                ago(c.header.at),
+                transfer::clean(&String::from_utf8_lossy(data))
+            ),
+            (_, Some(Target::File(p) | Target::Folder(p))) => eprintln!(
+                "Saved {} from {}, checksum verified.",
+                p.display(),
+                them.name
+            ),
+            _ => {}
+        }
+    }
+    if messages_only && left > 0 {
+        eprintln!(
+            "{} also left you {left} file(s): `cloak receive --from {}`.",
+            them.name, them.name
+        );
+    }
+    Ok(collected.len())
+}
+
 async fn contact_chat(name: &str, args: &LinkArgs) -> Result<(), String> {
     let (me, them) = (me()?, contact(name)?);
     let link = args.link().await?;
+    // Messages left while you were away first; the chat goes ahead without.
+    if let Err(e) = collect(&link, &me, &them, None, true, true).await {
+        eprintln!("(couldn't check for messages from {}: {e})", them.name);
+    }
     eprintln!(
         "Waiting for {} to join the chat (Ctrl-C to cancel)...",
         them.name
@@ -537,5 +756,9 @@ async fn contact_chat(name: &str, args: &LinkArgs) -> Result<(), String> {
         }
         crate::accept_chat(&mut session).await?;
     }
-    talk(session).await
+    let note = format!(
+        "safety number {} · nothing is stored",
+        safety_number(me.public(), &them.key)
+    );
+    talk(session, &them.name, &note).await
 }

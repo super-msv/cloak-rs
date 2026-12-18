@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use clap::Parser;
 use cloak_send::contacts::{self, Contact, Contacts, Identity};
+use cloak_send::mailbox::{self, Choice, Content};
 use cloak_send::session::{Kind, SessionRx, SessionTx};
 use cloak_send::transfer::{self, Source, Target};
-use cloak_send::{Code, Link, RelayUrl, Route, What};
+use cloak_send::{Code, Incoming, Link, RelayUrl, Route, What};
 use pyo3::exceptions::PyUserWarning;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -117,9 +118,11 @@ fn tell(on_code: &Option<Py<PyAny>>, code: &Code) -> Result<(), String> {
 }
 
 /// Sends a file or folder (`path`) or bytes (`data`, named `name`), with a
-/// code (given to `on_code`) or to a contact (`to`).
+/// code (given to `on_code`) or to a contact (`to`). To a contact who isn't
+/// online, it's left in their mailbox, unless `stay` (then it waits for
+/// them). Returns whether it was delivered live.
 #[pyfunction]
-#[pyo3(signature = (args, relay, direct, path=None, data=None, name=None, to=None, on_code=None))]
+#[pyo3(signature = (args, relay, direct, path=None, data=None, name=None, to=None, on_code=None, stay=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn e2e_send(
     py: Python<'_>,
@@ -131,7 +134,8 @@ pub fn e2e_send(
     name: Option<String>,
     to: Option<String>,
     on_code: Option<Py<PyAny>>,
-) -> PyResult<()> {
+    stay: bool,
+) -> PyResult<bool> {
     let source = match (path, data) {
         (Some(p), None) => Source::from_arg(&p).map_err(|e| ConfigError::new_err(e.to_string()))?,
         (None, Some(d)) => Source::Bytes {
@@ -152,7 +156,15 @@ pub fn e2e_send(
     let link = link(py, args, relay, direct)?;
     wait(py, async move {
         let mut session = match (me, them) {
-            (Some(me), Some(them)) => link.meet(&me, &them).await?.0,
+            (Some(me), Some(them)) if stay => link.meet(&me, &them).await?.0,
+            (Some(me), Some(them)) => match link.meet_now(&me, &them).await? {
+                Some((session, _)) => session,
+                None => {
+                    mailbox::leave(&link, &me, &them, Content::Source(&source), &mut |_, _| {})
+                        .await?;
+                    return Ok(false);
+                }
+            },
             _ => {
                 let (code, waiting) = link.open().await?;
                 tell(&on_code, &code)?;
@@ -161,8 +173,128 @@ pub fn e2e_send(
         };
         transfer::send(&mut session, &source, &mut |_, _| {}).await?;
         session.close().await;
-        Ok(())
+        Ok(true)
     })
+}
+
+/// Leaves a message in a contact's mailbox.
+#[pyfunction]
+pub fn e2e_message(
+    py: Python<'_>,
+    args: Vec<String>,
+    relay: Option<String>,
+    direct: bool,
+    name: String,
+    text: String,
+) -> PyResult<()> {
+    if text.is_empty() {
+        return Err(ConfigError::new_err("an empty message"));
+    }
+    let them = contact(&name).map_err(ConfigError::new_err)?;
+    let me = me().map_err(ConfigError::new_err)?;
+    let link = link(py, args, relay, direct)?;
+    wait(py, async move {
+        mailbox::leave(&link, &me, &them, Content::Message(&text), &mut |_, _| {}).await
+    })
+}
+
+/// One collected item, for Python.
+struct Item {
+    from: String,
+    what: &'static str,
+    name: String,
+    at: u64,
+    data: Option<Vec<u8>>,
+    path: Option<String>,
+}
+
+fn what_name(w: &What) -> &'static str {
+    match w {
+        What::File => "file",
+        What::Folder => "folder",
+        What::Stream => "stream",
+        What::Message => "message",
+        What::Chat => "chat",
+        What::Pair => "pair",
+    }
+}
+
+/// Collects what contacts (all, or `from_`) left: messages and (with
+/// `as_bytes`) files and streams in memory, files and folders otherwise
+/// saved in `folder` under their own names (never overwriting).
+#[pyfunction]
+#[pyo3(signature = (args, relay, direct, from_=None, folder=None, as_bytes=false, limit=1<<30))]
+#[allow(clippy::too_many_arguments)]
+pub fn e2e_inbox(
+    py: Python<'_>,
+    args: Vec<String>,
+    relay: Option<String>,
+    direct: bool,
+    from_: Option<String>,
+    folder: Option<String>,
+    as_bytes: bool,
+    limit: u64,
+) -> PyResult<Vec<Py<PyAny>>> {
+    let me = me().map_err(ConfigError::new_err)?;
+    let who: Vec<Contact> = match from_ {
+        Some(n) => vec![contact(&n).map_err(ConfigError::new_err)?],
+        None => {
+            Contacts::load(&store().map_err(ConfigError::new_err)?)
+                .map_err(|e| ConfigError::new_err(e.to_string()))?
+                .list
+        }
+    };
+    let folder = std::path::PathBuf::from(folder.unwrap_or_else(|| ".".into()));
+    let link = link(py, args, relay, direct)?;
+    let items = wait(py, async move {
+        let dir = store()?;
+        let mut items = Vec::new();
+        for them in who {
+            let mut choose = |h: &mailbox::Header| -> Result<Choice, String> {
+                Ok(match h.offer.what {
+                    What::Message => Choice::Memory(limit),
+                    What::Stream => Choice::Memory(limit),
+                    What::File if as_bytes => Choice::Memory(limit),
+                    What::File | What::Folder => {
+                        let name = h.offer.safe_name().ok_or("an item with no usable name")?;
+                        Choice::Save(Target::for_offer(&h.offer, Some(&folder.join(name)))?)
+                    }
+                    _ => Choice::Discard,
+                })
+            };
+            for c in mailbox::collect(&link, &me, &them, &dir, &mut choose, &mut |_, _| {}).await? {
+                items.push(Item {
+                    from: them.name.clone(),
+                    what: what_name(&c.header.offer.what),
+                    name: c.header.offer.safe_name().unwrap_or_default(),
+                    at: c.header.at,
+                    data: c.data,
+                    path: match c.saved {
+                        Some(Target::File(p) | Target::Folder(p)) => Some(p.display().to_string()),
+                        _ => None,
+                    },
+                });
+            }
+        }
+        Ok(items)
+    })?;
+    items
+        .into_iter()
+        .map(|i| {
+            let d = pyo3::types::PyDict::new(py);
+            d.set_item("from", i.from)?;
+            d.set_item("kind", i.what)?;
+            d.set_item("name", i.name)?;
+            d.set_item("at", i.at)?;
+            match (i.what, i.data, i.path) {
+                ("message", Some(data), _) => d.set_item("text", String::from_utf8_lossy(&data))?,
+                (_, Some(data), _) => d.set_item("data", PyBytes::new(py, &data))?,
+                (_, None, Some(path)) => d.set_item("path", path)?,
+                _ => {}
+            }
+            Ok(d.into_any().unbind())
+        })
+        .collect()
 }
 
 /// Receives with a code or from a contact (`from_`): into memory
@@ -203,9 +335,42 @@ pub fn e2e_receive(
     let received = wait(py, async move {
         let (mut session, offer) = match (me, them, code) {
             (Some(me), Some(them), _) => {
-                let (mut session, _) = link.meet(&me, &them).await?;
-                let offer = cloak_send::read_offer(&mut session).await?;
-                (session, offer)
+                // The oldest file they left in your mailbox, if any (the rest,
+                // and messages, stay for inbox()); otherwise wait for them.
+                let mut taken = false;
+                let mut choose = |h: &mailbox::Header| -> Result<Choice, String> {
+                    let file = matches!(h.offer.what, What::File | What::Folder | What::Stream);
+                    if taken || !file {
+                        return Ok(Choice::Leave);
+                    }
+                    taken = true;
+                    let memory = in_memory || (h.offer.what == What::Stream && output.is_none());
+                    Ok(if memory {
+                        Choice::Memory(limit)
+                    } else {
+                        Choice::Save(Target::for_offer(
+                            &h.offer,
+                            output.as_deref().map(std::path::Path::new),
+                        )?)
+                    })
+                };
+                let dir = store()?;
+                match link
+                    .wait_for(&me, &them, &dir, &mut choose, &mut |_, _| {})
+                    .await?
+                {
+                    Incoming::Left(got) => {
+                        let c = got.into_iter().next().ok_or("nothing received")?;
+                        return Ok(match (c.data, c.saved) {
+                            (Some(data), _) => Got::Bytes(data),
+                            (_, Some(Target::File(p) | Target::Folder(p))) => {
+                                Got::Path(p.display().to_string())
+                            }
+                            _ => Got::Path("-".into()),
+                        });
+                    }
+                    Incoming::Live(session, offer) => (*session, offer),
+                }
             }
             (_, _, Some(code)) => link.join(&code).await?,
             _ => unreachable!(),

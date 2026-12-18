@@ -11,12 +11,20 @@ routes = [{ pattern = "relay.cloak-rs.com", custom_domain = true }]
 command = "worker-build --release"
 
 [durable_objects]
-bindings = [{ name = "CHANNELS", class_name = "Channel" }]
+bindings = [
+  { name = "CHANNELS", class_name = "Channel" },
+  { name = "MAILBOXES", class_name = "Mailbox" },
+]
 
 # SQLite-backed, so it runs on the Workers free plan. Channels store nothing.
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Channel"]
+
+# Mailboxes keep encrypted items for offline delivery, for at most 7 days.
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Mailbox"]
 
 [observability]
 enabled = false

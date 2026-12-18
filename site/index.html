@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>cloak: every connection through a different VPN server</title>
-<meta name="description" content="cloak sends each new connection through a different VPN server: one request, one program, or your whole machine. Ad and tracker blocking, per-app rules and a live monitor. Open source, MIT.">
+<meta name="description" content="cloak sends each new connection through a different VPN server: one request, one program, or your whole machine. Ad and tracker blocking, per-app rules, a live monitor, and end-to-end encrypted file transfer and chat. Open source, MIT.">
 <meta name="referrer" content="no-referrer">
 <meta property="og:title" content="cloak: every connection, a different exit">
 <meta property="og:description" content="Rotating VPN tunnels for curl, any program, or your whole machine. Ad blocking, per-app rules, a live monitor. Open source.">
@@ -40,6 +40,7 @@
       <a href="#tools">Tools</a>
       <a href="#monitor">Monitor</a>
       <a href="#blocking">Blocking</a>
+      <a href="#send">Send</a>
       <a href="#install">Install</a>
       <a class="btn btn-quiet btn-sm" href="https://github.com/super-msv/cloak-rs">GitHub</a>
     </nav>
@@ -53,7 +54,7 @@
   <div class="floor" aria-hidden="true"></div>
   <div class="hud" aria-hidden="true"><span class="tl">// cloak&nbsp;&nbsp;round-robin</span><span class="tr" data-clock>T+00.00&nbsp;&nbsp;SIG ||||</span><span class="bl" data-hex>CLOAK // 000000000000</span><span class="br" data-exits>EXITS 2,114 · COUNTRIES 61</span></div>
   <div class="wrap">
-    <div class="eyebrow" data-reveal="blur"><b>NEW</b> windows · macos · linux &nbsp;//&nbsp; cloak setup in one step</div>
+    <div class="eyebrow" data-reveal="blur"><b>NEW</b> cloak send &nbsp;//&nbsp; files and chat, end to end encrypted</div>
     <h1 data-decode><span class="neon-c">Every connection</span> <span class="neon-m">a different exit.</span></h1>
     <p class="lede" data-reveal="up" style="--d:.35s">cloak sends each new connection through a different VPN server, picked from every provider you use. One request, one program, or your whole machine. With ad blocking, per-app rules, and a live view of everything leaving your computer.</p>
     <div class="cta" data-reveal="up" style="--d:.5s">
@@ -136,6 +137,12 @@ r = s.get(<span class="s">"https://example.com"</span>)</pre></div>
 <pre class="snippet"><span class="c"># ~/.ssh/config</span>
 Host github.com
   ProxyCommand cloak connect %h %p</pre></div>
+      <div class="panel c4" data-reveal="up"><span class="tag">cloak send · cloak chat</span><h3>Files and chat, end to end</h3><p>Send a file, a folder or a chat to someone with a short code, or to a contact you've paired with. Only the two of you can read it, and through the VPN the relay doesn't see your address. <a href="#send">More below</a>.</p>
+<pre class="snippet"><span class="p">$</span> cloak send report.pdf
+    cloak receive 7-otter-tulip   <span class="c"># on the other computer</span>
+<span class="p">$</span> cloak chat sam</pre></div>
+      <div class="panel c2" data-reveal="up" style="--d:.08s"><span class="tag">cloak message</span><h3>Even offline</h3><p>A contact who isn't online gets it from their mailbox later, still end to end encrypted.</p>
+<pre class="snippet"><span class="p">$</span> cloak msg sam <span class="s">"hi"</span></pre></div>
     </div>
   </div>
 </section>
@@ -253,6 +260,72 @@ Host github.com
   </div>
 </section>
 
+<section class="band" id="send">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">cloak send</span>
+      <h2 data-decode>Send files and chat. <em>End to end encrypted.</em></h2>
+      <p class="lede" data-reveal="up">A file, a folder or a chat between two computers, with a short code and nothing to sign up for. Only the two of you can read it: the relay in the middle passes ciphertext, and through cloak's VPN it doesn't see your address either.</p>
+    </div>
+    <div class="bento">
+      <div class="panel c3" data-reveal="up"><span class="tag">cloak send · cloak receive</span><h3>A short code</h3><p>Send a file, a folder, or stdin with <code>-</code>. The other side is asked before anything is saved, and the checksum is verified.</p>
+<pre class="snippet"><span class="p">$</span> cloak send report.pdf
+Sending report.pdf (2.4 MB). On the other computer, run:
+
+    cloak receive 7-otter-tulip
+
+<span class="p">$</span> cloak receive 7-otter-tulip
+Receive report.pdf (2.4 MB)? [Y/n]
+Received report.pdf, checksum verified.</pre></div>
+      <div class="panel c3" data-reveal="up" style="--d:.08s"><span class="tag">cloak chat</span><h3>Chat, live</h3><p>One side prints a code, the other joins with it. Type lines to each other until one of you presses Ctrl-D. Nothing is stored anywhere.</p>
+<pre class="snippet"><span class="p">$</span> cloak chat
+Starting a chat. The other person runs:
+
+    cloak chat 4-otter-tulip
+
+<span class="p">$</span> cloak chat 4-otter-tulip   <span class="c"># on the other computer</span></pre></div>
+      <div class="panel c3" data-reveal="up"><span class="tag">cloak pair</span><h3>Contacts: pair once</h3><p>Both screens show the same safety number: compare it once, in person or on a call, to rule out anyone in the middle. After that, no more codes.</p>
+<pre class="snippet"><span class="p">$</span> cloak pair --name sam
+<span class="p">$</span> cloak pair 3-cedar-robin --name alex   <span class="c"># sam</span>
+
+<span class="p">$</span> cloak send plans.pdf --to sam
+<span class="p">$</span> cloak receive --from alex              <span class="c"># sam</span>
+<span class="p">$</span> cloak chat sam
+<span class="p">$</span> cloak contacts   <span class="c"># names and safety numbers</span></pre></div>
+      <div class="panel c3" data-reveal="up" style="--d:.08s"><span class="tag">cloak message</span><h3>When they're offline</h3><p>If a contact isn't online, what you send waits in their mailbox on the relay, and the command returns. Up to 32 MB per item, kept 7 days. <code>--wait</code> waits for them instead.</p>
+<pre class="snippet"><span class="p">$</span> cloak send plans.pdf --to sam
+<span class="p">$</span> cloak message sam <span class="s">"plans are in"</span>   <span class="c"># or: cloak msg</span>
+
+<span class="c"># sam, later</span>
+<span class="p">$</span> cloak receive               <span class="c"># from every contact</span>
+<span class="p">$</span> cloak receive --from alex
+<span class="p">$</span> cloak chat alex             <span class="c"># waiting messages first</span></pre></div>
+      <div class="panel c4" data-reveal="up"><span class="tag">pip install cloak-requests</span><h3>Python</h3><p>The same in a few lines. Chat messages arrive as bytes.</p>
+<pre class="snippet"><span class="k">import</span> cloak
+cloak.send(<span class="s">"report.pdf"</span>, on_code=print)
+path = cloak.receive(code)
+data = cloak.receive(code, as_bytes=<span class="k">True</span>)
+
+chat = cloak.Chat.start(on_code=print)   <span class="c"># they: cloak.Chat.join(code)</span>
+chat.send(<span class="s">"hi"</span>)
+<span class="k">for</span> message <span class="k">in</span> chat:
+    print(message.decode())
+
+cloak.pair(name=<span class="s">"sam"</span>, on_code=print)
+cloak.contacts()</pre></div>
+      <div class="panel c2" data-reveal="up" style="--d:.08s"><span class="tag">cargo add cloak-send</span><h3>Rust</h3><p>The <a href="https://crates.io/crates/cloak-send">cloak-send</a> crate does the same in your own program. See <a href="https://docs.rs/cloak-send">its docs</a>.</p></div>
+    </div>
+    <div class="mon-notes">
+      <div><b>Code to key</b>SPAKE2 turns the short code into a strong key. A wrong code fails right away; someone guessing gets one try.</div>
+      <div><b>Noise handshakes</b>NNpsk0 for codes, KK for contacts, one-way K for mailbox items, all with ChaCha20-Poly1305. Standard libraries (snow, spake2), no home-made crypto.</div>
+      <div><b>Ciphertext only</b>The relay only ever sees encrypted bytes. It's reached through cloak's VPN when one is set up; without one, cloak connects directly and says so.</div>
+      <div><b>Private mailboxes</b>A mailbox's name comes from the two contacts' shared X25519 secret, so only they can find it, and only the recipient can read what's in it.</div>
+      <div><b>One caveat</b>Unlike live transfers, items left in a mailbox have no forward secrecy: someone who later gets the recipient's private key, and kept the ciphertext, could read them.</div>
+      <div><b>Your own relay</b>The hosted relay at <code>relay.cloak-rs.com</code> is free to use. Or run <code>cloak relay</code> and point clients at it with <code>--relay ws://host:port</code> or <code>CLOAK_RELAY</code>.</div>
+    </div>
+  </div>
+</section>
+
 <section class="band manifesto" aria-label="Promises" data-rain="violet">
   <div class="wrap">
     <div class="claims">
@@ -269,6 +342,7 @@ Host github.com
       <li>Rules per host, app &amp; user</li>
       <li>Kill switch. No DNS leaks</li>
       <li>Live monitor</li>
+      <li>Encrypted files &amp; chat</li>
       <li>Rust &amp; Python libraries</li>
       <li>Windows · macOS · Linux</li>
     </ol>

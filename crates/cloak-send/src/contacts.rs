@@ -36,7 +36,7 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
 }
 
 /// Writes a file only the user can read.
-fn write_private(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

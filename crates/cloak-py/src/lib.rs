@@ -372,6 +372,8 @@ fn _cloak(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(send::e2e_forget, m)?)?;
     m.add_function(wrap_pyfunction!(send::e2e_chat, m)?)?;
     m.add_function(wrap_pyfunction!(send::e2e_relay, m)?)?;
+    m.add_function(wrap_pyfunction!(send::e2e_message, m)?)?;
+    m.add_function(wrap_pyfunction!(send::e2e_inbox, m)?)?;
     for (name, error) in [
         ("CloakError", py.get_type::<CloakError>()),
         ("ConfigError", py.get_type::<ConfigError>()),

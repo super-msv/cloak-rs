@@ -353,3 +353,196 @@ mod contacts {
         assert!(impostor.await.unwrap().is_err());
     }
 }
+
+mod mailbox {
+    use super::*;
+    use cloak_send::contacts::{Contact, Identity};
+    use cloak_send::mailbox::{self, Choice, Content};
+
+    fn two() -> (Identity, Contact, Identity, Contact) {
+        let (alex, sam) = (Identity::generate(), Identity::generate());
+        let sam_contact = Contact {
+            name: "sam".into(),
+            key: *sam.public(),
+        };
+        let alex_contact = Contact {
+            name: "alex".into(),
+            key: *alex.public(),
+        };
+        (alex, sam_contact, sam, alex_contact)
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cloak-mailbox-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn leave_then_collect() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, sam, alex_contact) = two();
+        let d = dir("collect");
+        let file = Source::Bytes {
+            name: "notes.txt".into(),
+            data: vec![7u8; 200_000].into(),
+        };
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("are you there?"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Source(&file),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        // Nothing for alex from sam; and sam's own mailbox to alex is separate.
+        let none = mailbox::collect(
+            &link,
+            &alex,
+            &sam_contact,
+            &d,
+            &mut |_| Ok(Choice::Discard),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(none.is_empty());
+
+        let saved = d.join("notes.txt");
+        let target = saved.clone();
+        let got = mailbox::collect(
+            &link,
+            &sam,
+            &alex_contact,
+            &d,
+            &mut |h| {
+                Ok(match h.offer.what {
+                    What::Message => Choice::Memory(65_536),
+                    _ => Choice::Save(Target::File(target.clone())),
+                })
+            },
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].data.as_deref(), Some(&b"are you there?"[..]));
+        assert_eq!(got[1].header.offer.name, "notes.txt");
+        assert_eq!(std::fs::read(&saved).unwrap(), vec![7u8; 200_000]);
+        // Collected items are gone.
+        let again = mailbox::collect(
+            &link,
+            &sam,
+            &alex_contact,
+            &d,
+            &mut |_| Ok(Choice::Discard),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(again.is_empty());
+    }
+
+    #[tokio::test]
+    async fn left_for_later() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, sam, alex_contact) = two();
+        let d = dir("later");
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("one"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        let first = mailbox::collect(
+            &link,
+            &sam,
+            &alex_contact,
+            &d,
+            &mut |_| Ok(Choice::Leave),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(first.is_empty());
+        let second = mailbox::collect(
+            &link,
+            &sam,
+            &alex_contact,
+            &d,
+            &mut |_| Ok(Choice::Memory(100)),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(second[0].data.as_deref(), Some(&b"one"[..]));
+    }
+
+    #[tokio::test]
+    async fn only_the_recipient_can_read_it() {
+        let (link, tap) = relay().await;
+        let (alex, sam_contact, _sam, _) = two();
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("PRIVATE"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        // Someone else with alex as a contact finds nothing: the mailbox is
+        // named by sam's and alex's shared secret.
+        let mallory = Identity::generate();
+        let alex_contact = Contact {
+            name: "alex".into(),
+            key: *alex.public(),
+        };
+        let got = mailbox::collect(
+            &link,
+            &mallory,
+            &alex_contact,
+            &dir("mallory"),
+            &mut |_| Ok(Choice::Memory(100)),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(got.is_empty());
+        assert!(!tap.lock().unwrap().windows(7).any(|w| w == b"PRIVATE"));
+    }
+
+    #[tokio::test]
+    async fn too_big() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, _, _) = two();
+        let big = Source::Bytes {
+            name: "big".into(),
+            data: vec![0u8; mailbox::CONTENT_MAX as usize + 1].into(),
+        };
+        let err = mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Source(&big),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("too big"), "{err}");
+    }
+}

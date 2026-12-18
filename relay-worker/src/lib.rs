@@ -2,10 +2,15 @@
 //! `crates/cloak-send/src/relay.rs`: each channel is a Durable Object that
 //! pairs a sender and a receiver and passes their (end-to-end encrypted)
 //! messages between them. It stores nothing, and hibernates while idle.
+//! Each mailbox (offline delivery) is a Durable Object too, keeping
+//! encrypted items in its own SQLite database for at most 7 days.
 
 use std::time::Duration;
 
 use worker::*;
+
+mod mailbox;
+pub use mailbox::Mailbox;
 
 const PAIRED: &str = "paired";
 /// How long a channel waits for the receiver.
@@ -32,13 +37,26 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     if path == "/" {
         return Response::ok("cloak relay: https://cloak-rs.com\n");
     }
-    let Some((channel, _)) = parse_path(&path) else {
-        return Response::error("use /v1/<channel>/send or /v1/<channel>/receive", 400);
-    };
+    let mailbox = mailbox::parse_path(&path);
+    let channel = parse_path(&path);
+    if mailbox.is_none() && channel.is_none() {
+        return Response::error(
+            "use /v1/<channel>/send, /v1/<channel>/receive or /v1/box/<id>",
+            400,
+        );
+    }
     let upgrade = req.headers().get("Upgrade")?.unwrap_or_default();
     if !upgrade.eq_ignore_ascii_case("websocket") {
         return Response::error("this is a WebSocket endpoint", 426);
     }
+    if let Some(id) = mailbox {
+        return env
+            .durable_object("MAILBOXES")?
+            .get_by_name(&id)?
+            .fetch_with_request(req)
+            .await;
+    }
+    let (channel, _) = channel.expect("checked above");
     env.durable_object("CHANNELS")?
         .get_by_name(&channel.to_string())?
         .fetch_with_request(req)

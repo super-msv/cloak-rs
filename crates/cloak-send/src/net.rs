@@ -66,16 +66,17 @@ impl RelayUrl {
             Role::Send => "send",
             Role::Receive => "receive",
         };
+        self.url_for(&format!("{channel}/{role}"))
+    }
+
+    fn url_for(&self, rest: &str) -> String {
         let scheme = if self.tls { "wss" } else { "ws" };
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
         } else {
             self.host.clone()
         };
-        format!(
-            "{scheme}://{host}:{}{}/v1/{channel}/{role}",
-            self.port, self.prefix
-        )
+        format!("{scheme}://{host}:{}{}/v1/{rest}", self.port, self.prefix)
     }
 }
 
@@ -172,6 +173,19 @@ pub async fn connect(
     channel: u32,
     role: Role,
 ) -> Result<Ws, ConnectError> {
+    connect_url(relay, route, relay.url(channel, role)).await
+}
+
+/// Opens a mailbox on the relay.
+pub async fn connect_mailbox(
+    relay: &RelayUrl,
+    route: &Route,
+    id: &str,
+) -> Result<Ws, ConnectError> {
+    connect_url(relay, route, relay.url_for(&format!("box/{id}"))).await
+}
+
+async fn connect_url(relay: &RelayUrl, route: &Route, url: String) -> Result<Ws, ConnectError> {
     let other = |e: &dyn std::fmt::Display| {
         ConnectError::Other(format!("couldn't reach the relay {}: {e}", relay.host))
     };
@@ -193,13 +207,15 @@ pub async fn connect(
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE));
-    match tokio_tungstenite::client_async_with_config(relay.url(channel, role), io, Some(config))
-        .await
-    {
+    match tokio_tungstenite::client_async_with_config(url, io, Some(config)).await {
         Ok((ws, _)) => Ok(ws),
         Err(tungstenite::Error::Http(resp)) => match resp.status().as_u16() {
             409 => Err(ConnectError::Taken),
             404 => Err(ConnectError::NotFound),
+            // Cloudflare's answer once a free plan's daily limit is used up.
+            429 | 503 => Err(other(
+                &"the relay is over its daily limit: try again later, or run your own (`cloak relay`)",
+            )),
             s => Err(other(&format!("HTTP {s}"))),
         },
         Err(e) => Err(other(&e)),

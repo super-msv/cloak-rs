@@ -9,12 +9,17 @@ VPN (when one is set up) nobody sees anyone's address.
     cloak.send("report.pdf", on_code=lambda code: print("tell them:", code))
 
     # Receiver, elsewhere.
-    path = cloak.receive("7-crimson-harbor")               # saved here
-    data = cloak.receive("7-crimson-harbor", as_bytes=True)
+    path = cloak.receive("7-otter-tulip")               # saved here
+    data = cloak.receive("7-otter-tulip", as_bytes=True)
 
     # Pair once, then no codes.
     cloak.pair(name="sam", on_code=print)                  # they: cloak.pair("CODE", name="alex")
     cloak.send(b"hi", name="note.txt", to="sam")           # they: cloak.receive(from_="alex")
+
+    # Contacts who are offline: it waits in their mailbox (7 days).
+    cloak.message("sam", "call me")
+    for item in cloak.inbox():                             # sam, later
+        print(item["from"], item.get("text") or item.get("path"))
 
     with cloak.Chat.start(on_code=print) as chat:          # they: cloak.Chat.join("CODE")
         chat.send("hello")
@@ -36,7 +41,7 @@ from typing import Any, Callable, Iterator, List, Optional, Union
 
 from . import _cloak
 
-__all__ = ["send", "receive", "pair", "contacts", "forget", "Chat", "run_relay"]
+__all__ = ["send", "receive", "message", "inbox", "pair", "contacts", "forget", "Chat", "run_relay"]
 
 OnCode = Callable[[str], Any]
 
@@ -62,20 +67,58 @@ def send(
     to: Optional[str] = None,
     name: Optional[str] = None,
     on_code: Optional[OnCode] = None,
+    wait: bool = False,
     relay: Optional[str] = None,
     direct: bool = False,
     **vpn: Any,
-) -> None:
-    """Send a file or folder (a path) or bytes (named `name`), and wait until
-    the other side has it, checksum verified. With `to`, to a contact;
-    otherwise `on_code` gets the code to pass on (printed by default)."""
+) -> bool:
+    """Send a file or folder (a path) or bytes (named `name`). With a code,
+    `on_code` gets the code to pass on (printed by default), and it returns
+    once the other side has it, checksum verified. With `to`, to a contact:
+    straight to them if they're waiting for it, otherwise left in their
+    mailbox on the relay (up to 32 MB, kept 7 days), unless `wait` (then it
+    waits for them). Returns True if it was delivered live, False if left."""
     if isinstance(what, (bytes, bytearray, memoryview)):
         path, data = None, bytes(what)
     else:
         path, data = os.fspath(what), None
     if to is None and on_code is None:
         on_code = _default_on_code("receive")
-    _cloak.e2e_send(_vpn_args(vpn), relay, direct, path, data, name, to, on_code)
+    return _cloak.e2e_send(_vpn_args(vpn), relay, direct, path, data, name, to, on_code, wait)
+
+
+def message(
+    to: str, text: str, *, relay: Optional[str] = None, direct: bool = False, **vpn: Any
+) -> None:
+    """Leave a message in a contact's mailbox, for them to collect with
+    inbox() (or `cloak receive` / `cloak chat`)."""
+    _cloak.e2e_message(_vpn_args(vpn), relay, direct, to, text)
+
+
+def inbox(
+    from_: Optional[str] = None,
+    *,
+    folder: Union[str, os.PathLike, None] = None,
+    as_bytes: bool = False,
+    max_bytes: int = 1 << 30,
+    relay: Optional[str] = None,
+    direct: bool = False,
+    **vpn: Any,
+) -> List[dict]:
+    """Collect what contacts (all, or `from_`) left in your mailboxes, oldest
+    first. Each item is a dict with "from", "kind" ("message", "file",
+    "folder" or "stream"), "name", "at" (Unix time), and "text" (messages),
+    "data" (streams, and files with `as_bytes`) or "path" (files and folders,
+    saved in `folder`, default here, never overwriting)."""
+    return _cloak.e2e_inbox(
+        _vpn_args(vpn),
+        relay,
+        direct,
+        from_,
+        None if folder is None else os.fspath(folder),
+        as_bytes,
+        max_bytes,
+    )
 
 
 def receive(

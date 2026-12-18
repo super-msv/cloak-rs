@@ -1,0 +1,91 @@
+# cloak
+
+> cloak sends each new connection through a different VPN server, picked from every provider you use: one request, one program, or your whole machine. It uses the WireGuard keys from VPN subscriptions you already have (IVPN, Proton VPN, Mullvad, NordVPN, Surfshark, Windscribe, AirVPN, OVPN, AzireVPN, Private Internet Access, or any WireGuard config). It also sends files and chat between two people, end to end encrypted. Open source, MIT, written in Rust, with Python bindings.
+
+Key facts:
+
+- cloak is not a VPN service. It loads every server your VPN subscriptions offer and gives each new TCP connection its own, with a strategy you choose: round robin, sequential, random, weighted by provider, sticky per site, or your own.
+- Userspace WireGuard (boringtun and smoltcp). Names are resolved by the VPN's own DNS, inside the tunnel. If no tunnel works, the connection fails: nothing falls back to your real address.
+- `cloak curl` (crate cloak-curl): a curl-like tool, a new server per request.
+- `cloak run`, `cloak socks`, `cloak connect` (crate cloak-tunnel): any program through the pool (Linux only for `run`), a local SOCKS5 proxy, and a `ProxyCommand` for SSH and git. No root needed.
+- `cloak up` (crate cloak-vpn): the whole system through the pool, on Linux, macOS and Windows, with rules per host, program and user, ad, tracker and malware blocking, a kill switch, and a live monitor (`cloak monitor`).
+- cloak-reqwest is the Rust library (a reqwest client whose connections go through the pool); cloak-requests is the Python package (`import cloak`, like requests). cloak-policy (rules and blocklists) and cloak-netstack (the userspace TCP/IP stack) are building blocks. cloak-cli puts every tool behind one `cloak` command.
+
+End-to-end encrypted files and chat (crate cloak-send):
+
+- `cloak send FILE` prints a short code like `7-otter-tulip`; the other side runs `cloak receive CODE`. Files, folders, or stdin (`-`); the receiver is asked first and the checksum is verified.
+- `cloak chat` prints a code; the other side runs `cloak chat CODE`. Live, nothing stored.
+- Contacts: pair once with `cloak pair` (both see the same safety number to compare once), then `cloak send FILE --to sam`, `cloak receive --from alex`, `cloak chat sam`, `cloak contacts`.
+- Offline delivery: if a contact isn't online, `cloak send FILE --to sam` and `cloak message sam "text"` (alias `msg`) leave it in their mailbox on the relay (up to 32 MB per item, kept 7 days); they collect it with `cloak receive`. `--wait` waits for them instead. Mailbox items, unlike live transfers, have no forward secrecy.
+- SPAKE2 turns the code into a key; Noise handshakes (NNpsk0 for codes, KK for contacts, one-way K for mailbox items) with ChaCha20-Poly1305, via the snow and spake2 crates. The relay only sees ciphertext, and is reached through cloak's VPN when one is set up.
+- Hosted relay at relay.cloak-rs.com, free to use; run your own with `cloak relay` and use it with `--relay ws://host:port` or `CLOAK_RELAY`.
+
+## Install
+
+```sh
+cargo install cloak-cli      # the cloak command (Rust 1.88 or newer)
+pip install cloak-requests   # Python; pre-built wheels, no Rust needed
+```
+
+Ready-to-run binaries for Windows, macOS and Linux are on the GitHub releases page. Then run `cloak setup` to add your VPN's WireGuard file.
+
+## Examples
+
+Command line:
+
+```sh
+cloak curl -s https://ifconfig.co/country
+cloak run --country ch -- git push
+sudo cloak up
+cloak send report.pdf          # prints a code for: cloak receive CODE
+```
+
+Rust (cloak-reqwest):
+
+```rust
+use cloak_reqwest::Client;
+use cloak_reqwest::provider::Mullvad;
+
+let client = Client::builder()
+    .provider(Mullvad::new(&key, &address)?)
+    .countries(["ch", "se"])
+    .build()
+    .await?;
+let body = client.get("https://example.com").send().await?.text().await?;
+```
+
+Python (cloak-requests):
+
+```python
+import cloak
+
+cloak.get("https://ipinfo.io/ip").text
+s = cloak.Session(country="ch", sticky=600)
+s.get("https://ifconfig.co/json").json()
+
+cloak.send("report.pdf", on_code=print)            # sender
+data = cloak.receive("7-otter-tulip", as_bytes=True)   # receiver
+```
+
+## Documentation
+
+- [Repository](https://github.com/super-msv/cloak-rs): source code, issues and releases
+- [README](https://github.com/super-msv/cloak-rs#readme): full documentation for every tool and library
+- [cloak-send design](https://github.com/super-msv/cloak-rs/blob/main/docs/design/cloak-send.md): how the end-to-end encrypted transfers work
+- [Releases](https://github.com/super-msv/cloak-rs/releases): binaries for Windows, macOS and Linux
+- [Website](https://cloak-rs.com/): overview
+
+## Crates
+
+- [cloak-cli on crates.io](https://crates.io/crates/cloak-cli): the `cloak` command, every tool behind one command ([docs](https://docs.rs/cloak-cli))
+- [cloak-reqwest on crates.io](https://crates.io/crates/cloak-reqwest): Rust library, a reqwest client through the VPN pool ([docs](https://docs.rs/cloak-reqwest))
+- [cloak-send on crates.io](https://crates.io/crates/cloak-send): end-to-end encrypted transfers, chat, contacts and the relay ([docs](https://docs.rs/cloak-send))
+- [cloak-curl on crates.io](https://crates.io/crates/cloak-curl): a curl-like command line tool ([docs](https://docs.rs/cloak-curl))
+- [cloak-tunnel on crates.io](https://crates.io/crates/cloak-tunnel): any program through the pool, or a SOCKS5 proxy ([docs](https://docs.rs/cloak-tunnel))
+- [cloak-vpn on crates.io](https://crates.io/crates/cloak-vpn): the whole system through the pool, with rules, blocking and a monitor ([docs](https://docs.rs/cloak-vpn))
+- [cloak-policy on crates.io](https://crates.io/crates/cloak-policy): rules and blocklists ([docs](https://docs.rs/cloak-policy))
+- [cloak-netstack on crates.io](https://crates.io/crates/cloak-netstack): the userspace TCP/IP stack ([docs](https://docs.rs/cloak-netstack))
+
+## Python
+
+- [cloak-requests on PyPI](https://pypi.org/project/cloak-requests/): `import cloak`, like requests, plus `cloak.send`, `cloak.receive`, `cloak.Chat` and `cloak.pair`

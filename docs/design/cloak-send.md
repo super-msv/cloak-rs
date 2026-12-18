@@ -1,9 +1,10 @@
 # Design: sending files end to end with cloak
 
 Status: built: codes, files, folders, streams, chat, relays
-(`crates/cloak-send`, the hosted relay in `relay-worker/`), and contacts
-(`cloak pair`; channel from both keys, Noise `KK`). Still to do: offline
-delivery, Python bindings, `cloak seal`, `cloak share`.
+(`crates/cloak-send`, the hosted relay in `relay-worker/`), contacts
+(`cloak pair`; channel from both keys, Noise `KK`), offline delivery through
+mailboxes on the relay (Noise `K`), and Python bindings. Still to do:
+`cloak seal`, `cloak share`.
 
 ## What it feels like
 
@@ -11,10 +12,10 @@ delivery, Python bindings, `cloak seal`, `cloak share`.
 $ cloak send report.pdf
 Sending report.pdf (2.4 MB). On the other computer, run:
 
-    cloak receive 7-crimson-harbor
+    cloak receive 7-otter-tulip
 
-$ cloak receive 7-crimson-harbor
-report.pdf (2.4 MB) from the other side. Accept? [Y/n] y
+$ cloak receive 7-otter-tulip
+Receive report.pdf (2.4 MB)? [Y/n] y
 Received report.pdf, checksum verified.
 ```
 
@@ -24,9 +25,10 @@ Folders work too (sent as a tar stream), and so does a pipe:
 Later, people who have paired once can skip the code:
 
 ```console
-$ cloak invite                 # once: prints an invite to give Bob
-$ cloak accept INVITE          # Bob, once; both see the same fingerprint to compare
-$ cloak send --to bob notes/   # from then on, no code needed
+$ cloak pair --name bob        # once: prints a code to give Bob
+$ cloak pair CODE --name alice # Bob, once; both see the same safety number to compare
+$ cloak send --to bob notes/   # from then on, no code needed; Bob runs cloak receive
+$ cloak message bob "hi"       # left in Bob's mailbox if he's offline
 ```
 
 ## Goals
@@ -38,13 +40,12 @@ $ cloak send --to bob notes/   # from then on, no code needed
   when a VPN is set up, so neither side, nor the relay, learns the other's address.
 - **Standard parts only:** no cryptography of our own (see below).
 
-Out of scope for the first version: groups, several devices per person, and
-sending to someone who's offline (planned for phase 2).
+Out of scope: groups, several devices per person.
 
 ## How it works
 
 1. **The code.** `cloak send` asks the relay for a short channel number (the `7`),
-   and picks two words from a 2,048-word list. The code is the number and the
+   and picks two words from the EFF short word list (1,295 words). The code is the number and the
    words. Only the number is ever sent to the relay.
 2. **Turning the code into a key.** Both sides run SPAKE2, a password-authenticated
    key exchange (the `spake2` crate from RustCrypto, the method magic-wormhole and
@@ -60,22 +61,45 @@ sending to someone who's offline (planned for phase 2).
    refuses, then the content in encrypted chunks, then a SHA-256 checksum of the
    whole file, which the receiver checks.
 
-**Paired contacts** (phase 2): `cloak invite` gives a long-term identity key and a
-one-time key. After pairing, transfers authenticate with those keys instead of a
-code (Noise `IK`), and each side shows a fingerprint the two people can compare
-once to rule out a man in the middle.
+**Paired contacts.** Each person has a long-term X25519 key. `cloak pair`
+swaps the two keys over a code session (so the key saved is whoever typed the
+code's), and both sides show a safety number, a hash of both keys, to compare
+once to rule out anyone in the middle. Later, the two meet on a relay channel
+derived from both keys, and a Noise `KK` handshake proves each side holds the
+private key the other saved; the lower key initiates.
+
+**Offline delivery.** When a contact isn't waiting, `cloak send --to` and
+`cloak message` leave an item in their mailbox on the relay:
+
+- One mailbox per direction, named by SHA-256 of the pair's X25519 shared
+  secret and both keys: only the two of them can find it, and the name says
+  nothing about who they are.
+- An item is a one-way Noise `K` handshake message from the sender's static
+  key to the recipient's, carrying a header (a random ID, the time, and what it
+  is), followed by encrypted chunks and a SHA-256 checksum, as in a live
+  transfer. It authenticates the sender, and only the recipient can read it.
+- The recipient deletes each item once it's saved, and remembers the IDs it
+  has seen (for 8 days), so a relay can't hand the same item over twice.
+- Items are up to 32 MiB (64 MiB per mailbox, 100 items), kept 7 days.
+- Trade-off: no forward secrecy. Someone who later gets the recipient's
+  private key and kept the ciphertext could read the item. A ratchet would fix
+  that at the cost of state on both sides; not worth it for occasional files
+  and notes.
 
 ## The relay
 
 A WebSocket service that pairs two connections by channel number and passes
-messages between them. Two implementations of one protocol: `cloak relay`
-(Rust, in `cloak-send`) and the hosted one, a Cloudflare Worker with one
-Durable Object per channel (Rust compiled to WebAssembly, `relay-worker/`). It stores nothing on disk, keeps
-no logs of content or file names, and forgets a channel when the transfer ends or
-after 10 minutes.
+messages between them, and keeps mailboxes. Two implementations of one
+protocol (documented in `crates/cloak-send/src/relay.rs`): `cloak relay`
+(Rust, in `cloak-send`, mailboxes in memory) and the hosted one, a Cloudflare
+Worker with one Durable Object per channel and per mailbox (Rust compiled to
+WebAssembly, `relay-worker/`, mailboxes in each object's SQLite). It keeps no
+logs of content or file names, forgets a channel when the transfer ends or
+after 10 minutes, and stores only encrypted mailbox items, for at most 7 days.
 
-- We host the default relay on Cloudflare Workers, at `relay.cloak-rs.com`;
-  the free plan covers a launch, and higher limits could later be a paid tier.
+- We host the default relay on Cloudflare Workers, at `relay.cloak-rs.com`,
+  on the free plan: past its daily limits it refuses connections until the
+  next day rather than costing anything.
 - Anyone can run their own: `cloak relay`, then `cloak send --relay host:port`.
 - Connections to the relay go through the VPN tunnel when one is set up, and
   directly otherwise, with a one-line note saying so.
@@ -91,21 +115,22 @@ after 10 minutes.
 
 ## Libraries
 
-All standard and widely used. Licenses to confirm before building:
+All standard and widely used:
 
 - `spake2` (RustCrypto): the code-to-key exchange.
 - `snow`: Noise protocol handshakes and encryption.
+- `x25519-dalek`: the shared secret that names a mailbox.
 - `sha2`: checksums.
-- Phase 2: `vodozemac` (Matrix's audited double ratchet) for messages to
-  offline contacts, and `age` for `cloak seal` file encryption.
+- Later: `age` for `cloak seal` file encryption.
 
 ## Plan
 
 1. **Phase 1 (built):** `cloak send`, `cloak receive` and `cloak chat` with codes,
    `cloak relay`, the hosted relay. Tests cover a full transfer, a wrong code, an interrupted transfer, and the
    relay seeing only ciphertext.
-2. **Phase 2:** pairing (`invite`/`accept`), `send --to`, offline delivery
-   through the relay, the library API in Rust and Python, and `cloak seal`/`open`.
+2. **Phase 2 (built, except seal):** pairing (`cloak pair`), `send --to`,
+   offline delivery through the relay (`cloak message`), the library API in
+   Rust and Python. Still to do: `cloak seal`/`open`.
 3. **Phase 3:** `cloak share PORT`, a live tunnel to a local service.
 
 ## Decided
