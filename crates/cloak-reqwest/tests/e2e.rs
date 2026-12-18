@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use cloak_reqwest::Client;
 use cloak_reqwest::strategy::{RoundRobin, Sequential};
-use common::fake::{BIG, SERVER_IP, fake_server, fake_server_psk};
+use common::fake::{BIG, SERVER_IP, fake_entry, fake_server, fake_server_psk};
 
 fn url(path: &str) -> String {
     format!("http://{SERVER_IP}{path}")
@@ -318,4 +318,63 @@ async fn country_filter_keeps_only_matching_exits() {
         e.contains("no endpoint exits in JP; available: CH, GB"),
         "{e}"
     );
+}
+
+#[tokio::test]
+async fn multihop_enters_through_another_provider() {
+    let (mut entry, forwarded) = fake_entry("entry").await;
+    entry.provider = "first".into();
+    let mut exit = fake_server("exit").await;
+    exit.provider = "second".into();
+
+    let client = Client::builder()
+        .provider(vec![entry, exit])
+        .entry("first", None::<&str>)
+        .build()
+        .await
+        .unwrap();
+    let names: Vec<_> = client.endpoints().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["exit"],
+        "the entry provider's servers are not exits"
+    );
+
+    let body = client.get(url("/")).send().await.unwrap().text().await;
+    assert_eq!(body.unwrap(), "exit");
+    assert!(forwarded.load(std::sync::atomic::Ordering::Relaxed) > 0);
+
+    // Full-size packets fit inside the entry tunnel.
+    let body = client.get(url("/big")).send().await.unwrap().bytes().await;
+    let body = body.unwrap();
+    assert_eq!(body.len(), BIG);
+    assert!(body.iter().all(|&b| b == b'x'));
+}
+
+#[tokio::test]
+async fn multihop_entry_must_be_configured() {
+    let mut entry = fake_server("entry").await;
+    entry.provider = "first".into();
+    entry.country = Some("CH".into());
+    let exit = fake_server("exit").await;
+    let build = |provider: &'static str, country: &'static str| {
+        let endpoints = vec![entry.clone(), exit.clone()];
+        async move {
+            Client::builder()
+                .provider(endpoints)
+                .entry(provider, [country])
+                .build_connector()
+                .await
+                .err()
+                .map(|e| e.to_string())
+        }
+    };
+    let e = build("other", "").await.unwrap();
+    assert!(e.contains("entry provider other is not configured"), "{e}");
+    let e = build("first", "se").await.unwrap();
+    assert!(
+        e.contains("no first entry server in SE; available: CH"),
+        "{e}"
+    );
+    assert_eq!(build("first", "ch").await, None);
 }

@@ -466,6 +466,19 @@ pub struct VpnArgs {
     )]
     pub provider: Vec<String>,
 
+    /// Multihop across providers: reach every exit through a tunnel to this
+    /// provider, e.g. "ivpn", or "ivpn:ch,se" to enter in those countries.
+    /// It sees your address, the exit sees your destinations, neither sees
+    /// both. Its credentials must be set too; its servers then serve only as
+    /// entries.
+    #[arg(
+        long,
+        env = "CLOAK_ENTRY",
+        value_name = "PROVIDER[:COUNTRY]",
+        help_heading = "VPN"
+    )]
+    pub entry: Option<String>,
+
     /// Provider weights for --strategy provider-weighted, e.g. "ivpn=2,proton=1".
     /// Unlisted providers weigh 1; 0 excludes one.
     #[arg(long, value_delimiter = ',', help_heading = "VPN")]
@@ -766,9 +779,17 @@ impl VpnArgs {
                  for every provider's options"
                 .into());
         }
-        Ok(builder
+        let mut builder = builder
             .countries(&args.country)
-            .only_providers(&args.provider))
+            .only_providers(&args.provider);
+        if let Some(entry) = &args.entry {
+            let (provider, countries) = entry.split_once(':').unwrap_or((entry, ""));
+            if provider.trim().is_empty() {
+                return Err("--entry needs a provider name, e.g. ivpn or ivpn:ch".into());
+            }
+            builder = builder.entry(provider, countries.split(','));
+        }
+        Ok(builder)
     }
 }
 
@@ -864,6 +885,16 @@ mod tests {
         assert!(
             parse(&["--nordvpn-token", "t"]).builder().is_ok(),
             "a token alone configures NordVPN"
+        );
+        let err = parse(&["--nordvpn-token", "t", "--entry", ":ch"])
+            .builder()
+            .err()
+            .unwrap();
+        assert!(err.contains("--entry needs a provider"), "{err}");
+        assert!(
+            parse(&["--nordvpn-token", "t", "--entry", "ivpn:ch"])
+                .builder()
+                .is_ok()
         );
     }
 }
