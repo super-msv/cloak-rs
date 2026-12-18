@@ -5,8 +5,8 @@ Status: built: codes, files, folders, streams, chat, relays
 (`cloak pair`; a channel from the two contacts' shared secret, Noise `KK`),
 offline delivery through mailboxes on the relay (Noise `K`), groups, linked
 devices, `cloak seal`/`open`, `cloak share`, Python bindings and the desktop
-app. Not yet: forward secrecy for mailbox items and groups, and mailbox
-names that change over time (see "What each party learns").
+app. Not yet: forward secrecy for mailbox items and groups (see "What each
+party learns").
 
 ## What it feels like
 
@@ -67,21 +67,52 @@ $ cloak message bob "hi"       # left in Bob's mailbox if he's offline
 swaps the two keys over a code session (so the key saved is whoever typed the
 code's), and both sides show a safety number, a hash of both keys, to compare
 once to rule out anyone in the middle. Later, the two meet on a relay channel
-derived from both keys, and a Noise `KK` handshake proves each side holds the
-private key the other saved; the lower key initiates.
+derived from their shared secret, new every UTC day (see below), and a
+Noise `KK` handshake proves each side holds the private key the other saved;
+the lower key initiates. Within 10 minutes of midnight each side also looks
+on the neighbouring day's channel, and a side waiting across midnight moves
+to the new day's.
+
+**Names from the shared secret.** The X25519 Diffie-Hellman output of two
+contacts' keys, with both keys, is the input of an HKDF-SHA256 (salt
+`cloak-send pair v1`); each name is its own expansion: `"cloak-send
+channel" ‖ day` for the channel, `"cloak-send mailbox" ‖ from ‖ to ‖ day`
+for a mailbox, `day` being Unix time / 86,400 as 8 bytes. The raw
+Diffie-Hellman output serves nothing else. Noise (`KK`, `K`) and age use
+the same X25519 key, each with its own Diffie-Hellman and key derivation.
 
 **Offline delivery.** When a contact isn't waiting, `cloak send --to` and
 `cloak message` leave an item in their mailbox on the relay:
 
-- One mailbox per direction, named by SHA-256 of the pair's X25519 shared
-  secret and both keys: only the two of them can find it, and the name says
-  nothing about who they are.
+- One mailbox per direction per UTC day, named from the pair's shared
+  secret (above): only the two of them can find it, and the name says
+  nothing about who they are. Senders leave items in today's (by their
+  clock). Readers check every day's from 7 days and 2 hours ago (the relay
+  keeps items 7 days) to 2 hours ahead (a fast clock), in a random order.
+  A day's mailbox that ended more than 2 hours ago, once emptied (nothing
+  left for later), is marked done in `seen.json` and not opened again.
+  Watchers watch today's and move to the next day's a random few minutes
+  after midnight.
 - An item is a one-way Noise `K` handshake message from the sender's static
-  key to the recipient's, carrying a header (a random ID, the time, and what it
-  is), followed by encrypted chunks and a SHA-256 checksum, as in a live
-  transfer. It authenticates the sender, and only the recipient can read it.
+  key to the recipient's, carrying a header (a random ID, the time, what it
+  is, and a number, below), followed by encrypted chunks and a SHA-256
+  checksum, as in a live transfer. It authenticates the sender, and only the
+  recipient can read it.
 - The recipient deletes each item once it's saved, and remembers the IDs it
   has seen (for 8 days), so a relay can't hand the same item over twice.
+- Numbering, so a relay can't drop items unnoticed: each device keeps a
+  random stream ID and a counter per recipient (and per group) in
+  `sent.json`; the header carries `stream` and `seq` (from 1; counted once
+  the item is in). The receiver keeps, per sender, scope and stream, the
+  highest number seen and the gaps below it (in `seen.json`); a number past
+  the next one counts the ones in between as missing until they arrive,
+  and `mailbox::missing` / `group::missing` report the count once (the CLI,
+  the chat and the desktop app say "some messages may be missing"). The
+  first number seen from a stream is taken as is (a new device, or a
+  stream unseen for over a year). Linked devices each have their own
+  stream. Not detected: the newest items held back with nothing after
+  them, and identities without a folder (library use with
+  `Identity::generate`), whose items aren't numbered.
 - Items are up to 32 MiB (64 MiB per mailbox, 100 items), kept 7 days.
 - Sharing a port (`share.rs`): after a `Share` offer, `Kind::Stream` frames
   carry `[stream id u32][op][data]`, ops Open (visitor only), Data, Eof
@@ -94,8 +125,11 @@ private key the other saved; the lower key initiates.
   remembers the relay item IDs it had (and skips downloading them again),
   so every device gets each item once, and the relay expires them.
 - Groups (`group.rs`), up to 50 members. Each membership change is a new
-  epoch with a random 32-byte secret; the group mailbox ID is
-  SHA-256("cloak-send group mailbox" ‖ group id ‖ secret). The state
+  epoch with a random 32-byte secret; the group mailbox ID is an
+  HKDF-SHA256 of the secret (salt `cloak-send group v1`), expanded with
+  "cloak-send group mailbox" ‖ group id ‖ day, so it changes every UTC day
+  like the others, and is read the same way (every day's the relay may
+  keep, for every epoch still read). The state
   (`{group, name, epoch, secret, members, sender}`) goes to every member as
   a `Group` item in the one-to-one mailboxes, with the sender's per-epoch
   keys: an XChaCha20-Poly1305 key and an Ed25519 verifying key. Each member
@@ -103,7 +137,8 @@ private key the other saved; the lower key initiates.
   ciphertext`, the AAD binding group id, epoch, item id (from frame 1),
   frame index and a last flag; the signature covers AAD, nonce and
   ciphertext, so members can't forge each other. The first frame is the
-  header (id, time, offer). Readers find the sender by which key opens
+  header (id, time, offer, and a number per sender device and group, as
+  above). Readers find the sender by which key opens
   frame 0; items are never deleted by members (each device remembers what
   it read), the relay expires them.
 - Group membership is introduced, not verified: members are listed with
@@ -132,7 +167,11 @@ private key the other saved; the lower key initiates.
   sends `{"new":true}` on it when an item there is complete. On Cloudflare it
   hibernates while idle, so `cloak receive --watch`, offline chat and
   `receive --from` cost nothing between arrivals (they recheck every
-  10 min anyway, and open the watch before collecting so nothing slips by).
+  7.5 to 12.5 min anyway, at random, and open the watch before collecting
+  so nothing slips by). `receive --watch` and the desktop app open
+  watchers and check mailboxes one at a time, in a random order, with a
+  random 0.2 to 1.5 s pause in between; when one watcher fires, only that
+  mailbox is checked.
 - Offline chat: `cloak chat NAME` connects at once if they're waiting
   (`meet_now`); otherwise each line typed is a mailbox message, their
   mailbox is watched, and `meet` runs meanwhile, so the chat goes
@@ -178,10 +217,17 @@ What the relay (and Cloudflare, which runs the hosted one) can see beyond
 that, in the open:
 
 - **Mailbox names.** Each direction between two contacts, and each group,
-  has a mailbox named by a hash only its members can compute. The name says
-  nothing about who they are, but it doesn't change: the relay can tell the
-  same mailbox is used again, when, and how much, and mailboxes collected at
-  the same moment are likely one person's.
+  has a mailbox named by a value only its members can compute, new every
+  UTC day (and the meeting channel likewise). The name says nothing about
+  who they are, and the relay can't link one day's to the next by the name.
+  Within a day it sees the same mailbox used again, when, and how much.
+  It can still link by timing and address: a reader checks yesterday's
+  mailbox along with today's for two hours after midnight (and longer if
+  something was left there), and the mailboxes one person opens come from
+  the same VPN exit within seconds of each other. Random order, pauses and
+  intervals make that harder, not impossible.
+- **Dropped items** are noticed (they're numbered), the newest ones held
+  back with nothing after them aren't.
 - **Sizes and timing** of every item and every chat message, to within a few
   bytes.
 - **Addresses:** VPN exit addresses when a VPN is set up, and yours when it
@@ -198,7 +244,8 @@ All standard and widely used:
 
 - `spake2` (RustCrypto): the code-to-key exchange.
 - `snow`: Noise protocol handshakes and encryption.
-- `x25519-dalek`: the shared secret that names a mailbox.
+- `x25519-dalek` and `hkdf`: the shared secret that names mailboxes and
+  channels.
 - `sha2`: checksums.
 - `age`: `cloak seal` file encryption.
 

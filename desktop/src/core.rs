@@ -262,7 +262,8 @@ impl Core {
     }
 
     pub fn set_me(&self, me: Identity) {
-        *self.me.lock().unwrap() = me;
+        // Kept in the settings folder, where it numbers what it leaves.
+        *self.me.lock().unwrap() = me.in_dir(&self.dir);
     }
 
     pub fn settings(&self) -> Settings {

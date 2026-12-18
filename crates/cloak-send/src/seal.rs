@@ -8,8 +8,9 @@
 //!   [`age_identity`] (for `age -d -i`).
 //! - With a passphrase: age's scrypt mode.
 //!
-//! The same key is used for live sessions (Noise) and sealing (age); the
-//! two derive their keys differently, with their own labels. Classic X25519
+//! The same key is used for sessions and mailboxes (Noise), naming
+//! mailboxes and channels (HKDF, see [`crate::contacts`]) and sealing
+//! (age); each derives its keys its own way, with its own labels. Classic X25519
 //! isn't safe against a future quantum computer, unlike age's newer
 //! post-quantum keys, which cloak keys can't be turned into.
 

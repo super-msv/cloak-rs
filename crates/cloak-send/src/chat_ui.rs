@@ -644,7 +644,7 @@ impl Ui {
                     }
                     self.prompt().map_err(io)?;
                 }
-                open = mailbox::changed(&mut watcher, mailbox::RECHECK) => {
+                open = mailbox::changed(&mut watcher, mailbox::recheck()) => {
                     if !open {
                         watcher = mailbox::Watcher::open(o.link, o.me, o.them).await.ok();
                     }
@@ -696,7 +696,7 @@ impl Ui {
                     }
                     self.prompt().map_err(io)?;
                 }
-                open = mailbox::changed(&mut watcher, mailbox::RECHECK) => {
+                open = mailbox::changed(&mut watcher, mailbox::recheck()) => {
                     if !open {
                         // A while passed, or the connection ended: members
                         // may have changed too.
@@ -734,6 +734,14 @@ impl Ui {
             let text = clean(&String::from_utf8_lossy(&item.content));
             self.message_at(Who::Member(item.from), &text, Some(item.header.at))?;
         }
+        if let Ok(groups) = crate::group::Groups::load(g.dir)
+            && let Some(group) = groups.get(&g.name)
+        {
+            let lost = crate::group::missing(g.dir, &group.id);
+            if lost > 0 {
+                self.status(&missing_text(lost), Paint::Bad)?;
+            }
+        }
         Ok(())
     }
 
@@ -761,6 +769,10 @@ impl Ui {
                 self.message_at(Who::Peer, &text, Some(item.header.at))?;
             }
         }
+        let lost = mailbox::missing(o.dir, &o.them.key);
+        if lost > 0 {
+            self.status(&missing_text(lost), Paint::Bad)?;
+        }
         Ok(())
     }
 
@@ -770,6 +782,11 @@ impl Ui {
         }
         Err(SHOWN.to_string())
     }
+}
+
+/// Says that `n` items never arrived (see [`mailbox::missing`]).
+pub fn missing_text(n: u64) -> String {
+    format!("some messages may be missing ({n} didn't arrive: the relay may have dropped them)")
 }
 
 /// A group change, as a line.

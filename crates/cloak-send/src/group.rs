@@ -6,8 +6,9 @@
 //!   them yourself. An invite to a new group is taken only from one of
 //!   your contacts; changes only from a current member.
 //! - **Epochs.** Every change of members starts a new epoch, with a new
-//!   group secret (which names the group's mailbox) and new keys, so
-//!   whoever was removed can't read on. The state goes to each member over
+//!   group secret (which names the group's mailbox, a new name every day)
+//!   and new keys, so whoever was removed can't read on. The state goes to
+//!   each member over
 //!   the one-to-one mailboxes ([`Content::Group`]), and each member then
 //!   sends every other its own **sender key** for the epoch the same way.
 //! - **Items** in the group mailbox are frames, each encrypted with the
@@ -24,11 +25,12 @@ use std::path::{Path, PathBuf};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 use crate::Link;
-use crate::contacts::{Contact, Contacts, Identity, PublicKey, hex_key};
+use crate::contacts::{Contact, Contacts, Identity, PublicKey, derive, epoch, hex_key};
 use crate::mailbox::{self, Content, Header, RawBox, Seen, hex, now};
 use crate::relay;
 use crate::transfer::{Offer, What};
@@ -138,12 +140,16 @@ impl Group {
         &self.current().members
     }
 
-    fn mailbox(&self, epoch: &Epoch) -> String {
-        hex(&Sha256::new()
-            .chain_update(b"cloak-send group mailbox")
-            .chain_update(self.id.as_bytes())
-            .chain_update(epoch.secret)
-            .finalize())
+    /// The mailbox of `epoch` on day `day` (see [`mailbox::EPOCH`]): from
+    /// the epoch's secret, so only its members can find it, and new every
+    /// day.
+    fn mailbox(&self, epoch: &Epoch, day: u64) -> String {
+        let kdf = Hkdf::<Sha256>::new(Some(b"cloak-send group v1"), &epoch.secret);
+        hex(&derive(
+            &kdf,
+            b"cloak-send group mailbox",
+            &[self.id.as_bytes(), &day.to_be_bytes()],
+        ))
     }
 
     /// The mailboxes worth reading: the current one, and older ones that
@@ -155,10 +161,21 @@ impl Group {
             .filter(move |e| e.ended.is_none_or(|t| t > limit))
     }
 
-    /// The current mailbox's ID (to watch it).
+    /// The current mailbox's ID, today's (to watch it).
     pub fn mailbox_id(&self) -> String {
-        self.mailbox(self.current())
+        self.mailbox(self.current(), epoch(now()))
     }
+
+    /// The numbering scope of its items (see [`mailbox::Header::seq`]).
+    fn scope(&self) -> String {
+        format!("g:{}", self.id)
+    }
+}
+
+/// How many items in the group with this ID you know didn't arrive since
+/// you last asked (see [`mailbox::missing`]).
+pub fn missing(dir: &Path, group_id: &str) -> u64 {
+    Seen::load(dir).take_missing(&format!("g:{group_id}"))
 }
 
 /// The groups list, kept in `groups.json`.
@@ -863,9 +880,12 @@ pub async fn post_reply_as(
             mailbox::CONTENT_MAX / 1_000_000
         ));
     }
+    let scope = group.scope();
+    let (stream, seq) = mailbox::next_number(Some(dir), &scope).unwrap_or_default();
+    let at = now();
     let header = Header {
         id,
-        at: now(),
+        at,
         offer: Offer {
             what,
             name: name.to_string(),
@@ -873,12 +893,17 @@ pub async fn post_reply_as(
             resume: false,
             reply_to: reply_to.map(str::to_string),
         },
+        seq,
+        stream,
         pad: String::new(),
     };
     let frames = seal(group, &header, content);
-    let mut b = RawBox::open(link, &group.mailbox(group.current())).await?;
+    let mut b = RawBox::open(link, &group.mailbox(group.current(), epoch(at))).await?;
     let item = b.put(&frames).await?;
     b.close().await;
+    if seq > 0 {
+        mailbox::numbered(Some(dir), &scope, seq);
+    }
     // Yours: not shown back to you here.
     let mut seen = Seen::load(dir);
     seen.add(&format!("group:{item}"))?;
@@ -900,7 +925,9 @@ pub struct Posted {
 
 /// Collects what's new in your groups (or the one named), oldest first;
 /// with `messages_only`, files stay for later. Nothing is deleted: each
-/// device remembers what it has had.
+/// device remembers what it has had. Every day's mailbox the relay may
+/// still keep is read (in a random order), except those done with;
+/// afterwards, [`missing`] tells whether some items never came.
 pub async fn collect(
     link: &Link,
     dir: &Path,
@@ -912,56 +939,113 @@ pub async fn collect(
     let contacts = Contacts::load(dir).map_err(|e| e.to_string())?;
     let mut seen = Seen::load(dir);
     let mut out = Vec::new();
+    let t = now();
     for g in &groups.list {
         if only.is_some_and(|n| groups.get(n).map(|x| &x.id) != Some(&g.id)) {
             continue;
         }
-        for e in g.readable() {
-            let mut b = RawBox::open(link, &g.mailbox(e)).await?;
-            for item in b.list().await? {
-                let mark = format!("group:{item}");
-                if seen.has(&mark) {
-                    continue;
+        let mut boxes: Vec<(&Epoch, u64, String)> = g
+            .readable()
+            .flat_map(|e| mailbox::days(t).map(move |day| (e, day)))
+            .map(|(e, day)| (e, day, g.mailbox(e, day)))
+            .filter(|(_, _, id)| !seen.has(&format!("done:{id}")))
+            .collect();
+        mailbox::shuffle(&mut boxes);
+        for (e, day, id) in boxes {
+            let read = collect_box(
+                link,
+                g,
+                e,
+                &id,
+                me,
+                &contacts,
+                &mut seen,
+                messages_only,
+                &mut out,
+            );
+            match read.await {
+                Ok(true) if mailbox::closed(day, t) => seen.add(&format!("done:{id}"))?,
+                Ok(_) => {}
+                // What was collected is marked as had: keep it.
+                Err(err) if !out.is_empty() => {
+                    tracing::warn!("collecting from {}: {err}", g.name);
+                    out.sort_by_key(|p| p.header.at);
+                    return Ok(out);
                 }
-                let frames = b.get(&item).await?;
-                match open(g, e, &frames) {
-                    Ok(Some((_, header, _)))
-                        if messages_only
-                            && !matches!(header.offer.what, What::Message | What::Reaction) => {}
-                    Ok(Some((key, header, content))) => {
-                        seen.add(&mark)?;
-                        let stale = header.at + relay::KEEP.as_secs() + 86_400 < now();
-                        if seen.has(&header.id) || stale {
-                            continue;
-                        }
-                        seen.add(&header.id)?;
-                        let from = e
-                            .members
-                            .iter()
-                            .find(|m| m.key == key)
-                            .map(|m| describe(m, &contacts, me))
-                            .unwrap_or_else(|| "a former member".into());
-                        out.push(Posted {
-                            group: g.name.clone(),
-                            group_id: g.id.clone(),
-                            from,
-                            from_key: key,
-                            header,
-                            content,
-                        });
-                    }
-                    // Their key hasn't arrived yet: later.
-                    Ok(None) => {}
-                    Err(err) => {
-                        tracing::warn!("{} in {}: {err}", item, g.name);
-                        seen.add(&mark)?;
-                    }
-                }
+                Err(err) => return Err(err),
             }
-            b.close().await;
         }
     }
+    out.sort_by_key(|p| p.header.at);
     Ok(out)
+}
+
+/// Collects from one of a group's mailboxes into `out`. Whether everything
+/// in it was dealt with (none left for later, or unreadable yet).
+#[allow(clippy::too_many_arguments)]
+async fn collect_box(
+    link: &Link,
+    g: &Group,
+    e: &Epoch,
+    id: &str,
+    me: &Identity,
+    contacts: &Contacts,
+    seen: &mut Seen,
+    messages_only: bool,
+    out: &mut Vec<Posted>,
+) -> Result<bool, String> {
+    let mut b = RawBox::open(link, id).await?;
+    let mut all = true;
+    for item in b.list().await? {
+        let mark = format!("group:{item}");
+        if seen.has(&mark) {
+            continue;
+        }
+        let frames = b.get(&item).await?;
+        match open(g, e, &frames) {
+            Ok(Some((key, header, _)))
+                if messages_only
+                    && !matches!(header.offer.what, What::Message | What::Reaction) =>
+            {
+                seen.note(&g.scope(), &key, &header);
+                all = false;
+            }
+            Ok(Some((key, header, content))) => {
+                seen.add(&mark)?;
+                let stale = header.at + relay::KEEP.as_secs() + 86_400 < now();
+                if stale {
+                    continue;
+                }
+                seen.note(&g.scope(), &key, &header);
+                if seen.has(&header.id) {
+                    continue;
+                }
+                seen.add(&header.id)?;
+                let from = e
+                    .members
+                    .iter()
+                    .find(|m| m.key == key)
+                    .map(|m| describe(m, contacts, me))
+                    .unwrap_or_else(|| "a former member".into());
+                out.push(Posted {
+                    group: g.name.clone(),
+                    group_id: g.id.clone(),
+                    from,
+                    from_key: key,
+                    header,
+                    content,
+                });
+            }
+            // Their key hasn't arrived yet: later.
+            Ok(None) => all = false,
+            Err(err) => {
+                tracing::warn!("{} in {}: {err}", item, g.name);
+                seen.add(&mark)?;
+            }
+        }
+    }
+    b.close().await;
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -996,8 +1080,22 @@ mod tests {
                 resume: false,
                 reply_to: None,
             },
+            seq: 0,
+            stream: String::new(),
             pad: String::new(),
         }
+    }
+
+    #[test]
+    fn mailboxes_change_every_day() {
+        let a = Identity::generate();
+        let g = group(&[&a]);
+        let e = g.current();
+        assert_ne!(g.mailbox(e, 100), g.mailbox(e, 101));
+        assert_eq!(g.mailbox_id(), g.mailbox(e, epoch(now())));
+        // Another epoch (a new secret): another mailbox.
+        let other = Epoch::new(2, rand::random(), e.members.clone());
+        assert_ne!(g.mailbox(e, 100), g.mailbox(&other, 100));
     }
 
     #[test]

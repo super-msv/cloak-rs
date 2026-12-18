@@ -300,7 +300,13 @@ fn secret_files(dir: &Path) -> Vec<PathBuf> {
             files.extend(list(&e.path(), "conf"));
         }
     }
-    for name in ["identity.json", "contacts.json", "groups.json", "seen.json"] {
+    for name in [
+        "identity.json",
+        "contacts.json",
+        "groups.json",
+        "seen.json",
+        "sent.json",
+    ] {
         let p = dir.join("send").join(name);
         if p.is_file() {
             files.push(p);

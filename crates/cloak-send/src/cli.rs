@@ -393,7 +393,7 @@ async fn run(command: Command) -> Result<(), String> {
                         return receive_offer(session, offer, output, yes, port).await;
                     }
                     // Left in the mailbox (they found nobody waiting).
-                    open = mailbox::changed(&mut watcher, mailbox::RECHECK) => {
+                    open = mailbox::changed(&mut watcher, mailbox::recheck()) => {
                         if !open {
                             watcher = mailbox::Watcher::open(&link, &me, &them).await.ok();
                         }
@@ -1404,6 +1404,14 @@ async fn collect(
             _ => {}
         }
     }
+    let lost = mailbox::missing(&store()?, &them.key);
+    if lost > 0 {
+        eprintln!(
+            "From {}: {}.",
+            them.name,
+            crate::chat_ui::missing_text(lost)
+        );
+    }
     if messages_only && left > 0 {
         eprintln!(
             "{} also left you {left} file(s): `cloak receive --from {}`.",
@@ -1472,6 +1480,17 @@ async fn collect_groups(
         };
         std::fs::write(&path, &p.content).map_err(|e| format!("{}: {e}", path.display()))?;
         eprintln!("Saved {} from {} in @{}.", path.display(), p.from, p.group);
+    }
+    let dir = store()?;
+    let groups = crate::group::Groups::load(&dir)?;
+    for g in &groups.list {
+        if only.is_some_and(|n| groups.get(n).map(|x| &x.id) != Some(&g.id)) {
+            continue;
+        }
+        let lost = crate::group::missing(&dir, &g.id);
+        if lost > 0 {
+            eprintln!("In @{}: {}.", g.name, crate::chat_ui::missing_text(lost));
+        }
     }
     Ok(posts.len())
 }
@@ -1659,8 +1678,14 @@ async fn receive_watch(
     );
     let mut asked = HashSet::new();
     let mut unreachable = false;
-    // By what they watch: a contact's key, or a group mailbox.
+    // By what they watch: `contact:KEY` or `group:ID`.
     let mut watchers: HashMap<String, mailbox::Watcher> = HashMap::new();
+    // What to check: everything (None), or what the relay said changed.
+    let mut due: Option<HashSet<String>> = None;
+    enum Watched<'a> {
+        Contact(&'a Contact),
+        Group(&'a crate::group::Group),
+    }
     loop {
         let mut failed = false;
         let report = |e: String, failed: &mut bool| {
@@ -1675,63 +1700,90 @@ async fn receive_watch(
         } else {
             Vec::new()
         };
-        let mut wanted: Vec<String> = Vec::new();
+        // In a random order, with pauses: not every mailbox at once.
+        let mut all: Vec<(String, Watched)> = people
+            .iter()
+            .map(|c| {
+                (
+                    format!("contact:{}", mailbox::hex(&c.key)),
+                    Watched::Contact(c),
+                )
+            })
+            .chain(
+                groups
+                    .iter()
+                    .map(|g| (format!("group:{}", g.id), Watched::Group(g))),
+            )
+            .collect();
+        mailbox::shuffle(&mut all);
+        let mut paused = true;
         // Opened before collecting: nothing left meanwhile is missed.
-        for them in &people {
-            let key = format!("contact:{}", mailbox::hex(&them.key));
-            wanted.push(key.clone());
-            if watchers.get(&key).is_some_and(|w| w.is_open()) {
+        for (key, what) in &all {
+            if watchers.get(key).is_some_and(|w| w.is_open()) {
                 continue;
             }
-            match mailbox::Watcher::open(&link, &me, them).await {
-                Ok(w) => {
-                    watchers.insert(key, w);
-                }
-                Err(e) => report(e, &mut failed),
+            if !std::mem::take(&mut paused) {
+                mailbox::gap().await;
             }
-        }
-        for g in &groups {
-            let id = g.mailbox_id();
-            let key = format!("group:{id}");
-            wanted.push(key.clone());
-            if watchers.get(&key).is_some_and(|w| w.is_open()) {
-                continue;
-            }
-            match mailbox::Watcher::open_id(&link, &id).await {
-                Ok(w) => {
-                    watchers.insert(key, w);
-                }
-                Err(e) => report(e, &mut failed),
-            }
-        }
-        watchers.retain(|k, _| wanted.contains(k));
-        for them in &people {
-            let mut how = Collect {
-                output: output.as_deref(),
-                yes,
-                messages_only: false,
-                watching: Some((&mut asked, notify)),
+            let opened = match what {
+                Watched::Contact(them) => mailbox::Watcher::open(&link, &me, them).await,
+                Watched::Group(g) => mailbox::Watcher::open_id(&link, &g.mailbox_id()).await,
             };
-            if let Err(e) = collect(&link, &me, them, &mut how).await {
+            match opened {
+                Ok(w) => {
+                    watchers.insert(key.clone(), w);
+                }
+                Err(e) => report(e, &mut failed),
+            }
+            if let Some(due) = due.as_mut() {
+                due.insert(key.clone());
+            }
+        }
+        watchers.retain(|k, _| all.iter().any(|(key, _)| key == k));
+        for (key, what) in &all {
+            if due.as_ref().is_some_and(|d| !d.contains(key)) {
+                continue;
+            }
+            if !std::mem::take(&mut paused) {
+                mailbox::gap().await;
+            }
+            let got = match what {
+                Watched::Contact(them) => {
+                    let mut how = Collect {
+                        output: output.as_deref(),
+                        yes,
+                        messages_only: false,
+                        watching: Some((&mut asked, notify)),
+                    };
+                    collect(&link, &me, them, &mut how).await
+                }
+                Watched::Group(g) => {
+                    let out = output.as_deref();
+                    collect_groups(&link, &me, Some(&g.name), out, yes, notify).await
+                }
+            };
+            if let Err(e) = got {
                 report(e, &mut failed);
             }
         }
-        if fixed.is_none()
-            && let Err(e) = collect_groups(&link, &me, None, output.as_deref(), yes, notify).await
-        {
-            report(e, &mut failed);
-        }
         unreachable = failed;
-        // Until the relay says something arrived for any of them.
+        // Until the relay says something arrived for one of them (then
+        // that one), or a while passes (then all).
+        due = None;
+        if failed || watchers.is_empty() {
+            let secs = rand::random_range(20..40);
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            continue;
+        }
         let open: Vec<_> = watchers
-            .values_mut()
-            .map(|w| Box::pin(w.changed(mailbox::RECHECK)))
+            .iter_mut()
+            .map(|(key, w)| {
+                Box::pin(async move { (key.clone(), w.changed(2 * mailbox::RECHECK).await) })
+            })
             .collect();
-        if failed || open.is_empty() {
-            drop(open);
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        } else {
-            futures_util::future::select_all(open).await;
+        let woke = tokio::time::timeout(mailbox::recheck(), futures_util::future::select_all(open));
+        if let Ok(((key, _), _, _)) = woke.await {
+            due = Some(HashSet::from([key]));
         }
     }
 }
