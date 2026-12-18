@@ -40,6 +40,34 @@ pub struct Runtime {
     pub removed_lists: Vec<String>,
     pub allow: Vec<String>,
     pub deny: Vec<String>,
+    /// Rules added here (the desktop app), tried before the config's.
+    pub rules: Vec<cloak_policy::RuleConfig>,
+    /// Settings that take effect at the next start.
+    pub advanced: Advanced,
+}
+
+/// Network settings changed at runtime; they apply when the VPN starts.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Advanced {
+    pub kill_switch: Option<bool>,
+    pub block_ipv6: Option<bool>,
+    pub udp: Option<crate::config::Udp>,
+}
+
+impl Advanced {
+    /// Puts these over the config file's.
+    pub fn apply(&self, config: &mut Config) {
+        if let Some(v) = self.kill_switch {
+            config.kill_switch = v;
+        }
+        if let Some(v) = self.block_ipv6 {
+            config.block_ipv6 = v;
+        }
+        if let Some(v) = self.udp {
+            config.udp = v;
+        }
+    }
 }
 
 impl Runtime {
@@ -145,12 +173,26 @@ struct Counters {
 }
 
 fn compile(config: &Config, runtime: &Runtime) -> Result<Policy, String> {
-    let rules: Vec<Rule> = config
+    let names = config.profile_names();
+    for r in &runtime.rules {
+        if r.route != DIRECT && r.route != BLOCK && !names.contains(&r.route) {
+            return Err(format!("no profile named `{}`", r.route));
+        }
+    }
+    let mut rules: Vec<Rule> = runtime
         .rules
         .iter()
         .enumerate()
-        .map(|(i, r)| Rule::compile(i, r))
+        .map(|(i, r)| {
+            let mut r = r.clone();
+            r.name.get_or_insert_with(|| format!("your rule {}", i + 1));
+            Rule::compile(i, &r)
+        })
         .collect::<Result<_, _>>()?;
+    let n = rules.len();
+    for (i, r) in config.rules.iter().enumerate() {
+        rules.push(Rule::compile(n + i, r)?);
+    }
     let default = Route::parse(runtime.route.as_deref().unwrap_or(&config.default));
     Ok(Policy {
         needs_owner: rules.iter().any(Rule::needs_owner),
@@ -182,6 +224,8 @@ impl Daemon {
         bypass: Option<cloak_reqwest::Bypass>,
     ) -> Result<Arc<Daemon>, String> {
         let runtime = Runtime::load(&config);
+        let mut config = config;
+        runtime.advanced.apply(&mut config);
         let policy = compile(&config, &runtime)?;
         cloak_policy::blocklist::resolve(&block_lists(&config, &runtime))?;
         let direct_dns = crate::config::parse_servers(&crate::system::direct_dns_servers(&config))?;
@@ -231,7 +275,7 @@ impl Daemon {
         let config = self.config();
         let runtime = self.runtime.lock().unwrap().clone();
         let policy = self.policy.read().unwrap().clone();
-        let mut used = config.used_profiles();
+        let mut used = config.used_profiles_with(&runtime.rules);
         if let Route::Profile(p) = &policy.default
             && !used.contains(p)
         {
@@ -910,7 +954,13 @@ impl Daemon {
             }
             Request::Reload => {
                 let path = crate::config_path();
-                let config = Config::load(&path)?;
+                let mut config = Config::load(&path)?;
+                self.runtime
+                    .lock()
+                    .unwrap()
+                    .advanced
+                    .clone()
+                    .apply(&mut config);
                 let old = self.config();
                 if config.network.interface != old.network.interface
                     || config.network.subnet != old.network.subnet
@@ -927,6 +977,33 @@ impl Daemon {
                 let report = self.connect_profiles(None).await?;
                 let blocking = self.load_blocklists(true).await;
                 Response::ok(format!("reloaded\n{}\n{blocking}", report.join("\n")))
+            }
+            Request::Rules { rules } => {
+                let old = {
+                    let mut rt = self.runtime.lock().unwrap();
+                    std::mem::replace(&mut rt.rules, rules)
+                };
+                if let Err(e) = self.recompile() {
+                    self.runtime.lock().unwrap().rules = old;
+                    return Err(e);
+                }
+                self.save_runtime()?;
+                // A rule may send things to a profile not connected yet.
+                let report = self.connect_profiles(None).await?;
+                Response::ok(format!("rules saved\n{}", report.join("\n")))
+            }
+            Request::Advanced {
+                kill_switch,
+                block_ipv6,
+                udp,
+            } => {
+                self.runtime.lock().unwrap().advanced = Advanced {
+                    kill_switch,
+                    block_ipv6,
+                    udp,
+                };
+                self.save_runtime()?;
+                Response::ok("saved: these apply when the VPN next starts")
             }
             Request::Shutdown => {
                 self.shutdown.notify_one();
@@ -953,7 +1030,8 @@ impl Daemon {
                 config.profile_names().join(", ")
             )),
             None => {
-                let mut used = config.used_profiles();
+                let rules = self.runtime.lock().unwrap().rules.clone();
+                let mut used = config.used_profiles_with(&rules);
                 if let Route::Profile(p) = &self.policy.read().unwrap().default
                     && !used.contains(p)
                 {
@@ -1029,6 +1107,24 @@ impl Daemon {
             "counters": counters,
             "kill_switch": config.kill_switch,
             "interface": config.network.interface,
+            // For settings screens: what's changed here, and what the
+            // config file says (which only root can edit).
+            "allow": runtime.allow,
+            "deny": runtime.deny,
+            "config_allow": config.block.allow,
+            "config_deny": config.block.deny,
+            "rules": runtime.rules,
+            "config_rules": config.rules,
+            "added_lists": runtime.added_lists,
+            "removed_lists": runtime.removed_lists,
+            "config_lists": config.block.lists,
+            "presets": cloak_policy::blocklist::PRESETS.iter()
+                .map(|p| serde_json::json!({"name": p.name, "description": p.description}))
+                .collect::<Vec<_>>(),
+            "profile_names": config.profile_names(),
+            "block_ipv6": config.block_ipv6,
+            "udp": config.udp,
+            "advanced": runtime.advanced,
         });
         let mut text = format!(
             "cloak-vpn up for {}; unmatched connections go to: {}{}\n",
@@ -1182,5 +1278,66 @@ impl Handler for Net {
             }
             None => DnsVerdict::Answer,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first_match(p: &Policy, host: &str) -> String {
+        let s = Subject {
+            host: Some(host.into()),
+            ip: None,
+            port: 443,
+            owner: None,
+        };
+        p.rules
+            .iter()
+            .find(|r| r.matches(&s))
+            .map(|r| r.label.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn rules_from_the_app_come_first_and_are_checked() {
+        let config = Config::parse(
+            "[[rule]]\nname = \"from the file\"\nhosts = [\"example.com\"]\nroute = \"direct\"\n",
+        )
+        .unwrap();
+        let mut rt = Runtime {
+            rules: vec![cloak_policy::RuleConfig {
+                hosts: vec!["example.com".into()],
+                route: "block".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let p = compile(&config, &rt).unwrap();
+        assert_eq!(first_match(&p, "www.example.com"), "your rule 1");
+        assert_eq!(p.rules.len(), 2);
+        rt.rules[0].route = "nowhere".into();
+        assert!(compile(&config, &rt).is_err());
+    }
+
+    #[test]
+    fn advanced_settings_go_over_the_file() {
+        let mut config = Config::parse("kill_switch = true\n").unwrap();
+        let a = Advanced {
+            kill_switch: Some(false),
+            block_ipv6: None,
+            udp: Some(crate::config::Udp::Direct),
+        };
+        a.apply(&mut config);
+        assert!(!config.kill_switch);
+        assert!(config.block_ipv6);
+        assert_eq!(config.udp, crate::config::Udp::Direct);
+        let json = serde_json::to_string(&Runtime {
+            advanced: a.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let back: Runtime = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.advanced, a);
     }
 }

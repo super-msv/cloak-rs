@@ -959,3 +959,48 @@ mark { background: rgba(var(--acid), 0.22); color: var(--ink); border-radius: 3p
   .ctl-row { flex-wrap: wrap; }
   .providers { grid-template-columns: repeat(2, 1fr); }
 }
+
+/* ------------------------------------------------------------------ VPN settings */
+.vtabs { display: flex; margin-bottom: -2px; }
+.vtab { display: flex; flex-direction: column; gap: 22px; max-width: 760px; width: 100%; }
+.vset h3 { margin: 0 0 4px; font: 600 15px/1.3 var(--display); }
+.vset > .help { margin: 0 0 10px; max-width: 70ch; }
+.vset .section-head h3 { margin: 0; }
+.vset .panel { padding: 2px 16px; }
+.vset .switch .txt b { display: flex; align-items: center; gap: 8px; }
+.tag { font-size: 11px; font-weight: 500; color: var(--mute); padding: 2px 8px; border-radius: 10px; border: 1px solid var(--line); white-space: nowrap; }
+.mono { font-family: var(--mono); font-size: 12.5px; font-weight: 500; }
+.addline { display: flex; gap: 8px; margin-bottom: 10px; }
+.addline .input { flex: 1; }
+.hostlist { padding: 4px 6px !important; }
+.hostlist .li { padding: 6px 8px; }
+.hostlist .li.empty { color: var(--mute); font-size: 13px; }
+.rules { display: flex; flex-direction: column; gap: 6px; }
+.rule {
+  display: grid; grid-template-columns: 26px 1fr auto auto; gap: 12px; align-items: center;
+  padding: 10px 10px 10px 12px; border-radius: 13px; border: 1px solid var(--line); background: var(--s1); box-shadow: var(--hi);
+  animation: rise 300ms var(--ease) both;
+}
+.rule.theirs { background: transparent; box-shadow: none; border-style: dashed; }
+.rule-n { font: 600 12px/1 var(--mono); color: var(--mute); text-align: center; }
+.rule-what { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rule-what b { font-weight: 550; font-size: 13.5px; }
+.rule-what .mono { color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rule-tools { display: flex; gap: 0; }
+.rule-tools .icon-btn { width: 30px; height: 30px; }
+.rule-tools .icon-btn svg { width: 16px; height: 16px; }
+.rule-tools .icon-btn[disabled] { opacity: 0.3; pointer-events: none; }
+.route-chip { font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 9px; white-space: nowrap; }
+.route-chip.vpn { color: rgb(var(--teal)); background: rgba(var(--teal), 0.12); }
+.route-chip.direct { color: rgb(var(--acid)); background: rgba(var(--acid), 0.12); }
+.route-chip.block { color: rgb(var(--rose)); background: rgba(var(--rose), 0.12); }
+.rules-empty { padding: 18px; text-align: center; color: var(--mute); font-size: 13px; border: 1px dashed var(--line); border-radius: 13px; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.pending {
+  display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 13px;
+  background: rgba(var(--acid), 0.08); border: 1px solid rgba(var(--acid), 0.3); font-size: 13px; color: var(--ink);
+  animation: rise 300ms var(--ease);
+}
+.pending svg { color: rgb(var(--acid)); width: 17px; height: 17px; }
+.pending span { flex: 1; }
+.linkish.quiet { color: var(--mute); font-size: 12.5px; margin-top: 6px; }

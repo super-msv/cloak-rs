@@ -60,6 +60,9 @@ const PATHS = {
   trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>',
   ban: '<circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  up: '<path d="m6 15 6-6 6 6"/>',
+  down: '<path d="m6 9 6 6 6-6"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>',
 };
 
 function icon(name, cls) {
@@ -1789,12 +1792,25 @@ function drawVpn() {
   }
   const body = h("div", { class: "vpn-body" });
   if (!info) body.append(h("div", { class: "vpn-hero" }, h("p", { class: "lede", text: "The VPN can't be reached from here." })));
-  else if (state === "on") body.append(vpnControls(info), vpnTraffic());
+  else if (state === "on") {
+    const tab = S.vpn.tab || "overview";
+    body.append(h("div", { class: "vtabs" }, segmented(VPN_TABS, tab, (v) => { S.vpn.tab = v; drawVpn(); })));
+    const st = info.status || {};
+    if (tab === "overview") body.append(vpnControls(info), vpnTraffic());
+    else if (tab === "hosts") body.append(hostsTab(st));
+    else if (tab === "lists") body.append(listsTab(st));
+    else if (tab === "rules") body.append(rulesTab(st));
+    else body.append(advancedTab(st, info));
+  }
   else if (state === "locked") body.append(vpnLocked(info));
   else body.append(vpnOff(info));
   if (info && state !== "on") body.append(vpnProviders(info));
+  const was = view.querySelector(".vpn-body");
+  const top = was && was.dataset.tab === (S.vpn.tab || "overview") ? was.scrollTop : 0;
+  body.dataset.tab = S.vpn.tab || "overview";
   view.replaceChildren(head, body);
-  if (state === "on") renderEvents(true);
+  body.scrollTop = top;
+  if (state === "on" && (S.vpn.tab || "overview") === "overview") renderEvents(true);
 }
 
 function vpnSub(info) {
@@ -1825,6 +1841,10 @@ function vpnOff(info) {
       ? `Your whole computer's connections go through ${names}, on tunnels that change as you go. Ads and trackers are blocked. Your system asks for an administrator's password to start it.`
       : "cloak uses the VPN you already pay for. Choose your provider below and give it the WireGuard file or login it asks for." }),
     ready ? h("button", { class: "linkish", text: "Or just watch and block, without a VPN", onclick: (e) => vpnStart("direct", null) }) : null,
+    ready ? h("button", { class: "linkish quiet", text: "Network not working since the VPN stopped? Put it back", onclick: async () => {
+      try { await call("vpn_restore"); toast("Your network is back to normal"); }
+      catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+    } }) : null,
     info.platform === "windows" ? h("p", { class: "help", text: "On Windows only administrators can watch and change it while it runs: start it here, and run cloak as an administrator for the live view." }) : null);
 }
 
@@ -2096,6 +2116,190 @@ function vpnSetup(info) {
     };
     pick();
   }, { wide: true });
+}
+
+// ---------------------------------------------------------------- VPN settings: hosts, blocklists, rules, advanced
+
+const VPN_TABS = [["overview", "Overview"], ["hosts", "Hosts"], ["lists", "Blocklists"], ["rules", "Rules"], ["advanced", "Advanced"]];
+
+function fromFile(text) {
+  return h("span", { class: "tag", title: "Set in " + (S.vpn.info && S.vpn.info.config_path) + ", which needs an administrator to change", text: text || "config file" });
+}
+
+function hostsTab(st) {
+  const box = (title, help, mine, theirs, add, ok) => {
+    const input = h("input", { class: "input", placeholder: "example.com, *.ads.example, =exact.example", spellcheck: "false", "aria-label": title });
+    const go = () => {
+      const hosts = input.value.split(/[\s,]+/).filter(Boolean);
+      if (hosts.length) vpnDo(add(hosts), ok(hosts));
+    };
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+    const list = h("div", { class: "panel hostlist" });
+    for (const host of mine) {
+      list.append(h("div", { class: "li" }, h("div", { class: "txt" }, h("b", { class: "mono", text: host })),
+        h("button", { class: "icon-btn", title: "Remove " + host, "aria-label": "Remove " + host, onclick: () => vpnDo({ cmd: "unlist", hosts: [host] }, `${host} removed`) }, icon("x"))));
+    }
+    for (const host of theirs) list.append(h("div", { class: "li" }, h("div", { class: "txt" }, h("b", { class: "mono", text: host })), fromFile()));
+    if (!mine.length && !theirs.length) list.append(h("div", { class: "li empty", text: "None yet." }));
+    return h("section", { class: "vset" },
+      h("h3", { text: title }), h("p", { class: "help", text: help }),
+      h("div", { class: "addline" }, input, h("button", { class: "btn", onclick: go }, icon("plus"), "Add")),
+      list);
+  };
+  return h("div", { class: "vtab" },
+    box("Always blocked", "Blocked whatever the lists say, for every app. A name covers its subdomains; =name means only that exact one.",
+      st.deny || [], st.config_deny || [], (hosts) => ({ cmd: "deny", hosts }), (hs) => `Blocking ${hs.join(", ")}`),
+    box("Never blocked", "Let through even when a blocklist has them, for a site that breaks. Rules still decide where they go.",
+      st.allow || [], st.config_allow || [], (hosts) => ({ cmd: "allow", hosts, seconds: null }), (hs) => `${hs.join(", ")} allowed`));
+}
+
+function listsTab(st) {
+  const active = new Set((st.lists || []).map((l) => l.name));
+  const domains = new Map((st.lists || []).map((l) => [l.name, l.domains]));
+  const fromConfig = new Set(st.config_lists || []);
+  const presets = st.presets || [];
+  const known = new Set(presets.map((p) => p.name));
+  const custom = [...active].filter((l) => !known.has(l));
+  const row = (name, desc, on) => {
+    const t = h("button", { class: "toggle", role: "switch", "aria-checked": on ? "true" : "false", "aria-label": name });
+    t.addEventListener("click", () => vpnDo({ cmd: on ? "block-remove" : "block-add", lists: [name] }, on ? `${name} off` : `${name} on: downloading it through the VPN`));
+    const n = domains.get(name);
+    return h("div", { class: "switch" }, h("div", { class: "txt" },
+      h("b", {}, name, fromConfig.has(name) ? fromFile("in config") : null),
+      h("span", { text: desc + (on && n ? ` ${n.toLocaleString()} domains.` : "") })), t);
+  };
+  const master = h("button", { class: "toggle", role: "switch", "aria-checked": st.blocking ? "true" : "false", "aria-label": "Blocking" });
+  master.addEventListener("click", () => vpnDo({ cmd: st.blocking ? "block-off" : "block-on" }));
+  const url = h("input", { class: "input", placeholder: "https://… a list of domains, one per line", spellcheck: "false", "aria-label": "List address" });
+  const addUrl = () => { const v = url.value.trim(); if (v) vpnDo({ cmd: "block-add", lists: [v] }, "Added: downloading it through the VPN"); };
+  url.addEventListener("keydown", (e) => { if (e.key === "Enter") addUrl(); });
+  return h("div", { class: "vtab" },
+    h("section", { class: "vset" },
+      h("div", { class: "panel" }, h("div", { class: "switch" }, h("div", { class: "txt" }, h("b", { text: "Blocking" }),
+        h("span", { text: `${(st.blocked_domains || 0).toLocaleString()} domains blocked for every app, by answering their lookups with “no such name”.` })), master))),
+    h("section", { class: "vset" }, h("h3", { text: "Lists" }),
+      h("div", { class: "panel" }, ...presets.map((p) => row(p.name, p.description.replace(/`/g, ""), active.has(p.name))))),
+    h("section", { class: "vset" }, h("h3", { text: "Your own lists" }),
+      h("p", { class: "help", text: "Any list of domains or hosts file, by address. It's downloaded through the VPN and refreshed now and then." }),
+      h("div", { class: "addline" }, url, h("button", { class: "btn", onclick: addUrl }, icon("plus"), "Add")),
+      custom.length ? h("div", { class: "panel" }, ...custom.map((c) => row(c, "", true))) : null));
+}
+
+function ruleText(r) {
+  const parts = [];
+  if (r.hosts && r.hosts.length) parts.push(r.hosts.join(", "));
+  if (r.programs && r.programs.length) parts.push("from " + r.programs.join(", "));
+  if (r.users && r.users.length) parts.push("for " + r.users.join(", "));
+  if (r.units && r.units.length) parts.push("in " + r.units.join(", "));
+  if (r.ips && r.ips.length) parts.push("to " + r.ips.join(", "));
+  if (r.ports && r.ports.length) parts.push("port " + r.ports.join(", "));
+  return parts.join(" · ") || "Everything";
+}
+
+function routeName(route, st) {
+  if (route === "direct") return "Direct";
+  if (route === "block") return "Block";
+  return (st.profile_names || []).length > 1 ? route : "VPN";
+}
+
+function rulesTab(st) {
+  const rules = (st.rules || []).map((r) => ({ ...r }));
+  const save = (next) => vpnDo({ cmd: "rules", rules: next }, "Rules saved");
+  const card = (r, i, mine) => h("div", { class: "rule" + (mine ? "" : " theirs") },
+    h("div", { class: "rule-n", text: mine ? i + 1 : "" }),
+    h("div", { class: "rule-what" },
+      r.name ? h("b", { text: r.name }) : null,
+      h("span", { class: "mono", text: ruleText(r) })),
+    h("span", { class: "route-chip " + (r.route === "direct" || r.route === "block" ? r.route : "vpn"), text: routeName(r.route, st) }),
+    mine ? h("div", { class: "rule-tools" },
+      h("button", { class: "icon-btn", title: "Earlier", "aria-label": "Move up", disabled: i === 0, onclick: () => { const n = rules.slice(); [n[i - 1], n[i]] = [n[i], n[i - 1]]; save(n); } }, icon("up")),
+      h("button", { class: "icon-btn", title: "Later", "aria-label": "Move down", disabled: i === rules.length - 1, onclick: () => { const n = rules.slice(); [n[i + 1], n[i]] = [n[i], n[i + 1]]; save(n); } }, icon("down")),
+      h("button", { class: "icon-btn", title: "Change", "aria-label": "Change", onclick: () => ruleSheet(st, r, (nr) => { const n = rules.slice(); n[i] = nr; save(n); }) }, icon("edit")),
+      h("button", { class: "icon-btn", title: "Delete", "aria-label": "Delete", onclick: () => { const n = rules.slice(); n.splice(i, 1); save(n); } }, icon("trash")))
+      : fromFile());
+  return h("div", { class: "vtab" },
+    h("section", { class: "vset" },
+      h("div", { class: "section-head" }, h("h3", { text: "Rules" }),
+        h("button", { class: "btn small primary", onclick: () => ruleSheet(st, null, (nr) => save([...rules, nr])) }, icon("plus"), "Add a rule")),
+      h("p", { class: "help" }, `Each connection takes the first rule it matches, from the top; anything else goes ${routeName(st.default, st) === "VPN" ? "through the VPN" : routeName(st.default, st).toLowerCase()}. Blocked and never-blocked hosts come before all of them.`),
+      h("div", { class: "rules" },
+        ...rules.map((r, i) => card(r, i, true)),
+        !rules.length ? h("div", { class: "rules-empty", text: "No rules of yours yet. For example: your bank direct, or a game's servers blocked." }) : null,
+        ...(st.config_rules || []).map((r, i) => card(r, i, false)))));
+}
+
+function ruleSheet(st, rule, done) {
+  sheet((s) => {
+    const r = rule || { hosts: [], programs: [], ports: [], route: "direct" };
+    const list = (v) => (v || []).join(", ");
+    const field = (label, value, ph, help) => {
+      const i = h("input", { class: "input", value, placeholder: ph, spellcheck: "false" });
+      return [i, h("div", { class: "field" }, h("label", { text: label }), i, help ? h("div", { class: "help", text: help }) : null)];
+    };
+    const [name, nameF] = field("Name, for the live view", r.name || "", "My bank");
+    const [hosts, hostsF] = field("Hosts", list(r.hosts), "mybank.example, *.games.example", "A name covers its subdomains. Empty: any host.");
+    const [programs, progF] = field("Programs", list(r.programs), "firefox, /usr/bin/steam", "The program's file name or full path. Empty: any program.");
+    const [ports, portsF] = field("Ports", list(r.ports), "443, 8000-8100", "Empty: any port.");
+    const [ips, ipsF] = field("Addresses", list(r.ips), "192.0.2.0/24", "For connections made to an address rather than a name.");
+    let route = r.route;
+    const routes = [...(st.profile_names || []).map((p) => [p, (st.profile_names || []).length > 1 ? p : "Through the VPN"]), ["direct", "Direct"], ["block", "Block"]];
+    const err = h("div");
+    const split = (v) => v.split(/[\s,]+/).filter(Boolean);
+    s.show(h("h2", { text: rule ? "Change the rule" : "Add a rule" }),
+      h("p", { class: "lede", text: "Connections matching everything you fill in go where you choose." }),
+      hostsF, progF,
+      h("div", { class: "two" }, portsF, ipsF),
+      h("div", { class: "field" }, h("label", { text: "They go" }), segmented(routes, route, (v) => { route = v; })),
+      nameF, err,
+      h("div", { class: "foot" }, h("button", { class: "btn ghost", text: "Cancel", onclick: s.close }),
+        h("button", { class: "btn primary", text: rule ? "Save" : "Add", onclick: () => {
+          const nr = {
+            name: name.value.trim() || null,
+            hosts: split(hosts.value), programs: split(programs.value), ips: split(ips.value),
+            users: r.users || [], units: r.units || [],
+            ports: split(ports.value).map((p) => (/^\d+$/.test(p) ? Number(p) : p)),
+            route,
+          };
+          if (nr.ports.some((p) => typeof p === "number" && (p < 1 || p > 65535))) { err.replaceChildren(errLine("Ports go from 1 to 65535.")); return; }
+          s.close();
+          done(nr);
+        } })));
+  }, { wide: true });
+}
+
+function advancedTab(st, info) {
+  const a = st.advanced || {};
+  const want = {
+    kill_switch: a.kill_switch != null ? a.kill_switch : st.kill_switch,
+    block_ipv6: a.block_ipv6 != null ? a.block_ipv6 : st.block_ipv6,
+    udp: a.udp != null ? a.udp : st.udp,
+  };
+  const pending = want.kill_switch !== st.kill_switch || want.block_ipv6 !== st.block_ipv6 || want.udp !== st.udp;
+  const send = () => vpnDo({ cmd: "advanced", ...want }, "Saved: restart the VPN to use it");
+  const toggle = (key, title, text) => {
+    const t = h("button", { class: "toggle", role: "switch", "aria-checked": want[key] ? "true" : "false", "aria-label": title });
+    t.addEventListener("click", () => { want[key] = !want[key]; send(); });
+    return h("div", { class: "switch" }, h("div", { class: "txt" }, h("b", { text: title }), h("span", { text })), t);
+  };
+  const restart = h("button", { class: "btn small primary", onclick: async () => {
+    restart.disabled = true;
+    try { await call("vpn_stop"); } catch (e) { toast(e.message, true); return; }
+    vpnStart(null, null);
+  } }, "Restart the VPN");
+  return h("div", { class: "vtab" },
+    pending ? h("div", { class: "pending" }, icon("clock"), h("span", { text: "Changed: these take effect when the VPN restarts. Your system asks for the password again." }), restart) : null,
+    h("section", { class: "vset" },
+      h("div", { class: "panel" },
+        toggle("kill_switch", "Kill switch", "If the VPN stops unexpectedly, nothing leaves this computer until it's back on, or you put the network back from this screen. Your local network still works."),
+        toggle("block_ipv6", "Block IPv6", "cloak's tunnels carry IPv4. Refusing IPv6 makes apps fall back at once instead of going around the VPN."),
+        h("div", { class: "switch" }, h("div", { class: "txt" }, h("b", { text: "Other UDP" }),
+          h("span", { text: "Games, calls and QUIC. Block: apps fall back to TCP through the VPN where they can. Direct: they work, but from your own address." })),
+          segmented([["block", "Block"], ["direct", "Direct"]], want.udp, (v) => { want.udp = v; send(); })))),
+    h("section", { class: "vset" }, h("h3", { text: "Everything else" }),
+      h("p", { class: "help" }, ...withCode(`Profiles, DNS and network details are in \`${info.config_path}\`, which an administrator can edit (\`cloak vpn config-example\` shows every setting). Changes made here are kept by the VPN itself and win over that file.`)),
+      a.kill_switch != null || a.block_ipv6 != null || a.udp != null
+        ? h("button", { class: "btn small ghost", onclick: () => vpnDo({ cmd: "advanced", kill_switch: null, block_ipv6: null, udp: null }, "Back to the config file's settings") }, "Use the config file's settings")
+        : null));
 }
 
 // ---------------------------------------------------------------- start

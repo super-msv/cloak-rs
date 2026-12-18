@@ -67,8 +67,14 @@ impl Config {
     /// Profiles that something routes to (the default or a rule), the only
     /// ones worth connecting.
     pub fn used_profiles(&self) -> Vec<String> {
+        self.used_profiles_with(&[])
+    }
+
+    /// The same, with rules added at runtime.
+    pub fn used_profiles_with(&self, extra: &[RuleConfig]) -> Vec<String> {
         let mut used: Vec<String> = std::iter::once(&self.default)
             .chain(self.rules.iter().map(|r| &r.route))
+            .chain(extra.iter().map(|r| &r.route))
             .filter(|r| *r != DIRECT && *r != BLOCK)
             .cloned()
             .collect();
@@ -90,7 +96,7 @@ pub enum Routes {
     Cloak,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Udp {
     #[default]

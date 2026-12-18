@@ -827,23 +827,34 @@ The library, `cloak-send`, does the same in your own program (see its docs).
 
 `desktop/` is the same thing in a window, on the same identity, contacts
 and groups as the `cloak` command (they share its settings folder):
-conversations with contacts and groups, pictures and videos shown in place,
-reactions, drag and drop to send, codes for files, chats and pairing,
-sharing a port, sealing files, linking devices, and desktop notifications
-that name the sender, never the content. It reaches the relay through your
-VPN when you've set one up with `cloak setup`.
+conversations with contacts and groups, threads, pictures and videos shown
+in place, reactions, search, drag and drop to send, codes for files, chats
+and pairing, sharing a port, sealing files, linking devices, themes, and
+desktop notifications that name the sender, never the content. Every split
+in the window can be dragged.
 
-There are no prebuilt packages yet: build it with Rust and
-[Tauri](https://tauri.app)'s command (`cargo install tauri-cli`). On Linux
-it needs WebKitGTK (`libwebkit2gtk-4.1-dev` on Debian and Ubuntu,
-`webkit2gtk-4.1` on Arch).
+It also runs the system-wide VPN (`cloak up`) for you: set up your provider,
+turn it on (your system asks for an administrator's password), and from
+there choose where connections go and which countries, block or allow hosts,
+pick blocklists, write rules ("this host or program goes direct, or is
+blocked"), change the kill switch, IPv6 and UDP settings, and watch every
+connection live. Changes made in the app are kept by the VPN across restarts
+and come before what's in its config file. The app never opens links in your
+browser: one opened from here would go out without the VPN.
+
+Release builds include installers for Linux, macOS and Windows (unsigned for
+now). To build it yourself you need Rust and [Tauri](https://tauri.app)'s
+command (`cargo install tauri-cli`); on Linux, WebKitGTK
+(`libwebkit2gtk-4.1-dev` on Debian and Ubuntu, `webkit2gtk-4.1` on Arch).
 
 ```console
-$ cd desktop && cargo tauri build      # unsigned for now
+$ cd desktop && cargo tauri build
 ```
 
-The app keeps message history on your device (`desktop-history.json` in
-the settings folder, readable only by you; turn it off in Settings). Run
+The app keeps message history on your device, encrypted with a key in your
+system's keychain (macOS Keychain, Windows Credential Manager, the Secret
+Service on Linux); where there is no keychain, the key is a file next to it
+that only you can read. Turn history off in Settings to keep nothing. Run
 the app or `cloak receive` for one identity, not both at once: whichever
 collects a mailbox item first gets it.
 

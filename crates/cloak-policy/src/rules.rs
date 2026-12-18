@@ -4,7 +4,7 @@
 use std::ffi::CString;
 use std::net::Ipv4Addr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Route names with a fixed meaning; anything else names a VPN profile.
 pub const DIRECT: &str = "direct";
@@ -12,7 +12,7 @@ pub const BLOCK: &str = "block";
 
 /// One `[[rule]]`. Every condition given must match (and any one value of a
 /// list); a rule without conditions matches everything.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleConfig {
     /// A label for logs and `explain`.
@@ -43,14 +43,14 @@ pub struct RuleConfig {
     pub route: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum UserRef {
     Uid(u32),
     Name(String),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PortRef {
     Port(u16),

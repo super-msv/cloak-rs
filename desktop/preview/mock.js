@@ -75,7 +75,17 @@
     lists: [{ name: "ads", domains: 120000 }, { name: "trackers", domains: 28213 }],
     profiles: [{ name: "default", endpoints: 38, countries: ["ch", "se"], options: ["--country", "ch,se"], error: null }],
     counters: { connections: 5120, vpn: 4380, direct: 212, blocked: 498, dns_blocked: 1032, errors: 30 },
-    kill_switch: true, interface: "cloak0",
+    kill_switch: true, interface: "cloak0", block_ipv6: true, udp: "block", advanced: { kill_switch: null, block_ipv6: null, udp: "direct" },
+    allow: ["login.mybank.example"], deny: ["telemetry.example.com", "*.adnetwork.example"], config_allow: [], config_deny: ["doubleclick.net"],
+    rules: [
+      { name: "My bank", hosts: ["mybank.example"], programs: [], users: [], units: [], ips: [], ports: [], route: "direct" },
+      { name: null, hosts: [], programs: ["steam"], users: [], units: [], ips: [], ports: ["27000-27100"], route: "direct" },
+      { name: "No game telemetry", hosts: ["*.telemetry.games.example"], programs: [], users: [], units: [], ips: [], ports: [], route: "block" },
+    ],
+    config_rules: [{ name: "local network", hosts: [], programs: [], users: [], units: [], ips: ["192.168.0.0/16"], ports: [], route: "direct" }],
+    added_lists: ["threats"], removed_lists: [], config_lists: ["ads"], profile_names: ["default"],
+    presets: [["ads", "Ads, trackers, telemetry, malware (HaGeZi Pro). The recommended start."], ["ads-light", "A smaller ads and trackers list that almost never breaks sites."],
+      ["threats", "Malware, phishing, scams, crypto-jacking."], ["doh", "Encrypted DNS (DoH) servers, so apps can't get around the blocking."], ["social", "Social networks (Facebook, TikTok, X, Instagram, …)."]].map(([name, description]) => ({ name, description })),
   };
   const sites = [["github.com", 443, "firefox", "vpn", "ch"], ["doubleclick.net", 443, "firefox", "blocked"], ["api.spotify.com", 443, "spotify", "vpn", "se"],
     ["192.168.1.20", 445, "nautilus", "direct"], ["relay.cloak-rs.com", 443, "cloak-desktop", "vpn", "ch"], ["telemetry.example.com", 443, "code", "blocked"],
@@ -96,7 +106,7 @@
     }),
     vpn_info: () => ({
       platform: "linux", state: vpnState() === "none" ? "off" : vpnState(), status: vpnState() === "on" ? status : null, providers,
-      configured: vpnState() === "none" ? [] : [["mullvad", "Mullvad"]], credentials_dir: "/home/you/.config/cloak", note: "",
+      configured: vpnState() === "none" ? [] : [["mullvad", "Mullvad"]], credentials_dir: "/home/you/.config/cloak", config_path: "/etc/cloak/vpn.toml", note: "",
     }),
     vpn_watch: ({ on }) => {
       if (!on || vpnState() !== "on") return;

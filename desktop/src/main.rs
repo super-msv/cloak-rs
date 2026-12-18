@@ -91,6 +91,7 @@ fn main() -> std::process::ExitCode {
             vpn::vpn_request,
             vpn::vpn_start,
             vpn::vpn_stop,
+            vpn::vpn_restore,
             vpn::vpn_watch,
         ])
         .on_window_event(|window, event| {

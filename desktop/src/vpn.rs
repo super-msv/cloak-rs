@@ -48,6 +48,8 @@ pub struct Info {
     /// The ones you've set up: (id, name).
     configured: Vec<(String, String)>,
     credentials_dir: String,
+    /// The VPN's own settings file (root's to edit).
+    config_path: String,
     /// A message for when it's locked or couldn't be asked.
     note: String,
 }
@@ -79,6 +81,7 @@ pub async fn vpn_info() -> Res<Info> {
         providers: setup::providers(),
         configured: setup::configured(&dir),
         credentials_dir: dir.display().to_string(),
+        config_path: cloak_vpn::config_path().display().to_string(),
         note,
     })
 }
@@ -307,16 +310,65 @@ async fn run_elevated_windows(exe: &std::path::Path, args: &[String]) -> Res<()>
     }
 }
 
+/// Runs `cloak-desktop vpn down` as an administrator: it also puts the
+/// network back after a VPN that didn't stop properly (its kill switch).
+#[allow(clippy::needless_return)] // one platform's block is the tail
+async fn down_elevated() -> Res<()> {
+    let args = ["vpn".to_string(), "down".to_string()];
+    #[cfg(windows)]
+    return run_elevated_windows(&exe()?, &args).await;
+    #[cfg(target_os = "linux")]
+    {
+        let out = tokio::process::Command::new("pkexec")
+            .arg(exe()?)
+            .args(&args)
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        return match out.status.code() {
+            Some(0) => Ok(()),
+            Some(126) | Some(127) => Err("cancelled".into()),
+            _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+        let shell = format!("{} vpn down", quote(&exe()?.display().to_string()));
+        let script = format!(
+            "do shell script \"{}\" with prompt \"cloak wants to put your network back.\" with administrator privileges",
+            shell.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        let out = tokio::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        return Err(if String::from_utf8_lossy(&out.stderr).contains("-128") {
+            "cancelled".into()
+        } else {
+            String::from_utf8_lossy(&out.stderr).trim().to_string()
+        });
+    }
+}
+
+/// Puts the network back as it was, as an administrator, whether the VPN
+/// is running or stopped without cleaning up.
+#[tauri::command]
+pub async fn vpn_restore() -> Res<()> {
+    down_elevated().await
+}
+
 /// Stops the VPN and puts the network back.
 #[tauri::command]
 pub async fn vpn_stop() -> Res<()> {
     let dir = runtime_dir();
     match control::request(&dir, &Request::Shutdown).await {
         Ok(_) => {}
-        #[cfg(windows)]
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            run_elevated_windows(&exe()?, &["vpn".into(), "down".into()]).await?;
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => down_elevated().await?,
         Err(e) => return Err(e.to_string()),
     }
     for _ in 0..150 {
