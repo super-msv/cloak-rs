@@ -359,7 +359,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Windows: no inherited access; the current user, SYSTEM and
 /// Administrators only.
 #[cfg(windows)]
-fn restrict(path: &Path) -> io::Result<()> {
+pub fn restrict(path: &Path) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     let user = std::env::var("USERNAME").unwrap_or_default();
     let mut cmd = std::process::Command::new("icacls");

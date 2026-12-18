@@ -282,6 +282,30 @@ mod windows {
                 secure_tree(dir, sddl)?;
             }
         }
+        // Credentials put here by hand (not written by cloak) would keep
+        // the folder's read access for Users: only their owner, SYSTEM and
+        // administrators may read them.
+        let mut secrets = Vec::new();
+        let mut look = |dir: &std::path::Path, ext: &str| {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext)) {
+                    secrets.push(p);
+                }
+            }
+        };
+        look(&root, "env");
+        look(&root, "key");
+        for e in std::fs::read_dir(root.join("wireguard"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            look(&e.path(), "conf");
+        }
+        for f in secrets {
+            cloak_reqwest::vault::restrict(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
         Ok(())
     }
 
