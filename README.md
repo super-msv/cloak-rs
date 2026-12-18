@@ -70,6 +70,7 @@ Techlore's chart and how to set each one up.
 - [Send files and chat, end to end encrypted](#send-files-and-chat-end-to-end-encrypted)
   - [The desktop app](#the-desktop-app)
 - [Choosing servers](#choosing-servers)
+  - [Multihop across providers](#multihop-across-providers)
 - [When something fails](#when-something-fails)
 - [Using the library](#using-the-library)
 - [Python](#python)
@@ -989,6 +990,7 @@ command, and each has an environment variable for your `.env` files.
 | `--strategy random` | | A uniformly random endpoint per new site or connection. |
 | `--strategy provider-weighted` | | Pick a provider first (evenly, or by `--provider-weight ivpn=2,proton=1`), then a random endpoint within it, so a provider with 7,000 routes doesn't swamp one with 40. |
 | `--country us,ch` | `CLOAK_COUNTRY` | Only endpoints whose traffic *exits* in these countries, across all providers. |
+| `--entry ivpn:ch` | `CLOAK_ENTRY` | Multihop across providers: reach every exit through a tunnel to this provider (optionally entering in these countries). See below. |
 | `--no-shuffle` | | Keep servers in the provider's listing order (they're shuffled by default). |
 | `--list-endpoints` | | Print the endpoints that would be used, and exit. |
 
@@ -1006,6 +1008,42 @@ Country codes are two-letter ISO 3166 codes, in any case (`uk` is accepted
 for `gb`). With `--country` set, endpoints of unknown country (plain `--wg-config`
 files) are left out. An unknown code gets an error listing the countries
 available.
+
+### Multihop across providers
+
+IVPN, Mullvad and Proton (Secure Core) offer their own multi-hop, but then
+one company runs both servers and could see both ends. `--entry` splits the
+route between two providers: you connect to the entry provider, and your
+tunnel to the exit provider runs inside that tunnel (WireGuard in
+WireGuard).
+
+```console
+$ cloak-curl --entry ivpn:ch https://api.ipify.org        # enter via IVPN in Switzerland
+$ CLOAK_ENTRY=ivpn cloak-tunnel run -- firefox            # same, any IVPN server
+```
+
+Both providers need their credentials set (here IVPN's and, say,
+Mullvad's). The entry provider's servers then serve only as entries; every
+other configured provider supplies the exits, and `--country`,
+`--provider` and the strategy pick among those exits as usual. In a
+`cloak-vpn` profile it's `entry = "ivpn:ch"`.
+
+| Who | Sees |
+|---|---|
+| Your network, ISP | Encrypted UDP to the entry server, as with one hop |
+| Entry provider | Your address; encrypted UDP to the exit server, but not what's inside |
+| Exit provider | The entry server's address, not yours; the sites you visit (and their contents, unless HTTPS) |
+| Sites you visit | The exit server's address |
+
+So neither provider alone sees who you are and where you go; both together
+(or someone watching both servers' traffic) could match them up by timing.
+If the entry and exit are the same provider, cloak warns: that company sees
+both ends, and its own multi-hop does the same job with less overhead.
+
+Each packet carries a second WireGuard header, so the inner tunnel's MTU is
+80 bytes smaller, and traffic takes the longer path through both servers.
+One entry tunnel is shared by all the exits in use; if it fails, another
+entry server is tried.
 
 ## When something fails
 

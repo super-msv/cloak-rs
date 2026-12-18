@@ -17,6 +17,14 @@ use crate::tunnel::{ConnectError, Host, Stream, Tunnel};
 const UNRESOLVABLE_TTL: Duration = Duration::from_secs(60);
 /// How long a liveness probe of a tunnel may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+/// What WireGuard over IPv6 adds to a packet (40 IP + 8 UDP + 32
+/// WireGuard): a tunnel inside another one needs that much less MTU.
+const WIREGUARD_OVERHEAD: usize = 80;
+/// Entry servers tried before giving up on bringing an exit up.
+const ENTRY_ATTEMPTS: usize = 3;
+/// Keepalive (seconds) for both tunnels of a multihop route, so the entry
+/// server's NAT keeps the inner tunnel's flow open.
+const MULTIHOP_KEEPALIVE: u16 = 25;
 
 pub(crate) struct Settings {
     pub handshake_timeout: Duration,
@@ -31,6 +39,10 @@ pub(crate) struct Settings {
 pub(crate) struct Pool {
     endpoints: Vec<Endpoint>,
     tunnels: Vec<Mutex<Option<Tunnel>>>,
+    /// Multihop: every tunnel runs inside a tunnel to one of these servers.
+    entries: Vec<Endpoint>,
+    /// The entry tunnel in use, and its index in `entries`.
+    entry: Mutex<Option<(usize, Tunnel)>>,
     /// Per endpoint: skip it until this many ms after `started`.
     cooldown: Vec<AtomicU64>,
     started: Instant,
@@ -43,6 +55,7 @@ pub(crate) struct Pool {
 impl Pool {
     pub fn new(
         endpoints: Vec<Endpoint>,
+        entries: Vec<Endpoint>,
         strategy: Box<dyn Strategy>,
         settings: Settings,
     ) -> Arc<Pool> {
@@ -51,6 +64,8 @@ impl Pool {
         Arc::new(Pool {
             endpoints,
             tunnels,
+            entries,
+            entry: Mutex::new(None),
             cooldown,
             started: Instant::now(),
             unresolvable: Default::default(),
@@ -245,14 +260,64 @@ impl Pool {
         }
         *slot = None;
         let endpoint = &self.endpoints[index];
-        tracing::debug!(endpoint = %endpoint.name, "starting tunnel");
-        let tunnel = Tunnel::start(
-            &endpoint.wireguard,
-            self.settings.handshake_timeout,
-            self.settings.bypass.as_ref(),
-        )
-        .await?;
+        let tunnel = if self.entries.is_empty() {
+            tracing::debug!(endpoint = %endpoint.name, "starting tunnel");
+            Tunnel::start(
+                &endpoint.wireguard,
+                self.settings.handshake_timeout,
+                self.settings.bypass.as_ref(),
+            )
+            .await?
+        } else {
+            let (entry_index, entry) = self.entry_tunnel().await?;
+            let outer = &self.entries[entry_index];
+            tracing::debug!(endpoint = %endpoint.name, entry = %outer.name, "starting tunnel");
+            let mut wg = endpoint.wireguard.clone();
+            wg.mtu = wg
+                .mtu
+                .min(outer.wireguard.mtu.saturating_sub(WIREGUARD_OVERHEAD));
+            wg.keepalive.get_or_insert(MULTIHOP_KEEPALIVE);
+            Tunnel::start_via(&wg, self.settings.handshake_timeout, &entry)
+                .await
+                .map_err(|e| format!("{e} (via entry {})", outer.name))?
+        };
         *slot = Some(tunnel.clone());
         Ok(tunnel)
+    }
+
+    /// The running entry tunnel, starting one if needed: a few entry
+    /// servers are tried, from a random one on.
+    async fn entry_tunnel(&self) -> Result<(usize, Tunnel), String> {
+        let mut slot = self.entry.lock().await;
+        if let Some((index, tunnel)) = slot.as_ref().filter(|(_, t)| !t.is_closed()) {
+            return Ok((*index, tunnel.clone()));
+        }
+        *slot = None;
+        let start = rand::random_range(0..self.entries.len());
+        let mut last_error = String::new();
+        for i in 0..self.entries.len().min(ENTRY_ATTEMPTS) {
+            let index = (start + i) % self.entries.len();
+            let entry = &self.entries[index];
+            tracing::debug!(entry = %entry.name, "starting entry tunnel");
+            let mut wg = entry.wireguard.clone();
+            wg.keepalive.get_or_insert(MULTIHOP_KEEPALIVE);
+            match Tunnel::start(
+                &wg,
+                self.settings.handshake_timeout,
+                self.settings.bypass.as_ref(),
+            )
+            .await
+            {
+                Ok(tunnel) => {
+                    *slot = Some((index, tunnel.clone()));
+                    return Ok((index, tunnel));
+                }
+                Err(e) => {
+                    tracing::warn!(entry = %entry.name, error = %e, "entry server failed");
+                    last_error = format!("entry {}: {e}", entry.name);
+                }
+            }
+        }
+        Err(last_error)
     }
 }

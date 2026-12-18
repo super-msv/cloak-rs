@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,8 @@ const TCP_RX_BUFFER: usize = 256 * 1024;
 const TCP_TX_BUFFER: usize = 64 * 1024;
 const CHUNK: usize = 16 * 1024;
 const CHANNEL_DEPTH: usize = 16;
+/// Datagrams queued between a tunnel and the entry tunnel it runs over.
+const RELAY_DEPTH: usize = 256;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Host {
@@ -64,6 +66,8 @@ const DNS_RETRY: Duration = Duration::from_secs(1);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Reply = oneshot::Sender<Result<Stream, ConnectError>>;
+/// The other tunnel's ends of a relay: datagrams to send, datagrams received.
+type RelayEnds = (mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>);
 
 enum Cmd {
     Connect {
@@ -73,6 +77,12 @@ enum Cmd {
     },
     /// Is the tunnel passing traffic right now?
     Probe(oneshot::Sender<bool>),
+    /// A UDP flow to `peer` through this tunnel, for another tunnel to run
+    /// over (multihop).
+    Relay {
+        peer: SocketAddr,
+        reply: oneshot::Sender<Result<RelayEnds, String>>,
+    },
 }
 
 /// Handle to a running tunnel task.
@@ -145,8 +155,8 @@ impl Tunnel {
         bypass: Option<&crate::Bypass>,
     ) -> Result<Tunnel, String> {
         let bind: IpAddr = match wg.server {
-            std::net::SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-            std::net::SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+            SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
         };
         let udp = UdpSocket::bind((bind, 0))
             .await
@@ -159,11 +169,47 @@ impl Tunnel {
                 .map_err(|e| format!("keeping the tunnel off the VPN route: {e}"))?;
         }
         udp.connect(wg.server).await.map_err(|e| e.to_string())?;
+        Tunnel::launch(wg, Transport::Udp(udp), handshake_timeout).await
+    }
 
+    /// Like [`Tunnel::start`], with this tunnel's UDP datagrams carried
+    /// inside `entry` instead of sent from this machine: WireGuard in
+    /// WireGuard, so the entry server sees our address but not where we go,
+    /// and this server sees where we go but only the entry server's address.
+    pub async fn start_via(
+        wg: &WireGuard,
+        handshake_timeout: Duration,
+        entry: &Tunnel,
+    ) -> Result<Tunnel, String> {
+        let closed = || "the entry tunnel closed".to_string();
+        let (reply, result) = oneshot::channel();
+        entry
+            .cmd
+            .send(Cmd::Relay {
+                peer: wg.server,
+                reply,
+            })
+            .map_err(|_| closed())?;
+        entry.wake.notify_one();
+        let (tx, rx) = result.await.map_err(|_| closed())??;
+        let relay = Relay {
+            tx,
+            rx,
+            wake: entry.wake.clone(),
+            _entry: entry.clone(),
+        };
+        Tunnel::launch(wg, Transport::Relay(relay), handshake_timeout).await
+    }
+
+    async fn launch(
+        wg: &WireGuard,
+        transport: Transport,
+        handshake_timeout: Duration,
+    ) -> Result<Tunnel, String> {
         let (cmd, cmd_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let wake = Arc::new(Notify::new());
-        let actor = Actor::new(wg, udp, wake.clone());
+        let actor = Actor::new(wg, transport, wake.clone());
         tokio::spawn(actor.run(cmd_rx, ready_tx));
 
         // On any error, dropping `cmd` stops the task.
@@ -202,6 +248,80 @@ impl Tunnel {
         self.wake.notify_one();
         result.await.unwrap_or(false)
     }
+}
+
+/// Where a tunnel's WireGuard datagrams go: a UDP socket of this machine,
+/// or a UDP flow inside another tunnel.
+enum Transport {
+    Udp(UdpSocket),
+    Relay(Relay),
+}
+
+/// Our end of a UDP flow inside another (entry) tunnel.
+struct Relay {
+    tx: mpsc::Sender<Bytes>,
+    rx: mpsc::Receiver<Bytes>,
+    /// Wakes the entry tunnel to send what we queued.
+    wake: Arc<Notify>,
+    /// Keeps the entry tunnel up while this one uses it.
+    _entry: Tunnel,
+}
+
+impl Transport {
+    async fn send(&self, datagram: &[u8]) {
+        match self {
+            Transport::Udp(udp) => {
+                let _ = udp.send(datagram).await;
+            }
+            Transport::Relay(relay) => {
+                // A full queue drops the datagram, as a busy network would.
+                let _ = relay.tx.try_send(Bytes::copy_from_slice(datagram));
+                relay.wake.notify_one();
+            }
+        }
+    }
+
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Transport::Udp(udp) => udp.recv(buf).await,
+            Transport::Relay(relay) => match relay.rx.recv().await {
+                Some(data) => Ok(copy(&data, buf)),
+                None => Err(io::ErrorKind::NotConnected.into()),
+            },
+        }
+    }
+
+    fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Transport::Udp(udp) => udp.try_recv(buf),
+            Transport::Relay(relay) => match relay.rx.try_recv() {
+                Ok(data) => Ok(copy(&data, buf)),
+                Err(_) => Err(io::ErrorKind::WouldBlock.into()),
+            },
+        }
+    }
+
+    /// The entry tunnel this one ran over is gone.
+    fn is_closed(&self) -> bool {
+        match self {
+            Transport::Udp(_) => false,
+            Transport::Relay(relay) => relay.rx.is_closed() && relay.rx.is_empty(),
+        }
+    }
+}
+
+fn copy(data: &[u8], buf: &mut [u8]) -> usize {
+    let n = data.len().min(buf.len());
+    buf[..n].copy_from_slice(&data[..n]);
+    n
+}
+
+/// A UDP flow through this tunnel that another tunnel runs over.
+struct RelaySocket {
+    handle: SocketHandle,
+    peer: (IpAddress, u16),
+    to_inner: mpsc::Sender<Bytes>,
+    from_inner: mpsc::Receiver<Bytes>,
 }
 
 /// The smoltcp "network card": packets queue here on their way to and from
@@ -289,7 +409,7 @@ impl Query {
 }
 
 struct Actor {
-    udp: UdpSocket,
+    transport: Transport,
     tunn: Tunn,
     iface: Interface,
     device: Device,
@@ -302,6 +422,8 @@ struct Actor {
     /// When the server last sent us anything that decrypted.
     last_rx: Instant,
     conns: Vec<Conn>,
+    /// UDP flows other tunnels run over.
+    relays: Vec<RelaySocket>,
     next_port: u16,
     wake: Arc<Notify>,
     /// Scratch space for WireGuard to write datagrams into.
@@ -309,7 +431,7 @@ struct Actor {
 }
 
 impl Actor {
-    fn new(wg: &WireGuard, udp: UdpSocket, wake: Arc<Notify>) -> Actor {
+    fn new(wg: &WireGuard, transport: Transport, wake: Arc<Notify>) -> Actor {
         let tunn = Tunn::new(
             StaticSecret::from(wg.private_key.0),
             PublicKey::from(wg.peer_public_key.0),
@@ -356,7 +478,7 @@ impl Actor {
         });
 
         Actor {
-            udp,
+            transport,
             tunn,
             iface,
             device,
@@ -370,6 +492,7 @@ impl Actor {
             queries: Vec::new(),
             last_rx: Instant::now(),
             conns: Vec::new(),
+            relays: Vec::new(),
             next_port: rand::random_range(49152..=65535),
             wake,
             buf: vec![0; 65535],
@@ -391,13 +514,13 @@ impl Actor {
         if let TunnResult::WriteToNetwork(packet) =
             self.tunn.format_handshake_initiation(&mut self.buf, false)
         {
-            let _ = self.udp.send(packet).await;
+            let _ = self.transport.send(packet).await;
         }
 
         loop {
             self.service().await;
 
-            if !self.conns.is_empty() || !self.queries.is_empty() {
+            if !self.conns.is_empty() || !self.queries.is_empty() || !self.relays.is_empty() {
                 idle_since = Instant::now();
             } else if !cmds_open || idle_since.elapsed() > IDLE_TIMEOUT {
                 return;
@@ -409,8 +532,13 @@ impl Actor {
                 .map(|d| Duration::from_micros(d.total_micros()));
 
             tokio::select! {
-                received = self.udp.recv(&mut datagram) => {
-                    let Ok(mut len) = received else { continue };
+                received = self.transport.recv(&mut datagram) => {
+                    let Ok(mut len) = received else {
+                        if self.transport.is_closed() {
+                            return;
+                        }
+                        continue;
+                    };
                     // Take whatever else has already arrived before polling the stack.
                     for _ in 0..64 {
                         let error = self.ingest(&datagram[..len]).await;
@@ -425,7 +553,7 @@ impl Actor {
                                  the configured one is wrong"
                             )));
                         }
-                        match self.udp.try_recv(&mut datagram) {
+                        match self.transport.try_recv(&mut datagram) {
                             Ok(n) => len = n,
                             Err(_) => break,
                         }
@@ -442,7 +570,7 @@ impl Actor {
                 _ = timers.tick() => {
                     match self.tunn.update_timers(&mut self.buf) {
                         TunnResult::WriteToNetwork(packet) => {
-                            let _ = self.udp.send(packet).await;
+                            let _ = self.transport.send(packet).await;
                         }
                         // The server stopped answering handshakes. Shut down so
                         // the next use reports this endpoint as failed.
@@ -464,7 +592,7 @@ impl Actor {
                 if let TunnResult::WriteToNetwork(datagram) =
                     self.tunn.encapsulate(&packet, &mut self.buf)
                 {
-                    let _ = self.udp.send(datagram).await;
+                    let _ = self.transport.send(datagram).await;
                 }
             }
             if !self.pump() {
@@ -477,12 +605,12 @@ impl Actor {
     async fn ingest(&mut self, datagram: &[u8]) -> Option<WireGuardError> {
         match self.tunn.decapsulate(None, datagram, &mut self.buf) {
             TunnResult::WriteToNetwork(packet) => {
-                let _ = self.udp.send(packet).await;
+                let _ = self.transport.send(packet).await;
                 // A completed handshake releases packets that were queued behind it.
                 while let TunnResult::WriteToNetwork(packet) =
                     self.tunn.decapsulate(None, &[], &mut self.buf)
                 {
-                    let _ = self.udp.send(packet).await;
+                    let _ = self.transport.send(packet).await;
                 }
             }
             TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
@@ -537,7 +665,85 @@ impl Actor {
                 // Any answer at all, even an error, proves the round trip.
                 let _ = self.lookup("", dns::TYPE_NS, Purpose::Probe(reply));
             }
+            Cmd::Relay { peer, reply } => {
+                let _ = reply.send(self.relay(peer));
+            }
         }
+    }
+
+    /// Opens a UDP socket inside the tunnel for datagrams to and from `peer`.
+    fn relay(&mut self, peer: SocketAddr) -> Result<RelayEnds, String> {
+        let has_family = self.iface.ip_addrs().iter().any(|a| match a.address() {
+            IpAddress::Ipv4(_) => peer.is_ipv4(),
+            IpAddress::Ipv6(_) => peer.is_ipv6(),
+        });
+        if !has_family {
+            return Err(format!(
+                "the entry tunnel has no IPv{} address to reach {peer}",
+                if peer.is_ipv4() { 4 } else { 6 }
+            ));
+        }
+        let mut socket = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 256 * 1024]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 256 * 1024]),
+        );
+        let port = loop {
+            let port = rand::random_range(49152..=65535u16);
+            let used = self
+                .relays
+                .iter()
+                .map(|r| r.handle)
+                .chain(self.dns.map(|(_, h)| h))
+                .any(|h| self.sockets.get::<udp::Socket>(h).endpoint().port == port);
+            if !used {
+                break port;
+            }
+        };
+        socket.bind(port).map_err(|e| e.to_string())?;
+        let (to_inner, inner_rx) = mpsc::channel(RELAY_DEPTH);
+        let (inner_tx, from_inner) = mpsc::channel(RELAY_DEPTH);
+        self.relays.push(RelaySocket {
+            handle: self.sockets.add(socket),
+            peer: (peer.ip().into(), peer.port()),
+            to_inner,
+            from_inner,
+        });
+        Ok((inner_tx, inner_rx))
+    }
+
+    /// Moves datagrams between relay sockets and the tunnels that run over
+    /// them, and closes the ones no longer used.
+    fn pump_relays(&mut self) -> bool {
+        let mut progress = false;
+        let sockets = &mut self.sockets;
+        self.relays.retain_mut(|relay| {
+            let socket = sockets.get_mut::<udp::Socket>(relay.handle);
+            while let Ok((data, meta)) = socket.recv() {
+                if (meta.endpoint.addr, meta.endpoint.port) == relay.peer {
+                    // A full queue drops the datagram; WireGuard copes.
+                    let _ = relay.to_inner.try_send(Bytes::copy_from_slice(data));
+                }
+            }
+            let mut closed = relay.to_inner.is_closed();
+            while socket.can_send() {
+                match relay.from_inner.try_recv() {
+                    Ok(data) => {
+                        let _ = socket.send_slice(&data, relay.peer);
+                        progress = true;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            if closed {
+                sockets.remove(relay.handle);
+            }
+            !closed
+        });
+        progress
     }
 
     /// Sends a lookup to the VPN's resolver. Gives `purpose` back if the name
@@ -700,6 +906,9 @@ impl Actor {
         let mut progress = false;
 
         if self.pump_dns() {
+            progress = true;
+        }
+        if self.pump_relays() {
             progress = true;
         }
 

@@ -135,6 +135,8 @@ pub struct ClientBuilder {
     settings: Settings,
     countries: Vec<String>,
     only_providers: Vec<String>,
+    /// Multihop: the entry provider and its allowed countries.
+    entry: Option<(String, Vec<String>)>,
 }
 
 impl Default for ClientBuilder {
@@ -145,6 +147,7 @@ impl Default for ClientBuilder {
             configure: Vec::new(),
             countries: Vec::new(),
             only_providers: Vec::new(),
+            entry: None,
             settings: Settings {
                 handshake_timeout: Duration::from_secs(5),
                 connect_timeout: Duration::from_secs(15),
@@ -251,6 +254,28 @@ impl ClientBuilder {
         self
     }
 
+    /// Multihop across providers: every connection enters through a server
+    /// of `provider` (in one of `countries`, if any are given) and leaves
+    /// through an endpoint of another provider, WireGuard inside WireGuard.
+    /// The entry provider sees your address but not your destinations; the
+    /// exit provider sees your destinations but only the entry server's
+    /// address. The entry provider must be one of those added with
+    /// [`provider`](Self::provider); its servers are then used only as
+    /// entries. The country and provider filters apply to the exits.
+    pub fn entry<I, S>(mut self, provider: &str, countries: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let countries = countries
+            .into_iter()
+            .map(|c| crate::provider::iso_country(c.as_ref().trim()))
+            .filter(|c| !c.is_empty())
+            .collect();
+        self.entry = Some((provider.trim().to_ascii_lowercase(), countries));
+        self
+    }
+
     /// Marks the tunnels' UDP sockets with Linux's `SO_MARK` (needs
     /// `CAP_NET_ADMIN`), so policy routing can send them around a
     /// system-wide VPN route instead of into it.
@@ -285,6 +310,10 @@ impl ClientBuilder {
         if endpoints.is_empty() {
             return Err(Error::NoEndpoints);
         }
+        let entries = match &self.entry {
+            Some((provider, countries)) => entries(&endpoints, provider, countries)?,
+            None => Vec::new(),
+        };
         if !self.only_providers.is_empty() {
             let mut available: Vec<String> = endpoints.iter().map(|e| e.provider.clone()).collect();
             endpoints.retain(|e| {
@@ -322,7 +351,10 @@ impl ClientBuilder {
                 )));
             }
         }
-        let pool = Pool::new(endpoints, self.strategy, self.settings);
+        if let Some((provider, _)) = &self.entry {
+            exits_apart(&mut endpoints, provider);
+        }
+        let pool = Pool::new(endpoints, entries, self.strategy, self.settings);
         Ok((Connector { pool }, self.configure))
     }
 
@@ -333,5 +365,68 @@ impl ClientBuilder {
     pub async fn build(self) -> Result<Client> {
         let (connector, configure) = self.split().await?;
         connector.client_with(configure).await
+    }
+}
+
+/// The entry servers for multihop: `provider`'s, in `countries` if any.
+fn entries(endpoints: &[Endpoint], provider: &str, countries: &[String]) -> Result<Vec<Endpoint>> {
+    let of_provider = |e: &Endpoint| e.provider.eq_ignore_ascii_case(provider);
+    let ours: Vec<Endpoint> = endpoints
+        .iter()
+        .filter(|e| of_provider(e))
+        .cloned()
+        .collect();
+    if ours.is_empty() {
+        let mut available: Vec<&str> = endpoints.iter().map(|e| e.provider.as_str()).collect();
+        available.sort();
+        available.dedup();
+        return Err(Error::Config(format!(
+            "the entry provider {provider} is not configured (configured: {}); \
+             set its credentials too",
+            available.join(", ")
+        )));
+    }
+    let entries: Vec<Endpoint> = ours
+        .iter()
+        .filter(|e| {
+            countries.is_empty()
+                || e.country
+                    .as_deref()
+                    .is_some_and(|c| countries.iter().any(|w| w.eq_ignore_ascii_case(c)))
+        })
+        .cloned()
+        .collect();
+    if entries.is_empty() {
+        let mut available: Vec<String> = ours.iter().filter_map(|e| e.country.clone()).collect();
+        available.sort();
+        available.dedup();
+        return Err(Error::Config(format!(
+            "no {provider} entry server in {}; available: {}",
+            countries.join(", "),
+            available.join(", ")
+        )));
+    }
+    Ok(entries)
+}
+
+/// Leaves only the exits in `endpoints`: those not of the entry provider.
+/// If there are no others, its servers are both, with a warning: one
+/// company then sees both ends.
+fn exits_apart(endpoints: &mut Vec<Endpoint>, provider: &str) {
+    let of_provider = |e: &Endpoint| e.provider.eq_ignore_ascii_case(provider);
+    if endpoints.iter().all(of_provider) {
+        let native = match provider {
+            "mullvad" => " (--mullvad-multihop)",
+            "ivpn" => " (--ivpn-multihop)",
+            "proton" => " (--proton-secure-core)",
+            _ => "",
+        };
+        tracing::warn!(
+            "the entry and exit are both {provider}, so it sees your address and your \
+             destinations: configure another provider for the exit, or use {provider}'s \
+             own multi-hop{native}"
+        );
+    } else {
+        endpoints.retain(|e| !of_provider(e));
     }
 }
