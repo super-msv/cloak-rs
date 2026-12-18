@@ -927,6 +927,69 @@ fn split_wg_config(arg: &std::path::Path) -> (String, PathBuf) {
     ("wireguard".into(), arg.to_path_buf())
 }
 
+/// Options to send connections over Tor instead (with the `tor` feature;
+/// without it, none). Flatten next to [`VpnArgs`] and call
+/// [`TorArgs::builder`] instead of [`VpnArgs::builder`].
+#[derive(Args, Debug, Clone, Default)]
+pub struct TorArgs {
+    /// Send connections over Tor instead of out of a VPN server: they leave
+    /// from Tor exit relays, each site on its own circuits, and names are
+    /// looked up by the exit. Your network and the first Tor relay see your
+    /// address; see --tor-over-vpn. Slower than a VPN, and many sites block
+    /// or challenge Tor.
+    #[cfg(feature = "tor")]
+    #[arg(
+        long,
+        env = "CLOAK_TOR",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "Tor"
+    )]
+    pub tor: bool,
+
+    /// Like --tor, reaching Tor through the VPN: the first Tor relay sees a
+    /// VPN address instead of yours, and your network sees only WireGuard.
+    #[cfg(feature = "tor")]
+    #[arg(
+        long,
+        env = "CLOAK_TOR_OVER_VPN",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "Tor"
+    )]
+    pub tor_over_vpn: bool,
+}
+
+impl TorArgs {
+    /// Whether connections go over Tor.
+    pub fn enabled(&self) -> bool {
+        #[cfg(feature = "tor")]
+        {
+            self.tor || self.tor_over_vpn
+        }
+        #[cfg(not(feature = "tor"))]
+        {
+            false
+        }
+    }
+
+    /// The builder for these options: `vpn`'s, with Tor on top when asked.
+    /// Plain --tor needs no VPN settings and ignores them; --sticky sets
+    /// how long a site keeps its circuits.
+    pub fn builder(&self, vpn: &VpnArgs) -> Result<ClientBuilder, String> {
+        #[cfg(feature = "tor")]
+        if self.enabled() {
+            let tor = crate::tor::Tor::new().isolation(Duration::from_secs(vpn.sticky));
+            return Ok(if self.tor_over_vpn {
+                vpn.builder()?.tor(tor.over_vpn())
+            } else {
+                ClientBuilder::default().tor(tor)
+            });
+        }
+        vpn.builder()
+    }
+}
+
 fn add(builder: ClientBuilder, provider: impl crate::Provider, no_shuffle: bool) -> ClientBuilder {
     if no_shuffle {
         builder.provider(provider)
@@ -945,6 +1008,8 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         vpn: VpnArgs,
+        #[command(flatten)]
+        tor: TorArgs,
     }
 
     fn parse(args: &[&str]) -> VpnArgs {
@@ -969,6 +1034,22 @@ mod tests {
         ] {
             assert!(vars.iter().any(|v| v == want), "{want}");
         }
+    }
+
+    #[cfg(feature = "tor")]
+    #[test]
+    fn tor_needs_no_vpn_but_tor_over_vpn_does() {
+        let cli = Cli::try_parse_from(["x", "--tor"]).unwrap();
+        assert!(cli.tor.enabled());
+        assert!(cli.tor.builder(&cli.vpn).is_ok());
+
+        let cli = Cli::try_parse_from(["x", "--tor-over-vpn"]).unwrap();
+        assert!(cli.tor.enabled());
+        let err = cli.tor.builder(&cli.vpn).err().unwrap();
+        assert!(err.starts_with("no VPN configured"), "{err}");
+
+        let cli = Cli::try_parse_from(["x"]).unwrap();
+        assert!(!cli.tor.enabled());
     }
 
     #[test]

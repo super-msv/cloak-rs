@@ -8,6 +8,8 @@ pub enum Error {
     InvalidKey,
     #[error("invalid configuration: {0}")]
     Config(String),
+    #[error("Tor: {0}")]
+    Tor(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

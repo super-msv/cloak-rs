@@ -10,33 +10,74 @@ use crate::strategy::{DEFAULT_STICKY, RoundRobin, Sticky, Strategy};
 use crate::tunnel::{Host, Stream};
 use crate::{Endpoint, Error, Provider, Result};
 
-/// Opens TCP connections through VPN tunnels, without HTTP on top: the
-/// building block for proxies and tunnels. Get one from
-/// [`ClientBuilder::build_connector`] or [`Client::connector`].
+/// Opens TCP connections through VPN tunnels (or, with the `tor` feature,
+/// over Tor), without HTTP on top: the building block for proxies and
+/// tunnels. Get one from [`ClientBuilder::build_connector`] or
+/// [`Client::connector`].
 ///
 /// Cheap to clone; clones share tunnels.
 #[derive(Clone)]
 pub struct Connector {
-    pool: Arc<Pool>,
+    route: Route,
+}
+
+#[derive(Clone)]
+enum Route {
+    Vpn(Arc<Pool>),
+    #[cfg(feature = "tor")]
+    Tor(Arc<crate::tor::TorRoute>),
 }
 
 impl Connector {
-    /// The endpoints connections rotate through.
+    /// The endpoints connections rotate through. Over Tor, the endpoints
+    /// Tor is reached through (none when reached directly).
     pub fn endpoints(&self) -> &[Endpoint] {
-        self.pool.endpoints()
+        match &self.route {
+            Route::Vpn(pool) => pool.endpoints(),
+            #[cfg(feature = "tor")]
+            Route::Tor(tor) => tor.endpoints(),
+        }
+    }
+
+    /// Whether connections go over Tor rather than out of a VPN endpoint.
+    pub fn is_tor(&self) -> bool {
+        match &self.route {
+            Route::Vpn(_) => false,
+            #[cfg(feature = "tor")]
+            Route::Tor(_) => true,
+        }
     }
 
     /// Opens a TCP connection to `host:port` (a name or an IP literal) through
-    /// the endpoint the strategy picks. Names are resolved inside the tunnel.
+    /// the endpoint the strategy picks. Names are resolved inside the tunnel
+    /// (over Tor: by the exit relay).
     pub async fn connect(&self, host: &str, port: u16) -> io::Result<Stream> {
-        self.pool.connect(Host::parse(host), port).await
+        self.connect_host(Host::parse(host), port).await
+    }
+
+    pub(crate) async fn connect_host(&self, host: Host, port: u16) -> io::Result<Stream> {
+        match &self.route {
+            Route::Vpn(pool) => pool.connect(host, port).await,
+            #[cfg(feature = "tor")]
+            Route::Tor(tor) => tor.connect(host, port).await,
+        }
     }
 
     /// Like [`Connector::connect`], also saying which endpoint carries the
-    /// connection.
+    /// connection. Over Tor there is none: that fails with
+    /// [`io::ErrorKind::Unsupported`].
     pub async fn connect_via(&self, host: &str, port: u16) -> io::Result<(Stream, &Endpoint)> {
-        let (stream, index) = self.pool.connect_via(Host::parse(host), port).await?;
-        Ok((stream, &self.pool.endpoints()[index]))
+        match &self.route {
+            Route::Vpn(pool) => {
+                let (stream, index) = pool.connect_via(Host::parse(host), port).await?;
+                Ok((stream, &pool.endpoints()[index]))
+            }
+            #[cfg(feature = "tor")]
+            Route::Tor(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "connections over Tor have no VPN endpoint",
+            )),
+        }
     }
 
     /// Starts a SOCKS5 proxy on `addr` that sends every connection through
@@ -49,7 +90,7 @@ impl Connector {
         addr: SocketAddr,
         auth: Option<SocksAuth>,
     ) -> io::Result<SocksServer> {
-        SocksServer::start(self.pool.clone(), addr, auth).await
+        SocksServer::start(self.clone(), addr, auth).await
     }
 
     /// A [`Client`] (reqwest) whose connections go through this connector.
@@ -137,6 +178,8 @@ pub struct ClientBuilder {
     only_providers: Vec<String>,
     /// Multihop: the entry provider and its allowed countries.
     entry: Option<(String, Vec<String>)>,
+    #[cfg(feature = "tor")]
+    tor: Option<crate::tor::Tor>,
 }
 
 impl Default for ClientBuilder {
@@ -148,6 +191,8 @@ impl Default for ClientBuilder {
             countries: Vec::new(),
             only_providers: Vec::new(),
             entry: None,
+            #[cfg(feature = "tor")]
+            tor: None,
             settings: Settings {
                 handshake_timeout: Duration::from_secs(5),
                 connect_timeout: Duration::from_secs(15),
@@ -292,11 +337,46 @@ impl ClientBuilder {
         self
     }
 
+    /// Sends connections over Tor instead of out of a VPN endpoint (feature
+    /// `tor`). Providers are then only used with [`Tor::over_vpn`], to
+    /// reach Tor; without it they are ignored. Strategy settings don't
+    /// apply to the Tor side: each site gets its own circuits instead.
+    ///
+    /// [`Tor::over_vpn`]: crate::tor::Tor::over_vpn
+    #[cfg(feature = "tor")]
+    pub fn tor(mut self, tor: crate::tor::Tor) -> Self {
+        self.tor = Some(tor);
+        self
+    }
+
     pub async fn build_connector(self) -> Result<Connector> {
         self.split().await.map(|(connector, _)| connector)
     }
 
-    async fn split(self) -> Result<(Connector, Vec<Configure>)> {
+    #[cfg_attr(not(feature = "tor"), allow(unused_mut))]
+    async fn split(mut self) -> Result<(Connector, Vec<Configure>)> {
+        let configure = std::mem::take(&mut self.configure);
+        #[cfg(feature = "tor")]
+        if let Some(tor) = self.tor.take() {
+            let vpn = if tor.is_over_vpn() {
+                Some(self.pool().await?)
+            } else {
+                None
+            };
+            let route = crate::tor::TorRoute::new(tor, vpn)?;
+            return Ok((
+                Connector {
+                    route: Route::Tor(Arc::new(route)),
+                },
+                configure,
+            ));
+        }
+        let route = Route::Vpn(self.pool().await?);
+        Ok((Connector { route }, configure))
+    }
+
+    /// Fetches every provider's servers into a pool.
+    async fn pool(self) -> Result<Arc<Pool>> {
         // Server lists are public data, fetched directly rather than via a VPN.
         // `no_proxy`: provider logins must not go to an inherited HTTPS_PROXY.
         let direct = reqwest::Client::builder()
@@ -354,8 +434,7 @@ impl ClientBuilder {
         if let Some((provider, _)) = &self.entry {
             exits_apart(&mut endpoints, provider);
         }
-        let pool = Pool::new(endpoints, entries, self.strategy, self.settings);
-        Ok((Connector { pool }, self.configure))
+        Ok(Pool::new(endpoints, entries, self.strategy, self.settings))
     }
 
     /// Fetches every provider's servers and starts the local proxy. Tunnels

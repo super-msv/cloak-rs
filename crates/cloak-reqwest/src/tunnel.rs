@@ -112,6 +112,25 @@ pub struct StreamRx {
     wake: Arc<Notify>,
 }
 
+impl Stream {
+    /// A stream fed by something other than a tunnel: what is sent on it
+    /// comes out of the receiver, and what goes into the sender is received.
+    #[cfg(feature = "tor")]
+    pub(crate) fn channel() -> (Stream, mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>) {
+        let (tx, outgoing) = mpsc::channel(CHANNEL_DEPTH);
+        let (incoming, rx) = mpsc::channel(CHANNEL_DEPTH);
+        let wake = Arc::new(Notify::new());
+        let stream = Stream {
+            tx: StreamTx {
+                tx,
+                wake: wake.clone(),
+            },
+            rx: StreamRx { rx, wake },
+        };
+        (stream, outgoing, incoming)
+    }
+}
+
 impl StreamTx {
     /// Fails once the connection can no longer accept data.
     pub async fn send(&self, data: Bytes) -> io::Result<()> {

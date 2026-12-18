@@ -10,6 +10,10 @@ readme.workspace = true
 keywords.workspace = true
 categories = ["command-line-utilities", "network-programming"]
 
+[features]
+# `--tor`: connections over Tor (Arti), instead of a VPN or through it.
+tor = ["cloak-reqwest/tor"]
+
 [dependencies]
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }

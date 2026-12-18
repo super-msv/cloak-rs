@@ -432,3 +432,55 @@ async fn multihop_entry_must_be_configured() {
     );
     assert_eq!(build("first", "ch").await, None);
 }
+
+/// Tor over a VPN: Arti's own connections to Tor relays go through the VPN
+/// pool (here a fake WireGuard server on localhost, so nothing reaches the
+/// real Tor network), by IP address; the destination's name never does:
+/// only the Tor exit would look it up.
+#[cfg(feature = "tor")]
+#[tokio::test]
+async fn tor_over_vpn_reaches_relays_through_the_tunnels() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use cloak_reqwest::strategy::Selection;
+    use cloak_reqwest::tor::Tor;
+
+    let dir = std::env::temp_dir().join(format!("cloak-tor-e2e-{:x}", rand::random::<u64>()));
+    let hosts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = hosts.clone();
+    let connector = Client::builder()
+        .provider(vec![fake_server("alpha").await])
+        .strategy(move |s: &Selection<'_>| {
+            seen.lock().unwrap().push(s.host.to_string());
+            0
+        })
+        .connect_timeout(Duration::from_secs(1))
+        .tor(Tor::new().dir(&dir).over_vpn())
+        .build_connector()
+        .await
+        .unwrap();
+    assert!(connector.is_tor());
+    assert_eq!(connector.endpoints().len(), 1);
+
+    let connecting = tokio::spawn({
+        let connector = connector.clone();
+        async move { connector.connect("destination.example", 443).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while hosts.lock().unwrap().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    connecting.abort();
+
+    let hosts = hosts.lock().unwrap().clone();
+    assert!(!hosts.is_empty(), "Arti didn't connect through the VPN");
+    for host in &hosts {
+        assert!(
+            host.parse::<std::net::IpAddr>().is_ok(),
+            "{host}: only Tor relays, by address, go through the VPN"
+        );
+    }
+    drop(connector);
+    let _ = std::fs::remove_dir_all(&dir);
+}

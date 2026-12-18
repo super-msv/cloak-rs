@@ -72,6 +72,7 @@ Techlore's chart and how to set each one up.
 - [Choosing servers](#choosing-servers)
   - [Multihop across providers](#multihop-across-providers)
   - [Networks that block VPNs](#networks-that-block-vpns)
+- [Tor](#tor)
 - [When something fails](#when-something-fails)
 - [Using the library](#using-the-library)
 - [Python](#python)
@@ -173,7 +174,7 @@ incremental state, and archive times taken from the commit.
 
 ## Install with Cargo
 
-With a Rust toolchain ([rustup](https://rustup.rs/), Rust 1.88 or newer):
+With a Rust toolchain ([rustup](https://rustup.rs/), Rust 1.92 or newer):
 
 ```sh
 cargo install cloak-cli
@@ -1111,6 +1112,71 @@ Not supported, and why:
   are the providers' own protocols (or OpenVPN only), not documented for
   other clients.
 
+## Tor
+
+`cloak-curl`, every `cloak-tunnel` command and `cloak send`/`receive`/`chat`
+can send connections over [Tor](https://www.torproject.org/) instead of out
+of a VPN server, with [Arti](https://arti.torproject.org/), the Tor
+Project's Rust client, built in:
+
+```sh
+cloak curl --tor https://check.torproject.org/api/ip
+cloak run --tor -- git fetch
+cloak socks --tor                 # socks5h://127.0.0.1:1080, over Tor
+cloak curl --tor-over-vpn https://check.torproject.org/api/ip
+```
+
+| Option | Env var | Effect |
+|---|---|---|
+| `--tor` | `CLOAK_TOR` | Connections leave from Tor exit relays. Your VPN settings aren't used. |
+| `--tor-over-vpn` | `CLOAK_TOR_OVER_VPN` | The same, but cloak reaches Tor through your VPN: Arti's own connections to Tor relays go through cloak's WireGuard tunnels, picked as usual (`--country`, `--strategy`, …). |
+
+What each party sees:
+
+| | VPN exit (default) | `--tor` | `--tor-over-vpn` |
+|---|---|---|---|
+| Your network / ISP | WireGuard to a VPN server | that you use Tor | WireGuard to a VPN server |
+| VPN provider | your address and every site you visit | (not used) | your address, and that you use Tor; not the sites |
+| First Tor relay | | your address, not the sites | a VPN address, not the sites |
+| Tor exit relay | | the sites, not who you are | the sites, not who you are |
+| The site | a VPN address | a Tor exit address | a Tor exit address |
+
+Which to use:
+
+- **A VPN exit** is fast, works with sites that block Tor, and hides what
+  you visit from your network. But the VPN provider sees both who you are
+  and where you go: you trust that one company.
+- **Tor** splits that knowledge: no single relay knows both your address
+  and the sites. Nobody needs an account, and nobody you pay. It's slower,
+  and many sites block Tor or make you solve CAPTCHAs; exit relays are
+  public, so a site knows a visit came over Tor.
+- **Tor over a VPN** hides from your network that you use Tor, and keeps
+  your address away from the Tor network, at the cost of some speed, and
+  of telling your VPN provider that you use Tor.
+
+As with VPN endpoints, each site (`example.com` with its subdomains) gets
+its own Tor circuits: different sites never share a circuit, so an exit
+can't link them. A site keeps its circuits until it's gone unused for
+`--sticky` seconds; `--sticky 0` gives every connection circuits of its
+own. Unlike a VPN endpoint, a site may still see more than one exit: Tor
+can build several circuits at once, and moves to fresh ones every ten
+minutes. Host names are looked up by the exit relay, never on your machine.
+
+Arti keeps its state (its choice of entry relays, and a cache of the Tor
+network directory) in `tor/` in the settings directory
+(`~/.config/cloak/tor`), readable only by you. The first use downloads the
+directory, which takes some seconds; later starts use the cache.
+
+Not supported: `.onion` addresses, bridges, and Tor for `cloak up` (the
+whole system) or the desktop app. Tor carries TCP only, like the rest of
+cloak. `--tor` is in `cloak` and the release binaries; the separate crates
+build it with `--features tor` (e.g. `cargo install cloak-curl --features
+tor`), as Arti is a large dependency.
+
+Over Tor, `cloak-curl`'s errors name Tor instead of the VPN: `Tor problem:
+couldn't connect to the Tor network` (exit 97) when Tor itself can't be
+reached, and the destination's own failures as in the table below.
+
 ## When something fails
 
 cloak keeps two kinds of failure apart: **the VPN** being broken, and
@@ -1216,6 +1282,12 @@ type that returns a list of `Endpoint`s, so you can add your own.
 
 Builder settings: `handshake_timeout` (5 s), `connect_timeout` (15 s),
 `max_attempts` (5) and `cooldown` (5 min).
+
+**Over Tor** (feature `tor`): `.tor(cloak_reqwest::tor::Tor::new())` sends
+the client's connections over Tor instead, and ignores the providers;
+`Tor::new().over_vpn()` reaches Tor through them. `Tor::dir` and
+`Tor::isolation` set where Arti keeps its state and how long a site keeps
+its circuits.
 
 ## Python
 
