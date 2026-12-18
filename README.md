@@ -687,6 +687,10 @@ lines to each other until one of you presses Ctrl-D.
   `wss://`) and use it with `--relay wss://your.host`.
 - Everything arrives in a temporary file and only gets its name once the
   checksum matches; existing files are never overwritten.
+- **Interrupted? Send it again.** If the connection drops partway through a
+  file, what arrived is kept, and sending and receiving it again into the
+  same folder continues where it stopped (when it's the same file: both
+  sides check, and the final checksum still covers all of it).
 
 **Contacts: pair once, then no more codes.** `cloak pair` prints a code; the
 other person runs `cloak pair CODE`, and each of you saves the other under a

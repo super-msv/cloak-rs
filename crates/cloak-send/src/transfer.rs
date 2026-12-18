@@ -6,7 +6,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::runtime::Handle;
 
 use crate::session::{FRAME_MAX, Kind, Session};
@@ -40,6 +40,9 @@ pub struct Offer {
     /// Size in bytes, when known (not for folders and streams).
     #[serde(default)]
     pub size: Option<u64>,
+    /// The sender can continue an interrupted transfer (see [`receive`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume: bool,
 }
 
 impl Offer {
@@ -112,21 +115,25 @@ impl Source {
                 what: What::File,
                 name: name(p),
                 size: Some(std::fs::metadata(p)?.len()),
+                resume: true,
             },
             Source::Folder(p) => Offer {
                 what: What::Folder,
                 name: name(p),
                 size: None,
+                resume: false,
             },
             Source::Stdin => Offer {
                 what: What::Stream,
                 name: String::new(),
                 size: None,
+                resume: false,
             },
             Source::Bytes { name, data } => Offer {
                 what: What::File,
                 name: name.clone(),
                 size: Some(data.len() as u64),
+                resume: true,
             },
         })
     }
@@ -203,15 +210,50 @@ pub async fn send(
         .send(Kind::Offer, &serde_json::to_vec(&offer).expect("json"))
         .await
         .map_err(proto)?;
-    match session.recv().await.map_err(proto)? {
-        (Kind::Accept, _) => {}
+    let asked = match session.recv().await.map_err(proto)? {
+        (Kind::Accept, data) => data,
         (Kind::Decline, _) => return Err("the other side declined".into()),
         (k, _) => return Err(format!("unexpected {k:?} from the other side")),
-    }
+    };
     let mut reader = source.reader().await.map_err(proto)?;
     let mut hash = Sha256::new();
     let mut buf = vec![0u8; FRAME_MAX];
     let mut sent = 0u64;
+    // They have part of it from before: continue if it's the same.
+    if offer.resume
+        && let Ok(ask) = serde_json::from_slice::<ResumeAsk>(&asked)
+    {
+        let from = if total.is_some_and(|t| ask.from <= t) {
+            let mut prefix = Sha256::new();
+            let mut left = ask.from;
+            while left > 0 {
+                let want = buf.len().min(left as usize);
+                let n = read_full(&mut reader, &mut buf[..want])
+                    .await
+                    .map_err(proto)?;
+                if n == 0 {
+                    break;
+                }
+                prefix.update(&buf[..n]);
+                left -= n as u64;
+            }
+            if left == 0 && hex(&prefix.clone().finalize()) == ask.sha256 {
+                hash = prefix;
+                ask.from
+            } else {
+                reader = source.reader().await.map_err(proto)?;
+                0
+            }
+        } else {
+            0
+        };
+        session
+            .send(Kind::Resume, &from.to_be_bytes())
+            .await
+            .map_err(proto)?;
+        sent = from;
+        progress(sent, total);
+    }
     loop {
         let n = read_full(&mut reader, &mut buf).await.map_err(proto)?;
         if n == 0 {
@@ -237,6 +279,19 @@ pub async fn send(
         (Kind::Done, _) => Ok(()),
         (k, _) => Err(format!("unexpected {k:?} from the other side")),
     }
+}
+
+/// What a receiver with part of a file asks for, in its Accept.
+#[derive(Serialize, Deserialize)]
+struct ResumeAsk {
+    /// How many bytes it has.
+    from: u64,
+    /// Their SHA-256, in hex.
+    sha256: String,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Fills `buf` as far as the reader allows (fewer bytes only at the end).
@@ -381,6 +436,39 @@ impl Sink {
         }
     }
 
+    /// Reopens the unfinished `path` to continue at `from` (0: start
+    /// over), with the SHA-256 of what's kept.
+    async fn continue_file(path: &Path, from: u64) -> io::Result<(Sink, Sha256)> {
+        let part = part_path(path);
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&part)
+            .await?;
+        file.set_len(from).await?;
+        let mut hash = Sha256::new();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            match file.read(&mut buf).await? {
+                0 => break,
+                n => hash.update(&buf[..n]),
+            }
+        }
+        file.seek(io::SeekFrom::Start(from)).await?;
+        Ok((Sink::File(file, part, path.to_path_buf()), hash))
+    }
+
+    /// Stops, keeping what's there to continue later.
+    async fn keep(self) -> io::Result<()> {
+        match self {
+            Sink::File(mut f, ..) => {
+                f.flush().await?;
+                f.sync_all().await
+            }
+            other => other.finish(false).await,
+        }
+    }
+
     /// Done: keeps the content if `ok`, removes it otherwise.
     pub(crate) async fn finish(self, ok: bool) -> io::Result<()> {
         match self {
@@ -430,20 +518,99 @@ impl Sink {
 }
 
 /// Receives content offered in `offer` (already read) into `target`.
+///
+/// A file that can't be finished because the connection drops is kept
+/// (as `.NAME.cloak-part`), and receiving it again into the same place
+/// continues where it stopped, when the sender can ([`Offer::resume`]) and
+/// it's the same file.
 pub async fn receive(
     session: &mut Session,
     offer: &Offer,
     target: &Target,
     progress: Progress<'_>,
 ) -> Result<(), String> {
-    let mut sink = Sink::open(target).await.map_err(proto)?;
-    session.send(Kind::Accept, &[]).await.map_err(proto)?;
-    let result = pump(session, offer, &mut sink, progress).await;
-    let finished = sink.finish(result.is_ok()).await;
-    result?;
+    // What's there from before, if this can continue it.
+    let earlier = match target {
+        Target::File(path) if offer.resume => earlier_part(path, offer.size).await,
+        _ => None,
+    };
+    let accept = match &earlier {
+        Some((from, sum)) => serde_json::to_vec(&ResumeAsk {
+            from: *from,
+            sha256: hex(sum),
+        })
+        .expect("json"),
+        None => Vec::new(),
+    };
+    session.send(Kind::Accept, &accept).await.map_err(proto)?;
+    let (from, mut sink, hash) = match earlier {
+        Some((have, _)) => {
+            let from = match session.recv().await.map_err(proto)? {
+                (Kind::Resume, b) if b.len() == 8 => {
+                    u64::from_be_bytes(b.try_into().expect("8 bytes"))
+                }
+                (k, _) => return Err(format!("unexpected {k:?} from the other side")),
+            };
+            if from != 0 && from != have {
+                return Err("the sender continued from somewhere else".into());
+            }
+            let Target::File(path) = target else {
+                unreachable!()
+            };
+            let (sink, hash) = Sink::continue_file(path, from).await.map_err(proto)?;
+            (from, sink, hash)
+        }
+        None => (0, Sink::open(target).await.map_err(proto)?, Sha256::new()),
+    };
+    if from > 0 {
+        tracing::info!("continuing from byte {from}");
+        progress(from, offer.size);
+    }
+    let result = pump(session, offer, &mut sink, hash, from, progress).await;
+    // Kept to continue later, unless what arrived was wrong.
+    let keep = matches!(result, Err(Failure::Lost(_))) && offer.resume;
+    let finished = if keep {
+        sink.keep().await
+    } else {
+        sink.finish(result.is_ok()).await
+    };
+    result.map_err(|f| match f {
+        Failure::Lost(e) if keep => {
+            format!("{e} (what arrived is kept: receive it again to continue)")
+        }
+        Failure::Lost(e) | Failure::Bad(e) => e,
+    })?;
     finished.map_err(proto)?;
     session.send(Kind::Done, &[]).await.map_err(proto)?;
     Ok(())
+}
+
+/// The size and SHA-256 of an unfinished `path`, when there's something
+/// to continue (less than `size`).
+async fn earlier_part(path: &Path, size: Option<u64>) -> Option<(u64, Vec<u8>)> {
+    let part = part_path(path);
+    let len = tokio::fs::symlink_metadata(&part).await.ok()?.len();
+    if len == 0 || size.is_none_or(|s| len > s) {
+        return None;
+    }
+    let mut f = tokio::fs::File::open(&part).await.ok()?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        match f.read(&mut buf).await.ok()? {
+            0 => break,
+            n => hash.update(&buf[..n]),
+        }
+    }
+    Some((len, hash.finalize().to_vec()))
+}
+
+/// Why a transfer failed.
+enum Failure {
+    /// The connection: what arrived is fine.
+    Lost(String),
+    /// What arrived was wrong.
+    Bad(String),
 }
 
 /// Receives content offered in `offer` (already read) into memory, up to
@@ -462,7 +629,9 @@ pub async fn receive_to_memory(
     }
     let mut sink = Sink::Memory(Vec::new(), limit);
     session.send(Kind::Accept, &[]).await.map_err(proto)?;
-    pump(session, offer, &mut sink, progress).await?;
+    pump(session, offer, &mut sink, Sha256::new(), 0, progress)
+        .await
+        .map_err(|(Failure::Lost(e) | Failure::Bad(e))| e)?;
     session.send(Kind::Done, &[]).await.map_err(proto)?;
     match sink {
         Sink::Memory(data, _) => Ok(data),
@@ -471,35 +640,47 @@ pub async fn receive_to_memory(
 }
 
 /// Reads the content, checking its size and checksum.
+/// `hash` covers the `got` bytes there already (when continuing).
 async fn pump(
     session: &mut Session,
     offer: &Offer,
     sink: &mut Sink,
+    mut hash: Sha256,
+    mut got: u64,
     progress: Progress<'_>,
-) -> Result<(), String> {
-    let mut hash = Sha256::new();
-    let mut got = 0u64;
+) -> Result<(), Failure> {
+    let bad = |e: &str| Failure::Bad(e.to_string());
     loop {
-        match session.recv().await.map_err(proto)? {
+        match session
+            .recv()
+            .await
+            .map_err(|e| Failure::Lost(e.to_string()))?
+        {
             (Kind::Data, data) => {
                 hash.update(&data);
-                sink.write(&data).await.map_err(proto)?;
+                sink.write(&data)
+                    .await
+                    .map_err(|e| Failure::Bad(e.to_string()))?;
                 got += data.len() as u64;
                 if offer.size.is_some_and(|s| got > s) {
-                    return Err("the sender sent more than it offered".into());
+                    return Err(bad("the sender sent more than it offered"));
                 }
                 progress(got, offer.size);
             }
             (Kind::End, sum) => {
                 if sum.as_slice() != hash.clone().finalize().as_slice() {
-                    return Err("the checksum doesn't match: the content was damaged".into());
+                    return Err(bad("the checksum doesn't match: the content was damaged"));
                 }
                 if offer.size.is_some_and(|s| got != s) {
-                    return Err("the transfer ended early".into());
+                    return Err(bad("the transfer ended early"));
                 }
                 return Ok(());
             }
-            (k, _) => return Err(format!("unexpected {k:?} from the other side")),
+            (k, _) => {
+                return Err(Failure::Bad(format!(
+                    "unexpected {k:?} from the other side"
+                )));
+            }
         }
     }
 }
@@ -513,6 +694,7 @@ mod tests {
             what: What::File,
             name: name.into(),
             size: None,
+            resume: false,
         }
     }
 

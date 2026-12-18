@@ -268,6 +268,7 @@ pub async fn pair(
             what: What::Pair,
             name: String::new(),
             size: None,
+            resume: false,
         };
         session
             .send(Kind::Offer, &serde_json::to_vec(&offer).expect("json"))
@@ -324,6 +325,7 @@ async fn offer_kind(session: &mut Session, what: What, name: String) -> Result<(
         what,
         name,
         size: None,
+        resume: false,
     };
     session
         .send(Kind::Offer, &serde_json::to_vec(&offer).expect("json"))

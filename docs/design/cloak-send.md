@@ -86,6 +86,12 @@ private key the other saved; the lower key initiates.
   (half-close) and Reset. The sharer connects only to the address it chose.
   Up to 256 connections; a slow connection holds up the others (no per-stream
   flow control yet).
+- Resuming: offers of files carry `resume: true`. A receiver with an
+  unfinished `.NAME.cloak-part` sends `{"from": n, "sha256": ...}` in its
+  Accept; the sender hashes its own first n bytes and answers with a
+  `Resume` frame: n if they match, 0 to start over. The End checksum still
+  covers the whole file. Parts are kept when the connection drops, deleted
+  when what arrived was wrong.
 - Sealing (`seal.rs`): age files, X25519 recipients from contact keys
   (bech32 `age1…`), or scrypt with a passphrase. Same static key as Noise;
   the KDFs are domain-separated. Output goes to a temporary file, renamed

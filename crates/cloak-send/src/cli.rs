@@ -534,7 +534,13 @@ async fn send(path: &str, to: Option<&str>, wait: bool, args: &LinkArgs) -> Resu
     let mut progress = progress();
     let result = transfer::send(&mut session, &source, &mut progress).await;
     end_progress();
-    result?;
+    result.map_err(|e| {
+        if offer.resume {
+            format!("{e} (send it again: it continues where it stopped)")
+        } else {
+            e
+        }
+    })?;
     session.close().await;
     eprintln!("Sent, and the other side verified the checksum.");
     Ok(())

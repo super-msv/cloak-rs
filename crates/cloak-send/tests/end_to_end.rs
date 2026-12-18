@@ -671,3 +671,113 @@ mod share {
         assert!(read.is_err() || buf.is_empty());
     }
 }
+
+mod resume {
+    use super::*;
+    use cloak_send::session::Kind;
+
+    fn content() -> Vec<u8> {
+        (0..3_000_000u32).map(|n| (n % 251) as u8).collect()
+    }
+
+    /// Receives into `out`; the first progress report.
+    async fn receive_into(link: &Link, source: Source, out: &Path) -> Result<u64, String> {
+        let (code, waiting) = link.open().await.unwrap();
+        let sender = tokio::spawn(async move {
+            let mut session = waiting.establish().await?;
+            transfer::send(&mut session, &source, &mut |_, _| {}).await
+        });
+        let (mut session, offer) = link.join(&code).await.unwrap();
+        assert!(offer.resume);
+        let target = Target::File(out.to_path_buf());
+        let mut first = None;
+        transfer::receive(&mut session, &offer, &target, &mut |n, _| {
+            first.get_or_insert(n);
+        })
+        .await?;
+        sender.await.unwrap()?;
+        Ok(first.unwrap_or(0))
+    }
+
+    #[tokio::test]
+    async fn continues_where_it_stopped() {
+        let (link, _) = relay().await;
+        let dir = temp("resume");
+        let data = content();
+        std::fs::write(dir.join("big.bin"), &data).unwrap();
+        std::fs::write(dir.join(".out.bin.cloak-part"), &data[..1_000_000]).unwrap();
+        let first = receive_into(
+            &link,
+            Source::File(dir.join("big.bin")),
+            &dir.join("out.bin"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, 1_000_000, "it started at what was there");
+        assert_eq!(std::fs::read(dir.join("out.bin")).unwrap(), data);
+        assert!(!dir.join(".out.bin.cloak-part").exists());
+    }
+
+    #[tokio::test]
+    async fn a_different_part_starts_over() {
+        let (link, _) = relay().await;
+        let dir = temp("resume-other");
+        let data = content();
+        std::fs::write(dir.join("big.bin"), &data).unwrap();
+        std::fs::write(dir.join(".out.bin.cloak-part"), vec![7u8; 1_000_000]).unwrap();
+        let first = receive_into(
+            &link,
+            Source::File(dir.join("big.bin")),
+            &dir.join("out.bin"),
+        )
+        .await
+        .unwrap();
+        assert!(first < 1_000_000);
+        assert_eq!(std::fs::read(dir.join("out.bin")).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_keeps_what_arrived() {
+        let (link, _) = relay().await;
+        let dir = temp("resume-drop");
+        let data = content();
+        // A sender that stops partway.
+        let (code, waiting) = link.open().await.unwrap();
+        let partial = data[..500_000].to_vec();
+        let sender = tokio::spawn(async move {
+            let mut session = waiting.establish().await.unwrap();
+            let offer = serde_json::json!({ "what": "file", "name": "big.bin", "size": 3_000_000, "resume": true });
+            session
+                .send(Kind::Offer, offer.to_string().as_bytes())
+                .await
+                .unwrap();
+            let _ = session.recv().await.unwrap();
+            for chunk in partial.chunks(50_000) {
+                session.send(Kind::Data, chunk).await.unwrap();
+            }
+            session.close().await;
+        });
+        let (mut session, offer) = link.join(&code).await.unwrap();
+        let target = Target::File(dir.join("out.bin"));
+        let e = transfer::receive(&mut session, &offer, &target, &mut |_, _| {})
+            .await
+            .unwrap_err();
+        sender.await.unwrap();
+        assert!(e.contains("receive it again"), "{e}");
+        assert_eq!(
+            std::fs::read(dir.join(".out.bin.cloak-part")).unwrap(),
+            &data[..500_000]
+        );
+        // Again, from the real sender: it continues.
+        std::fs::write(dir.join("big.bin"), &data).unwrap();
+        let first = receive_into(
+            &link,
+            Source::File(dir.join("big.bin")),
+            &dir.join("out.bin"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, 500_000);
+        assert_eq!(std::fs::read(dir.join("out.bin")).unwrap(), data);
+    }
+}

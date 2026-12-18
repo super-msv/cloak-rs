@@ -87,6 +87,8 @@ pub enum Kind {
     Identity = 9,
     /// Part of a shared port's traffic (see [`share`](crate::share)).
     Stream = 10,
+    /// Where a resumed transfer continues (8 bytes, big-endian).
+    Resume = 11,
 }
 
 impl Kind {
@@ -102,6 +104,7 @@ impl Kind {
             8 => Kind::Bye,
             9 => Kind::Identity,
             10 => Kind::Stream,
+            11 => Kind::Resume,
             _ => return None,
         })
     }

@@ -205,6 +205,7 @@ pub async fn leave(
                     what: What::Message,
                     name: String::new(),
                     size: Some(text.len() as u64),
+                    resume: false,
                 },
                 Box::pin(std::io::Cursor::new(text.as_bytes().to_vec())),
             ),
