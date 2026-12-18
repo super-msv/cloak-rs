@@ -1,0 +1,488 @@
+//! End-to-end encrypted transfers, chat and contacts (`cloak-send`), for
+//! the Python layer in `python/cloak/e2e.py`.
+
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use clap::Parser;
+use cloak_send::contacts::{self, Contact, Contacts, Identity};
+use cloak_send::session::{Kind, SessionRx, SessionTx};
+use cloak_send::transfer::{self, Source, Target};
+use cloak_send::{Code, Link, RelayUrl, Route, What};
+use pyo3::exceptions::PyUserWarning;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+use tokio::runtime::Runtime;
+
+use crate::{CloakError, ConfigError, Options, Timeout, clean_clap};
+
+/// Largest message a chat carries.
+const MESSAGE_MAX: usize = cloak_send::session::FRAME_MAX;
+
+fn runtime() -> PyResult<Arc<Runtime>> {
+    static RT: OnceLock<Arc<Runtime>> = OnceLock::new();
+    if let Some(rt) = RT.get() {
+        return Ok(rt.clone());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| CloakError::new_err(e.to_string()))?;
+    Ok(RT.get_or_init(|| Arc::new(rt)).clone())
+}
+
+/// Runs `fut` without the GIL, staying responsive to Ctrl-C.
+fn wait<T: Send + 'static>(
+    py: Python<'_>,
+    fut: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> PyResult<T> {
+    let rt = runtime()?;
+    let mut handle = rt.spawn(fut);
+    loop {
+        let done = py.detach(|| {
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(100), &mut handle).await
+            })
+        });
+        match done {
+            Ok(Ok(result)) => return result.map_err(CloakError::new_err),
+            Ok(Err(e)) => return Err(CloakError::new_err(e.to_string())),
+            Err(_) => {
+                if let Err(e) = py.check_signals() {
+                    handle.abort();
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// The relay and the way to it: through the VPN configured in `args`,
+/// or directly (with a warning when there's no VPN set up).
+fn link(py: Python<'_>, args: Vec<String>, relay: Option<String>, direct: bool) -> PyResult<Link> {
+    let relay = relay
+        .or_else(|| std::env::var("CLOAK_RELAY").ok().filter(|r| !r.is_empty()))
+        .unwrap_or_else(|| cloak_send::net::DEFAULT_RELAY.to_string());
+    let relay = RelayUrl::parse(&relay).map_err(ConfigError::new_err)?;
+    if direct {
+        return Ok(Link::new(relay, Route::Direct));
+    }
+    let options =
+        Options::try_parse_from(&args).map_err(|e| ConfigError::new_err(clean_clap(&e)))?;
+    let builder = match options.vpn.builder() {
+        Ok(b) => b,
+        Err(e) if e.starts_with("no VPN configured") => {
+            PyErr::warn(
+                py,
+                &py.get_type::<PyUserWarning>(),
+                c"no VPN set up, so the relay sees your address (the content is end to end encrypted either way); pass direct=True to silence this",
+                2,
+            )?;
+            return Ok(Link::new(relay, Route::Direct));
+        }
+        Err(e) => return Err(ConfigError::new_err(e)),
+    };
+    let connector = wait(py, async move {
+        builder.build_connector().await.map_err(|e| e.to_string())
+    })?;
+    Ok(Link::new(relay, Route::Vpn(Arc::new(connector))))
+}
+
+fn store() -> Result<std::path::PathBuf, String> {
+    contacts::default_dir()
+        .ok_or_else(|| "no folder for settings: set CLOAK_CONFIG_DIR".to_string())
+}
+
+fn me() -> Result<Identity, String> {
+    let dir = store()?;
+    Identity::load_or_create(&dir).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+fn contact(name: &str) -> Result<Contact, String> {
+    let list = Contacts::load(&store()?).map_err(|e| e.to_string())?;
+    list.get(name)
+        .cloned()
+        .ok_or_else(|| format!("no contact named {name}: pair with them first"))
+}
+
+/// Calls the Python `on_code` callback (if any) with the code.
+fn tell(on_code: &Option<Py<PyAny>>, code: &Code) -> Result<(), String> {
+    match on_code {
+        Some(cb) => Python::attach(|py| cb.call1(py, (code.to_string(),)).map(|_| ()))
+            .map_err(|e| format!("on_code: {e}")),
+        None => Ok(()),
+    }
+}
+
+/// Sends a file or folder (`path`) or bytes (`data`, named `name`), with a
+/// code (given to `on_code`) or to a contact (`to`).
+#[pyfunction]
+#[pyo3(signature = (args, relay, direct, path=None, data=None, name=None, to=None, on_code=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn e2e_send(
+    py: Python<'_>,
+    args: Vec<String>,
+    relay: Option<String>,
+    direct: bool,
+    path: Option<String>,
+    data: Option<Vec<u8>>,
+    name: Option<String>,
+    to: Option<String>,
+    on_code: Option<Py<PyAny>>,
+) -> PyResult<()> {
+    let source = match (path, data) {
+        (Some(p), None) => Source::from_arg(&p).map_err(|e| ConfigError::new_err(e.to_string()))?,
+        (None, Some(d)) => Source::Bytes {
+            name: name.unwrap_or_else(|| "data".into()),
+            data: d.into(),
+        },
+        _ => return Err(ConfigError::new_err("give a path or data")),
+    };
+    let them = to
+        .map(|n| contact(&n))
+        .transpose()
+        .map_err(ConfigError::new_err)?;
+    let me = them
+        .as_ref()
+        .map(|_| me())
+        .transpose()
+        .map_err(ConfigError::new_err)?;
+    let link = link(py, args, relay, direct)?;
+    wait(py, async move {
+        let mut session = match (me, them) {
+            (Some(me), Some(them)) => link.meet(&me, &them).await?.0,
+            _ => {
+                let (code, waiting) = link.open().await?;
+                tell(&on_code, &code)?;
+                waiting.establish().await?
+            }
+        };
+        transfer::send(&mut session, &source, &mut |_, _| {}).await?;
+        session.close().await;
+        Ok(())
+    })
+}
+
+/// Receives with a code or from a contact (`from_`): into memory
+/// (`in_memory`, up to `limit` bytes; streams always), or as a file or
+/// folder at `output` (default: its own name, in the current folder).
+/// Returns the bytes, or the path.
+#[pyfunction]
+#[pyo3(signature = (args, relay, direct, code=None, from_=None, output=None, in_memory=false, limit=1<<30))]
+#[allow(clippy::too_many_arguments)]
+pub fn e2e_receive(
+    py: Python<'_>,
+    args: Vec<String>,
+    relay: Option<String>,
+    direct: bool,
+    code: Option<String>,
+    from_: Option<String>,
+    output: Option<String>,
+    in_memory: bool,
+    limit: u64,
+) -> PyResult<Py<PyAny>> {
+    let code = code
+        .map(|c| Code::parse(&c))
+        .transpose()
+        .map_err(ConfigError::new_err)?;
+    let them = from_
+        .map(|n| contact(&n))
+        .transpose()
+        .map_err(ConfigError::new_err)?;
+    let me = them
+        .as_ref()
+        .map(|_| me())
+        .transpose()
+        .map_err(ConfigError::new_err)?;
+    if code.is_none() && them.is_none() {
+        return Err(ConfigError::new_err("give a code or a contact"));
+    }
+    let link = link(py, args, relay, direct)?;
+    let received = wait(py, async move {
+        let (mut session, offer) = match (me, them, code) {
+            (Some(me), Some(them), _) => {
+                let (mut session, _) = link.meet(&me, &them).await?;
+                let offer = cloak_send::read_offer(&mut session).await?;
+                (session, offer)
+            }
+            (_, _, Some(code)) => link.join(&code).await?,
+            _ => unreachable!(),
+        };
+        if matches!(offer.what, What::Chat | What::Pair) {
+            let _ = cloak_send::decline(&mut session).await;
+            return Err("that's not a transfer (a chat or pairing)".into());
+        }
+        let result = if in_memory || (offer.what == What::Stream && output.is_none()) {
+            transfer::receive_to_memory(&mut session, &offer, limit, &mut |_, _| {})
+                .await
+                .map(Got::Bytes)
+        } else {
+            match Target::for_offer(&offer, output.as_deref().map(std::path::Path::new)) {
+                Ok(target) => transfer::receive(&mut session, &offer, &target, &mut |_, _| {})
+                    .await
+                    .map(|()| match target {
+                        Target::File(p) | Target::Folder(p) => Got::Path(p.display().to_string()),
+                        Target::Stdout => Got::Path("-".into()),
+                    }),
+                Err(e) => {
+                    let _ = cloak_send::decline(&mut session).await;
+                    Err(e)
+                }
+            }
+        };
+        session.close().await;
+        result
+    })?;
+    Ok(match received {
+        Got::Bytes(bytes) => PyBytes::new(py, &bytes).into_any().unbind(),
+        Got::Path(path) => path.into_pyobject(py)?.into_any().unbind(),
+    })
+}
+
+/// What a receive produced.
+enum Got {
+    Bytes(Vec<u8>),
+    Path(String),
+}
+
+/// Pairs with someone (a new code, given to `on_code`, or theirs) and
+/// saves them as `name`. Returns the safety number.
+#[pyfunction]
+#[pyo3(signature = (args, relay, direct, name, code=None, on_code=None))]
+pub fn e2e_pair(
+    py: Python<'_>,
+    args: Vec<String>,
+    relay: Option<String>,
+    direct: bool,
+    name: String,
+    code: Option<String>,
+    on_code: Option<Py<PyAny>>,
+) -> PyResult<String> {
+    contacts::valid_name(&name).map_err(ConfigError::new_err)?;
+    let code = code
+        .map(|c| Code::parse(&c))
+        .transpose()
+        .map_err(ConfigError::new_err)?;
+    let me = me().map_err(ConfigError::new_err)?;
+    let link = link(py, args, relay, direct)?;
+    wait(py, async move {
+        let (session, key) = match code {
+            None => {
+                let (code, waiting) = link.open().await?;
+                tell(&on_code, &code)?;
+                let mut session = waiting.establish().await?;
+                let key = cloak_send::pair(&mut session, &me, true).await?;
+                (session, key)
+            }
+            Some(code) => {
+                let (mut session, offer) = link.join(&code).await?;
+                if offer.what != What::Pair {
+                    let _ = cloak_send::decline(&mut session).await;
+                    return Err("that code isn't for pairing".into());
+                }
+                let key = cloak_send::pair(&mut session, &me, false).await?;
+                (session, key)
+            }
+        };
+        session.close().await;
+        if &key == me.public() {
+            return Err("that's your own key".into());
+        }
+        let mut list = Contacts::load(&store()?).map_err(|e| e.to_string())?;
+        list.add(Contact { name, key });
+        list.save().map_err(|e| e.to_string())?;
+        Ok(contacts::safety_number(me.public(), &key))
+    })
+}
+
+/// Your contacts: `(name, safety number)`.
+#[pyfunction]
+pub fn e2e_contacts() -> PyResult<Vec<(String, String)>> {
+    let me = me().map_err(ConfigError::new_err)?;
+    let list = Contacts::load(&store().map_err(ConfigError::new_err)?)
+        .map_err(|e| ConfigError::new_err(e.to_string()))?;
+    Ok(list
+        .list
+        .iter()
+        .map(|c| (c.name.clone(), contacts::safety_number(me.public(), &c.key)))
+        .collect())
+}
+
+/// Forgets a contact; whether there was one.
+#[pyfunction]
+pub fn e2e_forget(name: &str) -> PyResult<bool> {
+    let mut list = Contacts::load(&store().map_err(ConfigError::new_err)?)
+        .map_err(|e| ConfigError::new_err(e.to_string()))?;
+    let removed = list.remove(name);
+    list.save()
+        .map_err(|e| ConfigError::new_err(e.to_string()))?;
+    Ok(removed)
+}
+
+/// An end-to-end encrypted chat: messages of up to 64 KB, in order.
+#[pyclass(frozen, module = "cloak._cloak")]
+pub struct Chat {
+    tx: Arc<tokio::sync::Mutex<Option<SessionTx>>>,
+    rx: Arc<tokio::sync::Mutex<SessionRx>>,
+}
+
+/// Starts a chat (a new code, given to `on_code`), joins one (`code`), or
+/// meets a contact (`contact`).
+#[pyfunction]
+#[pyo3(signature = (args, relay, direct, code=None, contact=None, on_code=None))]
+pub fn e2e_chat(
+    py: Python<'_>,
+    args: Vec<String>,
+    relay: Option<String>,
+    direct: bool,
+    code: Option<String>,
+    contact: Option<String>,
+    on_code: Option<Py<PyAny>>,
+) -> PyResult<Chat> {
+    let code = code
+        .map(|c| Code::parse(&c))
+        .transpose()
+        .map_err(ConfigError::new_err)?;
+    let them = contact
+        .map(|n| self::contact(&n))
+        .transpose()
+        .map_err(ConfigError::new_err)?;
+    let me = them
+        .as_ref()
+        .map(|_| me())
+        .transpose()
+        .map_err(ConfigError::new_err)?;
+    let link = link(py, args, relay, direct)?;
+    let session = wait(py, async move {
+        let mut session = match (me, them, code) {
+            (Some(me), Some(them), _) => {
+                let (mut session, leads) = link.meet(&me, &them).await?;
+                if leads {
+                    cloak_send::offer_chat(&mut session).await?;
+                } else {
+                    let offer = cloak_send::read_offer(&mut session).await?;
+                    if offer.what != What::Chat {
+                        let _ = cloak_send::decline(&mut session).await;
+                        return Err(format!("{} is sending something, not chatting", them.name));
+                    }
+                    cloak_send::accept_chat(&mut session).await?;
+                }
+                return Ok(session);
+            }
+            (_, _, Some(code)) => {
+                let (mut session, offer) = link.join(&code).await?;
+                if offer.what != What::Chat {
+                    let _ = cloak_send::decline(&mut session).await;
+                    return Err("that code isn't for a chat".into());
+                }
+                session
+            }
+            _ => {
+                let (code, waiting) = link.open().await?;
+                tell(&on_code, &code)?;
+                let mut session = waiting.establish().await?;
+                cloak_send::offer_chat(&mut session).await?;
+                return Ok(session);
+            }
+        };
+        cloak_send::accept_chat(&mut session).await?;
+        Ok(session)
+    })?;
+    let (tx, rx) = session.split();
+    Ok(Chat {
+        tx: Arc::new(tokio::sync::Mutex::new(Some(tx))),
+        rx: Arc::new(tokio::sync::Mutex::new(rx)),
+    })
+}
+
+#[pymethods]
+impl Chat {
+    /// Sends one message (bytes, up to 64 KB).
+    fn send(&self, py: Python<'_>, data: Vec<u8>) -> PyResult<()> {
+        if data.len() > MESSAGE_MAX {
+            return Err(ConfigError::new_err(format!(
+                "a message is at most {MESSAGE_MAX} bytes"
+            )));
+        }
+        let tx = self.tx.clone();
+        wait(py, async move {
+            match tx.lock().await.as_mut() {
+                Some(tx) => tx.send(Kind::Text, &data).await.map_err(|e| e.to_string()),
+                None => Err("the chat is closed".into()),
+            }
+        })
+    }
+
+    /// The next message, or None once the other side has left. Raises
+    /// Timeout after `timeout` seconds.
+    #[pyo3(signature = (timeout=None))]
+    fn recv<'py>(
+        &self,
+        py: Python<'py>,
+        timeout: Option<f64>,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let limit = timeout
+            .map(Duration::try_from_secs_f64)
+            .transpose()
+            .map_err(|_| ConfigError::new_err("timeout must be a positive number"))?;
+        let rx = self.rx.clone();
+        let got = wait(py, async move {
+            let mut rx = rx.lock().await;
+            let next = async {
+                loop {
+                    match rx.recv().await {
+                        Ok((Kind::Text, data)) => return Ok(Some(data)),
+                        Ok((Kind::Bye, _)) | Err(cloak_send::session::Error::Gone) => {
+                            return Ok(None);
+                        }
+                        Ok(_) => continue,
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+            };
+            // Ok(None): the timeout passed.
+            match limit {
+                Some(l) => match tokio::time::timeout(l, next).await {
+                    Ok(r) => r.map(Some),
+                    Err(_) => Ok(None),
+                },
+                None => next.await.map(Some),
+            }
+        })?;
+        match got {
+            Some(data) => Ok(data.map(|d| PyBytes::new(py, &d))),
+            None => Err(Timeout::new_err("no message within the timeout")),
+        }
+    }
+
+    /// Leaves the chat (the other side's recv() returns None).
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let tx = self.tx.clone();
+        wait(py, async move {
+            if let Some(mut tx) = tx.lock().await.take() {
+                let _ = tx.send(Kind::Bye, &[]).await;
+                tx.close().await;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Runs a relay in the background on `listen` (like `cloak relay`);
+/// returns its address, e.g. `ws://127.0.0.1:4000`.
+#[pyfunction]
+pub fn e2e_relay(py: Python<'_>, listen: String) -> PyResult<String> {
+    let rt = runtime()?;
+    let listener = py
+        .detach(|| rt.block_on(tokio::net::TcpListener::bind(&listen)))
+        .map_err(|e| ConfigError::new_err(format!("{listen}: {e}")))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| CloakError::new_err(e.to_string()))?;
+    rt.spawn(async move {
+        let _ = cloak_send::relay::serve(listener).await;
+    });
+    Ok(format!("ws://{addr}"))
+}

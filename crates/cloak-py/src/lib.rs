@@ -14,6 +14,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use tokio::runtime::Runtime;
 
+mod send;
+
 create_exception!(
     _cloak,
     CloakError,
@@ -362,6 +364,14 @@ fn _cloak(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Proxy>()?;
     m.add_class::<Response>()?;
     m.add_function(wrap_pyfunction!(load_env_files, m)?)?;
+    m.add_class::<send::Chat>()?;
+    m.add_function(wrap_pyfunction!(send::e2e_send, m)?)?;
+    m.add_function(wrap_pyfunction!(send::e2e_receive, m)?)?;
+    m.add_function(wrap_pyfunction!(send::e2e_pair, m)?)?;
+    m.add_function(wrap_pyfunction!(send::e2e_contacts, m)?)?;
+    m.add_function(wrap_pyfunction!(send::e2e_forget, m)?)?;
+    m.add_function(wrap_pyfunction!(send::e2e_chat, m)?)?;
+    m.add_function(wrap_pyfunction!(send::e2e_relay, m)?)?;
     for (name, error) in [
         ("CloakError", py.get_type::<CloakError>()),
         ("ConfigError", py.get_type::<ConfigError>()),

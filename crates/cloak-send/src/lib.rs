@@ -1,0 +1,263 @@
+//! End-to-end encrypted file transfer and chat between two people, with a
+//! short code like `7-crimson-harbor`, through a relay that only ever sees
+//! ciphertext, and through cloak's VPN tunnels when there are any.
+//!
+//! ```no_run
+//! # async fn demo() -> Result<(), String> {
+//! use cloak_send::{Link, transfer};
+//!
+//! // Sender.
+//! let link = Link::default_relay()?;
+//! let (code, waiting) = link.open().await?;
+//! println!("tell the other side: {code}");
+//! let mut session = waiting.establish().await?;
+//! let source = transfer::Source::from_arg("report.pdf").map_err(|e| e.to_string())?;
+//! transfer::send(&mut session, &source, &mut |_, _| {}).await?;
+//!
+//! // Receiver, elsewhere.
+//! let code = cloak_send::Code::parse("7-crimson-harbor")?;
+//! let (mut session, offer) = link.join(&code).await?;
+//! let target = transfer::Target::for_offer(&offer, None)?;
+//! transfer::receive(&mut session, &offer, &target, &mut |_, _| {}).await?;
+//! # Ok(()) }
+//! ```
+//!
+//! How it's built (all standard parts): SPAKE2 turns the code into a
+//! key, a Noise `NNpsk0` handshake on that key encrypts the session; see
+//! [`session`]. The relay protocol is in [`relay`].
+
+pub mod chat;
+pub mod code;
+pub mod contacts;
+pub mod net;
+pub mod relay;
+pub mod session;
+pub mod transfer;
+
+#[cfg(feature = "cli")]
+mod cli;
+#[cfg(feature = "cli")]
+pub use cli::main_from;
+
+use std::time::Duration;
+
+pub use code::Code;
+pub use net::{RelayUrl, Route};
+pub use session::Session;
+pub use transfer::{Offer, What};
+
+use net::{ConnectError, Ws};
+use relay::Role;
+use session::Kind;
+
+/// A relay, and how to reach it.
+#[derive(Clone)]
+pub struct Link {
+    pub relay: RelayUrl,
+    pub route: Route,
+}
+
+/// An open channel, waiting for the other side to join.
+pub struct Waiting {
+    ws: Ws,
+    code: Code,
+}
+
+impl Link {
+    pub fn new(relay: RelayUrl, route: Route) -> Link {
+        Link { relay, route }
+    }
+
+    /// The hosted relay, reached directly.
+    pub fn default_relay() -> Result<Link, String> {
+        Ok(Link::new(
+            RelayUrl::parse(net::DEFAULT_RELAY)?,
+            Route::Direct,
+        ))
+    }
+
+    /// Opens a channel with a fresh code. Short channel numbers first;
+    /// longer ones if those are busy.
+    pub async fn open(&self) -> Result<(Code, Waiting), String> {
+        use rand::Rng;
+        for attempt in 0..12 {
+            let max = if attempt < 6 { 999 } else { 99_999 };
+            let channel = rand::rng().random_range(1..=max);
+            match net::connect(&self.relay, &self.route, channel, Role::Send).await {
+                Ok(ws) => {
+                    let code = Code::random(channel);
+                    return Ok((code.clone(), Waiting { ws, code }));
+                }
+                Err(ConnectError::Taken) => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("the relay is too busy: try again in a moment".into())
+    }
+
+    /// Joins the channel of `code`, sets up the encrypted session, and
+    /// reads what the other side offers (a transfer or a chat).
+    pub async fn join(&self, code: &Code) -> Result<(Session, Offer), String> {
+        let mut ws = net::connect(&self.relay, &self.route, code.channel, Role::Receive)
+            .await
+            .map_err(|e| e.to_string())?;
+        session::wait_paired(&mut ws, Duration::from_secs(30))
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut session = Session::establish(ws, code, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        let offer = read_offer(&mut session).await?;
+        Ok((session, offer))
+    }
+
+    /// Meets a contact on your private channel (no code), waiting up to
+    /// [`relay::WAIT`] for them. Either side may come first. Returns the
+    /// session, and whether this side leads (the lower key: it makes the
+    /// offer when both sides run the same command, like a chat).
+    pub async fn meet(
+        &self,
+        me: &contacts::Identity,
+        them: &contacts::Contact,
+    ) -> Result<(Session, bool), String> {
+        let channel = contacts::channel(me.public(), &them.key);
+        let deadline = tokio::time::Instant::now() + relay::WAIT;
+        let ws = loop {
+            if tokio::time::Instant::now() > deadline {
+                return Err(format!("{} didn't come within 10 minutes", them.name));
+            }
+            match net::connect(&self.relay, &self.route, channel, Role::Receive).await {
+                Ok(mut ws) => {
+                    session::wait_paired(&mut ws, Duration::from_secs(30))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    break ws;
+                }
+                Err(ConnectError::NotFound) | Err(ConnectError::Taken) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            match net::connect(&self.relay, &self.route, channel, Role::Send).await {
+                Ok(mut ws) => {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    session::wait_paired(&mut ws, left)
+                        .await
+                        .map_err(|e| match e {
+                            session::Error::Timeout => {
+                                format!("{} didn't come within 10 minutes", them.name)
+                            }
+                            e => e.to_string(),
+                        })?;
+                    break ws;
+                }
+                // They opened it meanwhile (or a meeting is still ending).
+                Err(ConnectError::Taken) => {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        let leads = me.public() < &them.key;
+        let session = Session::establish_known(ws, me, &them.key, leads)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((session, leads))
+    }
+}
+
+/// Reads the other side's offer.
+pub async fn read_offer(session: &mut Session) -> Result<Offer, String> {
+    match session.recv().await.map_err(|e| e.to_string())? {
+        (Kind::Offer, json) => serde_json::from_slice::<Offer>(&json)
+            .map_err(|e| format!("a bad offer from the other side: {e}")),
+        (k, _) => Err(format!("unexpected {k:?} from the other side")),
+    }
+}
+
+/// Pairing, on a code session: offers it (the side that opened the
+/// channel) or takes it (the side that joined and read the offer), and
+/// swaps long-term keys. Returns the other side's key. Over a code
+/// session, the key is whoever typed the code's.
+pub async fn pair(
+    session: &mut Session,
+    me: &contacts::Identity,
+    opener: bool,
+) -> Result<contacts::PublicKey, String> {
+    let fail = |e: session::Error| e.to_string();
+    if opener {
+        let offer = Offer {
+            what: What::Pair,
+            name: String::new(),
+            size: None,
+        };
+        session
+            .send(Kind::Offer, &serde_json::to_vec(&offer).expect("json"))
+            .await
+            .map_err(fail)?;
+    }
+    session
+        .send(Kind::Identity, me.public())
+        .await
+        .map_err(fail)?;
+    match session.recv().await.map_err(fail)? {
+        (Kind::Identity, key) => key
+            .try_into()
+            .map_err(|_| "a bad key from the other side".to_string()),
+        (Kind::Decline, _) => Err("the other side declined".into()),
+        (k, _) => Err(format!("unexpected {k:?} from the other side")),
+    }
+}
+
+impl Waiting {
+    pub fn code(&self) -> &Code {
+        &self.code
+    }
+
+    /// Waits (up to [`relay::WAIT`]) for the other side, then sets up the
+    /// encrypted session. A wrong code fails here.
+    pub async fn establish(mut self) -> Result<Session, String> {
+        session::wait_paired(&mut self.ws, relay::WAIT)
+            .await
+            .map_err(|e| match e {
+                session::Error::Timeout => "nobody joined within 10 minutes".to_string(),
+                e => e.to_string(),
+            })?;
+        Session::establish(self.ws, &self.code, true)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Offers a chat on an established session (the side that opened the
+/// channel), and waits for the other side to take it.
+pub async fn offer_chat(session: &mut Session) -> Result<(), String> {
+    let offer = Offer {
+        what: What::Chat,
+        name: String::new(),
+        size: None,
+    };
+    session
+        .send(Kind::Offer, &serde_json::to_vec(&offer).expect("json"))
+        .await
+        .map_err(|e| e.to_string())?;
+    match session.recv().await.map_err(|e| e.to_string())? {
+        (Kind::Accept, _) => Ok(()),
+        (Kind::Decline, _) => Err("the other side declined".into()),
+        (k, _) => Err(format!("unexpected {k:?} from the other side")),
+    }
+}
+
+/// Takes a chat offered with [`offer_chat`] (the joining side).
+pub async fn accept_chat(session: &mut Session) -> Result<(), String> {
+    session
+        .send(Kind::Accept, &[])
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Turns down an offer.
+pub async fn decline(session: &mut Session) -> Result<(), String> {
+    session
+        .send(Kind::Decline, &[])
+        .await
+        .map_err(|e| e.to_string())
+}

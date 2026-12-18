@@ -1,0 +1,40 @@
+[package]
+name = "cloak-send"
+description = "Send files end to end encrypted with a short code, through cloak's VPN tunnels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["encryption", "file-transfer", "wormhole", "privacy", "vpn"]
+categories = ["command-line-utilities", "cryptography", "network-programming"]
+
+[features]
+default = ["cli"]
+# The command line (`cloak send`, `receive`, `chat`, `relay`).
+cli = ["dep:clap", "cloak-reqwest/cli", "dep:tracing-subscriber"]
+
+[dependencies]
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive", "env"], optional = true }
+cloak-reqwest.workspace = true
+futures-util = "0.3.34"
+rand.workspace = true
+rustls = "0.23.49"
+rustls-platform-verifier = "0.7.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+snow = "0.10.3"
+spake2 = "0.4.0"
+tar = "0.4.47"
+tokio = { workspace = true, features = ["rt-multi-thread", "fs", "io-std", "net", "time", "macros", "sync", "io-util"] }
+tokio-rustls = "0.26.6"
+tokio-tungstenite = "0.30.0"
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+bytes = "1"
+tokio = { workspace = true, features = ["full"] }

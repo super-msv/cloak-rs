@@ -59,6 +59,7 @@ Techlore's chart and how to set each one up.
   - [Changing things while it runs](#changing-things-while-it-runs)
   - [monitor](#monitor)
   - [How cloak-vpn works](#how-cloak-vpn-works)
+- [Send files and chat, end to end encrypted](#send-files-and-chat-end-to-end-encrypted)
 - [Choosing servers](#choosing-servers)
 - [When something fails](#when-something-fails)
 - [Using the library](#using-the-library)
@@ -284,6 +285,7 @@ cloak-curl https://ipinfo.io/json         # should show a VPN address
 | `cloak curl https://example.com` | `cloak-curl https://example.com` |
 | `cloak run -- firefox`, `cloak socks`, `cloak connect HOST PORT` | `cloak-tunnel run …`, `socks`, `connect` |
 | `cloak up`, `status`, `monitor`, `set --country ch`, `pause`, `block`, … | `cloak-vpn up`, … |
+| `cloak send`, `receive`, `chat`, `relay` | [end-to-end encrypted transfers and chat](#send-files-and-chat-end-to-end-encrypted) |
 | `cloak tunnel …`, `cloak vpn …` | the full `cloak-tunnel` / `cloak-vpn` command lines |
 
 The rest of this README uses the individual names; `cloak` takes the same
@@ -645,6 +647,59 @@ view, `c` to clear, `q` to quit. Piped, it prints plain lines instead.
 - Everything is recorded in `/run/cloak-vpn/state.json` first, so
   `cloak-vpn down` can undo it even after a crash.
 
+## Send files and chat, end to end encrypted
+
+Send a file, a folder or a pipe to someone with a short code; nothing to sign
+up for:
+
+```console
+$ cloak send report.pdf
+Sending report.pdf (2.4 MB). On the other computer, run:
+
+    cloak receive 7-crimson-harbor
+
+$ cloak receive 7-crimson-harbor          # on the other computer
+Receive report.pdf (2.4 MB)? [Y/n]
+Received report.pdf, checksum verified.
+```
+
+`cloak send photos/` sends a folder, `pg_dump db | cloak send -` a stream
+(`cloak receive CODE > db.sql` on the other side). `cloak chat` starts a chat
+the same way: the other person joins with `cloak chat CODE`, and you type
+lines to each other until one of you presses Ctrl-D.
+
+- **Only the two of you can read it.** The code becomes a key with SPAKE2 (a
+  password-authenticated key exchange, the one magic-wormhole and croc use),
+  and a Noise handshake on that key encrypts everything with fresh keys. A
+  wrong code fails right away; someone guessing gets one try.
+- **Neither of you sees the other's address**, and nor does the relay, when
+  you both have a VPN set up: the connection to the relay goes through it.
+- **The relay** passes encrypted messages between the two of you and stores
+  nothing. The default one runs on Cloudflare at `relay.cloak-rs.com`; run
+  your own with `cloak relay --listen 0.0.0.0:4000` (behind a TLS proxy for
+  `wss://`) and use it with `--relay wss://your.host`.
+- Everything arrives in a temporary file and only gets its name once the
+  checksum matches; existing files are never overwritten.
+
+**Contacts: pair once, then no more codes.** `cloak pair` prints a code; the
+other person runs `cloak pair CODE`, and each of you saves the other under a
+name. After that:
+
+```console
+$ cloak send --to sam plans.pdf      # sam runs: cloak receive --from alex
+$ cloak chat sam                     # sam runs: cloak chat alex
+$ cloak contacts                     # names and safety numbers
+```
+
+Pairing swaps long-term keys over the code's encrypted session, so what you
+save is the key of whoever typed the code. Both screens show the same safety
+number: compare it with them once to rule out anyone in the middle. Later
+meetings need both keys to find each other on the relay and to get through
+the handshake, so nobody else can join or pose as either of you. Keys live in
+`~/.config/cloak/send/` (private files).
+
+The library, `cloak-send`, does the same in your own program (see its docs).
+
 ## Choosing servers
 
 These options work the same for `cloak-curl` and every `cloak-tunnel`
@@ -796,6 +851,10 @@ The Rust core is compiled in, so the VPN errors are the same classified ones:
 `cloak.DestinationTimeout`. See the [Python README](crates/cloak-py/README.md)
 for the full API.
 
+It also has [end-to-end encrypted transfers and chat](#send-files-and-chat-end-to-end-encrypted):
+`cloak.send(path_or_bytes, on_code=print)`, `cloak.receive(code)`,
+`cloak.Chat.start()`, `cloak.pair(...)`.
+
 ## Limitations
 
 - **TCP only.** UDP, apart from DNS, isn't carried: no QUIC/HTTP3, WebRTC,
@@ -847,8 +906,9 @@ token is stored anywhere: to crates.io by
 macOS and Windows. `python.yml` also builds and tests the wheels on every push
 to `main`. To release:
 
-1. Bump `version` in the root `Cargo.toml` (both `[workspace.package]` and the
-   `cloak-reqwest` dependency), and commit.
+1. Bump `version` in the root `Cargo.toml` (`[workspace.package]` and the
+   internal dependencies) and the internal dependencies in
+   `crates/cloak-cli/Cargo.toml` and `crates/cloak-py/Cargo.toml`, and commit.
 2. Tag the commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
 
 A crate's *first* release can't use trusted publishing (crates.io only
@@ -856,8 +916,12 @@ allows it for crates that exist): publish a new crate once by hand with a
 token, `cargo publish -p NAME`, then add the trusted publisher in its
 settings on crates.io.
 
-Both workflows check that the tag matches the version. Then the crates are
-published in dependency order, and the wheels go to PyPI.
+Both workflows check that the tag matches the version. Then the crates whose
+version isn't on crates.io yet are published in dependency order (so a
+release that stopped halfway can be run again), and the wheels go to PyPI.
+
+The hosted relay (`relay-worker/`) deploys separately, by
+[`relay.yml`](.github/workflows/relay.yml), whenever it changes on `main`.
 
 ## License
 

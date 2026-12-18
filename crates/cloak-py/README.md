@@ -100,6 +100,32 @@ with vpn.proxy() as url:   # socks5h://user:pass@127.0.0.1:port
 The proxy only listens on localhost and has random credentials. Host names are
 resolved inside the VPN.
 
+## End-to-end encrypted transfers and chat
+
+Send files, folders or bytes to someone with a short code, or chat, with
+only the two of you able to read it: the relay in the middle passes
+encrypted bytes, and through the VPN nobody sees anyone's address.
+
+```python
+import cloak
+
+cloak.send("report.pdf", on_code=print)              # prints a code like 7-crimson-harbor
+path = cloak.receive("7-crimson-harbor")             # on the other side: saved here
+data = cloak.receive("7-crimson-harbor", as_bytes=True)
+
+with cloak.Chat.start(on_code=print) as chat:        # they: cloak.Chat.join(code)
+    chat.send("hello")
+    for message in chat:                             # bytes, until they leave
+        print(message.decode())
+```
+
+Pair once and skip the codes: `cloak.pair(name="sam", on_code=print)` on
+one side, `cloak.pair(code, name="alex")` on the other (both return the same
+safety number, to compare once). Then `cloak.send(b"...", to="sam")`,
+`cloak.receive(from_="alex")`, `cloak.Chat.with_contact("sam")`.
+`cloak.contacts()` lists them. The same works from the command line (`cloak
+send`, `cloak receive`, `cloak chat`, `cloak pair`).
+
 ## Options
 
 `cloak.Session()` (also called `cloak.Pool`) takes the same options as the command line tools, with `-` written as

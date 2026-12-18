@@ -1,0 +1,199 @@
+"""End-to-end encrypted transfers and chat between two people, with a short
+code or with a contact you've paired with. Only the two of you can read
+what's sent: the relay in the middle passes encrypted bytes, and through the
+VPN (when one is set up) nobody sees anyone's address.
+
+    import cloak
+
+    # Sender: a file, a folder, or bytes.
+    cloak.send("report.pdf", on_code=lambda code: print("tell them:", code))
+
+    # Receiver, elsewhere.
+    path = cloak.receive("7-crimson-harbor")               # saved here
+    data = cloak.receive("7-crimson-harbor", as_bytes=True)
+
+    # Pair once, then no codes.
+    cloak.pair(name="sam", on_code=print)                  # they: cloak.pair("CODE", name="alex")
+    cloak.send(b"hi", name="note.txt", to="sam")           # they: cloak.receive(from_="alex")
+
+    with cloak.Chat.start(on_code=print) as chat:          # they: cloak.Chat.join("CODE")
+        chat.send("hello")
+        for message in chat:                               # bytes, until they leave
+            print(message.decode())
+
+VPN options are the same keyword arguments as for cloak.Session; with none
+set up, the relay is reached directly (with a warning). `relay=` picks another
+relay, `direct=True` skips the VPN.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import warnings
+from pathlib import Path
+from typing import Any, Callable, Iterator, List, Optional, Union
+
+from . import _cloak
+
+__all__ = ["send", "receive", "pair", "contacts", "forget", "Chat", "run_relay"]
+
+OnCode = Callable[[str], Any]
+
+
+def _default_on_code(kind: str) -> OnCode:
+    def show(code: str) -> None:
+        print(f"On the other side: cloak {kind} {code}", file=sys.stderr)
+
+    return show
+
+
+def _vpn_args(vpn: dict) -> list:
+    from . import _flags
+
+    for warning in _cloak.load_env_files():
+        warnings.warn(warning, stacklevel=3)
+    return _flags(vpn)
+
+
+def send(
+    what: Union[str, os.PathLike, bytes],
+    *,
+    to: Optional[str] = None,
+    name: Optional[str] = None,
+    on_code: Optional[OnCode] = None,
+    relay: Optional[str] = None,
+    direct: bool = False,
+    **vpn: Any,
+) -> None:
+    """Send a file or folder (a path) or bytes (named `name`), and wait until
+    the other side has it, checksum verified. With `to`, to a contact;
+    otherwise `on_code` gets the code to pass on (printed by default)."""
+    if isinstance(what, (bytes, bytearray, memoryview)):
+        path, data = None, bytes(what)
+    else:
+        path, data = os.fspath(what), None
+    if to is None and on_code is None:
+        on_code = _default_on_code("receive")
+    _cloak.e2e_send(_vpn_args(vpn), relay, direct, path, data, name, to, on_code)
+
+
+def receive(
+    code: Optional[str] = None,
+    *,
+    from_: Optional[str] = None,
+    output: Union[str, os.PathLike, None] = None,
+    as_bytes: bool = False,
+    max_bytes: int = 1 << 30,
+    relay: Optional[str] = None,
+    direct: bool = False,
+    **vpn: Any,
+) -> Union[Path, bytes]:
+    """Receive with a `code`, or from a contact (`from_`). Returns the saved
+    path (at `output`, or under its own name here; never overwriting), or the
+    content as bytes with `as_bytes` (up to `max_bytes`; also for streams)."""
+    got = _cloak.e2e_receive(
+        _vpn_args(vpn),
+        relay,
+        direct,
+        code,
+        from_,
+        None if output is None else os.fspath(output),
+        as_bytes,
+        max_bytes,
+    )
+    return got if isinstance(got, bytes) else Path(got)
+
+
+def pair(
+    code: Optional[str] = None,
+    *,
+    name: str,
+    on_code: Optional[OnCode] = None,
+    relay: Optional[str] = None,
+    direct: bool = False,
+    **vpn: Any,
+) -> str:
+    """Pair with someone and save them as `name`: without a code, `on_code`
+    gets one for them (they call pair(code, ...)). Returns the safety number,
+    the same on both sides: compare it with them once."""
+    if code is None and on_code is None:
+        on_code = _default_on_code("pair")
+    return _cloak.e2e_pair(_vpn_args(vpn), relay, direct, name, code, on_code)
+
+
+def contacts() -> List[dict]:
+    """Who you've paired with: [{"name": ..., "safety_number": ...}]."""
+    return [{"name": n, "safety_number": s} for n, s in _cloak.e2e_contacts()]
+
+
+def forget(name: str) -> bool:
+    """Remove a contact. Whether there was one."""
+    return _cloak.e2e_forget(name)
+
+
+class Chat:
+    """An end-to-end encrypted conversation: messages (bytes or str, up to
+    64 KB each) both ways, in order. Iterate for incoming messages (bytes)
+    until the other side leaves; close() (or the with block) leaves."""
+
+    def __init__(self, inner: "_cloak.Chat"):
+        self._inner = inner
+
+    @classmethod
+    def start(
+        cls,
+        *,
+        on_code: Optional[OnCode] = None,
+        relay: Optional[str] = None,
+        direct: bool = False,
+        **vpn: Any,
+    ) -> "Chat":
+        """A new chat: `on_code` gets the code for the other side (printed
+        by default); returns once they've joined."""
+        on_code = on_code or _default_on_code("chat")
+        return cls(_cloak.e2e_chat(_vpn_args(vpn), relay, direct, None, None, on_code))
+
+    @classmethod
+    def join(cls, code: str, *, relay: Optional[str] = None, direct: bool = False, **vpn: Any) -> "Chat":
+        """Joins the chat with this code."""
+        return cls(_cloak.e2e_chat(_vpn_args(vpn), relay, direct, code, None, None))
+
+    @classmethod
+    def with_contact(
+        cls, name: str, *, relay: Optional[str] = None, direct: bool = False, **vpn: Any
+    ) -> "Chat":
+        """A chat with a contact: both sides call this; whoever's first waits."""
+        return cls(_cloak.e2e_chat(_vpn_args(vpn), relay, direct, None, name, None))
+
+    def send(self, message: Union[str, bytes]) -> None:
+        if isinstance(message, str):
+            message = message.encode()
+        self._inner.send(bytes(message))
+
+    def recv(self, timeout: Optional[float] = None) -> Optional[bytes]:
+        """The next message, or None once the other side has left. Raises
+        cloak.Timeout after `timeout` seconds."""
+        return self._inner.recv(timeout)
+
+    def __iter__(self) -> Iterator[bytes]:
+        while True:
+            message = self.recv()
+            if message is None:
+                return
+            yield message
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def __enter__(self) -> "Chat":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+
+def run_relay(listen: str = "127.0.0.1:0") -> str:
+    """Run a relay in the background of this process (like `cloak relay`);
+    returns its address for `relay=`."""
+    return _cloak.e2e_relay(listen)

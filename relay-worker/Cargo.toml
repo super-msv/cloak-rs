@@ -1,0 +1,15 @@
+[package]
+name = "cloak-relay-worker"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "The hosted cloak relay, on Cloudflare Workers"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+worker = "0.9.0"
+
+[workspace]

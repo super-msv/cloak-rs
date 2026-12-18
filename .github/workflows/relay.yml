@@ -1,0 +1,55 @@
+name: Relay
+
+# Deploys relay-worker/ (the hosted relay for `cloak send`, `receive` and
+# `chat`, at relay.cloak-rs.com) to Cloudflare when it changes on main.
+# Needs the repository secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID;
+# without them it does nothing.
+
+on:
+  push:
+    branches: [main]
+    paths: ["relay-worker/**", ".github/workflows/relay.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay
+  cancel-in-progress: false
+
+env:
+  CLONE: git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" .
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Credentials
+        id: creds
+        env:
+          TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -n "$TOKEN" ]; then echo "ok=true" >> "$GITHUB_OUTPUT"
+          else echo "::notice::No CLOUDFLARE_API_TOKEN secret: not deploying the relay"; fi
+      - name: Check out
+        if: steps.creds.outputs.ok == 'true'
+        run: eval "$CLONE"
+      - name: Tools
+        if: steps.creds.outputs.ok == 'true'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install -q worker-build
+      - name: Test
+        if: steps.creds.outputs.ok == 'true'
+        working-directory: relay-worker
+        run: cargo test -q
+      - name: Deploy
+        if: steps.creds.outputs.ok == 'true'
+        working-directory: relay-worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+        run: npx --yes wrangler@4 deploy

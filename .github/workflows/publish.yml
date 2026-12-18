@@ -29,7 +29,20 @@ jobs:
         uses: rust-lang/crates-io-auth-action@v1
         id: auth
 
+      # Only crates whose version isn't on crates.io yet: a brand-new crate
+      # is published once by hand (trusted publishing can't create one), and
+      # a release that stopped halfway can be run again.
       - name: Publish
-        run: cargo publish --workspace
+        run: |
+          args=""
+          for pkg in $(cargo metadata --format-version 1 --no-deps \
+              | jq -r '.packages[] | select(.publish != []) | "\(.name)@\(.version)"'); do
+            name=${pkg%@*}; version=${pkg#*@}
+            status=$(curl -s -o /dev/null -w '%{http_code}' -A "cloak-rs release workflow" \
+              "https://crates.io/api/v1/crates/$name/$version")
+            if [ "$status" = 200 ]; then echo "$pkg is already published"; else args="$args -p $name"; fi
+          done
+          if [ -z "$args" ]; then echo "nothing to publish"; exit 0; fi
+          cargo publish $args
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

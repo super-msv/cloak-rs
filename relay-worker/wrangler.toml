@@ -1,0 +1,22 @@
+# The hosted relay for `cloak send`, `receive` and `chat`, at
+# wss://relay.cloak-rs.com. Deploy: see README.md in this folder.
+name = "cloak-relay"
+main = "build/worker/shim.mjs"
+compatibility_date = "2025-09-01"
+workers_dev = false
+send_metrics = false
+routes = [{ pattern = "relay.cloak-rs.com", custom_domain = true }]
+
+[build]
+command = "worker-build --release"
+
+[durable_objects]
+bindings = [{ name = "CHANNELS", class_name = "Channel" }]
+
+# SQLite-backed, so it runs on the Workers free plan. Channels store nothing.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Channel"]
+
+[observability]
+enabled = false
