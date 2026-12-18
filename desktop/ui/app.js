@@ -52,6 +52,14 @@ const PATHS = {
   copy: '<rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M15 8l2 2"/>',
   bolt: '<path d="M13 3 5 14h6l-1 7 8-11h-6z"/>',
+  reply: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
+  power: '<path d="M12 3v8"/><path d="M6.4 6.6a8 8 0 1 0 11.2 0"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+  pause: '<path d="M9 5v14M15 5v14"/>',
+  play: '<path d="M7 4.5v15l12-7.5z"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>',
+  ban: '<circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
 };
 
 function icon(name, cls) {
@@ -167,8 +175,12 @@ const S = {
   rows: new Map(),     // message ID -> row element (open conversation)
   badges: new Map(),   // conv ID -> unread count last shown (pops only when it changes)
   trayEls: new Map(),  // tray ID -> its element, kept so updates don't replay the entrance
-  last: null,          // last message shown (for grouping)
+  main: null,          // the open conversation's timeline: { tl, rows, last }
+  th: null,            // the open thread: { tl, rows, last, root, count, pane }
+  msgs: new Map(),     // message ID -> message (open conversation)
+  threads: new Map(),  // root message ID -> Set of reply IDs (open conversation)
   filter: "",
+  vpn: { info: null, events: [], sel: null, q: "", kind: "all", paused: false },
 };
 
 function conv(id) {
@@ -197,9 +209,10 @@ function renderRail() {
   const live = [...S.live.entries()].map(([id, l]) => ({ id, kind: "live", name: l.name, last: lastOf(id) }));
   const all = [...live, ...(S.ov ? S.ov.convs : [])].filter((c) => !q || c.name.toLowerCase().includes(q));
   all.sort((a, b) => (b.last ? b.last.at : 0) - (a.last ? a.last.at : 0) || a.name.localeCompare(b.name));
-  if (!all.length && q) {
+  const hits = q.trim().length >= 2 && S.found && S.found.q === S.filter ? S.found.list : [];
+  if (!all.length && q && !hits.length) {
     nav.append(h("div", { class: "convs-empty quiet", text: `Nothing matches “${S.filter.trim()}”.` }));
-  } else if (!all.length) {
+  } else if (!all.length && !q) {
     nav.append(h("div", { class: "convs-empty" },
       h("div", { class: "glyph" }, icon("handshake")),
       h("b", { text: "No conversations yet" }),
@@ -222,7 +235,62 @@ function renderRail() {
     S.badges.set(c.id, unread ? c.unread : 0);
     nav.append(el);
   }
+  if (hits.length) {
+    nav.append(h("div", { class: "convs-section", text: hits.length >= 60 ? "Messages, newest 60" : "Messages" }));
+    for (const f of hits) {
+      const c = conv(f.conv);
+      if (!c) continue;
+      nav.append(h("button", { class: "hit", onclick: () => showFound(f.conv, f.msg.id) },
+        avatar(c),
+        h("div", { class: "name", text: f.msg.mine ? `You, to ${c.name}` : c.kind === "group" ? `${f.msg.from} in ${c.name}` : c.name }),
+        h("div", { class: "when", text: when(f.msg.at) }),
+        h("div", { class: "preview" }, ...snippet(f.msg.kind === "file" && f.msg.file ? f.msg.file.name : f.msg.text, S.filter))));
+    }
+  }
   movePill(false);
+}
+
+// The part of a message around the first word searched for, with the
+// words marked (as text nodes: never markup from a message).
+function snippet(text, query) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const flat = text.replace(/\s+/g, " ");
+  const low = flat.toLowerCase();
+  const at = Math.max(0, low.indexOf(words[0] || ""));
+  const start = at > 40 ? flat.lastIndexOf(" ", at - 30) + 1 : 0;
+  const cut = flat.slice(start, start + 160);
+  const out = start ? ["…"] : [];
+  const re = new RegExp("(" + words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")", "gi");
+  cut.split(re).forEach((part, i) => out.push(i % 2 ? h("mark", { text: part }) : part));
+  return out;
+}
+
+let searching = 0;
+function searchMessages() {
+  clearTimeout(searching);
+  const q = S.filter;
+  if (q.trim().length < 2) { S.found = null; return; }
+  searching = setTimeout(async () => {
+    try {
+      const list = await call("search", { query: q });
+      if (S.filter === q) { S.found = { q, list }; renderRail(); }
+    } catch (e) { /* nothing kept, nothing found */ }
+  }, 140);
+}
+
+async function showFound(id, msgId) {
+  if (S.open !== id || !S.main) await openConv(id);
+  if (!S.msgs.has(msgId)) return;
+  const root = rootOf(msgId);
+  let el;
+  if (root !== msgId) { openThread(root); el = S.th && S.th.rows.get(msgId); }
+  else el = S.main.rows.get(msgId);
+  if (!el) return;
+  el.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
+  el.classList.remove("found");
+  el.offsetWidth;
+  el.classList.add("found");
+  setTimeout(() => el.classList.remove("found"), 2200);
 }
 
 function lastOf(id) {
@@ -294,6 +362,7 @@ function renderTray() {
 // ---------------------------------------------------------------- home
 
 function home() {
+  leaving();
   S.open = null;
   S.rows.clear();
   renderRail();
@@ -345,14 +414,17 @@ async function openConv(id) {
   const c = conv(id);
   if (!c) return home();
   const changed = S.open !== id;
+  leaving();
   S.open = id;
   S.rows.clear();
-  S.last = null;
+  S.msgs.clear();
+  S.threads.clear();
   if (c.unread) { c.unread = 0; call("mark_read", { conv: id }); }
   renderRail();
   if (changed) movePill(true);
 
   const tl = h("div", { class: "timeline" }, h("div", { class: "spacer" }), intro(c));
+  S.main = { tl, rows: S.rows, last: null };
   const jump = h("button", { class: "jump", title: "Jump to the newest", "aria-label": "Jump to the newest message", tabindex: "-1",
     onclick: () => { tl.scrollTop = tl.scrollHeight; } }, icon("send"));
   S.stuck = true;
@@ -361,10 +433,7 @@ async function openConv(id) {
     jump.classList.toggle("on", !S.stuck);
     jump.tabIndex = S.stuck ? -1 : 0;
   }, { passive: true });
-  tl.addEventListener("mouseover", (e) => {
-    const r = e.target.closest && e.target.closest(".row");
-    if (r && r !== tl.lastPicked) { tl.lastPicked = r; placePicker(r, tl); }
-  });
+  hoverPicker(tl);
   const ta = h("textarea", { rows: 1, placeholder: placeholder(c), spellcheck: "true" });
   const send = h("button", { class: "send", "aria-label": "Send" }, icon("send"));
   const box = h("div", { class: "compose-box" },
@@ -379,7 +448,7 @@ async function openConv(id) {
     const text = ta.value;
     if (!text.trim()) return;
     ta.value = ""; grow();
-    try { await call("send_text", { conv: id, text }); }
+    try { await call("send_text", { conv: id, text, replyTo: null }); }
     catch (e) { toast(e.message, true); }
   };
   ta.addEventListener("input", grow);
@@ -402,12 +471,12 @@ async function openConv(id) {
   const live = S.live.get(id);
   if (live && live.ended) { ta.disabled = true; ta.placeholder = "This chat has ended"; }
 
-  const view = h("section", { class: "chat view-in" }, header(c), h("div", { class: "tl-wrap" }, tl, jump), h("div", { class: "composer" }, box, note(c)));
-  document.getElementById("main").replaceChildren(view);
+  const view = h("section", { class: "chat" }, header(c), h("div", { class: "tl-wrap" }, tl, jump), h("div", { class: "composer" }, box, note(c)));
+  document.getElementById("main").replaceChildren(h("div", { class: "split view-in" }, view));
 
   const msgs = c.kind === "live" ? (S.live.get(id).msgs || []) : await call("history", { conv: id });
   if (S.open !== id) return;
-  for (const m of msgs) addRow(tl, m, c, false);
+  for (const m of msgs) place(m, c, false);
   tl.style.scrollBehavior = "auto";
   tl.scrollTop = tl.scrollHeight;
   tl.style.scrollBehavior = "";
@@ -455,8 +524,9 @@ function intro(c) {
   return h("div", { class: "intro" }, avatar(c, "lg"), h("h3", { text: c.name }), h("div", { text }));
 }
 
-function addRow(tl, m, c, animate) {
-  const existing = S.rows.get(m.id);
+function addRow(P, m, c, animate) {
+  const tl = P.tl;
+  const existing = P.rows.get(m.id);
   if (existing) {
     const before = new Set([...existing.querySelectorAll(".react")].map((p) => p.dataset.k));
     const after = new Set((m.reactions || []).map((r) => r.emoji));
@@ -465,32 +535,32 @@ function addRow(tl, m, c, animate) {
       const k = e + (m.reactions || []).filter((r) => r.emoji === e).length;
       if (!before.has(k)) changed.add(k);
     }
-    const fresh = row(m, c, existing.classList.contains("first"), changed);
-    for (const k of ["hovered", "pick-above", "pick-below"]) if (existing.classList.contains(k)) fresh.classList.add(k);
+    const fresh = row(m, c, existing.classList.contains("first"), changed, P);
+    for (const k of ["hovered", "pick-above", "pick-below", "in-thread"]) if (existing.classList.contains(k)) fresh.classList.add(k);
     if (!existing.classList.contains("last")) fresh.classList.remove("last");
     existing.replaceWith(fresh);
-    S.rows.set(m.id, fresh);
+    P.rows.set(m.id, fresh);
     return;
   }
-  const prev = S.last;
+  const prev = P.last;
   if (!prev || dayName(prev.at) !== dayName(m.at)) tl.append(h("div", { class: "day", text: dayName(m.at) }));
   if (m.kind === "system") {
     const el = h("div", { class: "sys", text: m.text });
     tl.append(el);
-    S.rows.set(m.id, el);
-    S.last = m;
+    P.rows.set(m.id, el);
+    P.last = m;
     return;
   }
   const first = !prev || prev.kind === "system" || prev.mine !== m.mine || prev.from !== m.from || m.at - prev.at > 300 || dayName(prev.at) !== dayName(m.at);
   if (!first) {
-    const p = S.rows.get(prev.id);
+    const p = P.rows.get(prev.id);
     if (p) p.classList.remove("last");
   }
-  const el = row(m, c, first);
+  const el = row(m, c, first, null, P);
   if (animate && !reduced) el.classList.add("enter");
   tl.append(el);
-  S.rows.set(m.id, el);
-  S.last = m;
+  P.rows.set(m.id, el);
+  P.last = m;
 }
 
 const MEDIA = /\.(png|jpe?g|gif|webp|avif|bmp|mp4|webm|mov|m4v|ogv)$/i;
@@ -555,10 +625,12 @@ function reactions(m, fresh) {
     }, globalThis.emoji(emoji), e.names.length > 1 ? h("b", { text: e.names.length }) : null)));
 }
 
-function picker(m) {
+function picker(m, threadable) {
   const mine = myReaction(m);
   return h("div", { class: "picker", role: "toolbar", "aria-label": "React" },
-    ...EMOJI.map((e) => h("button", { class: e === mine ? "on" : "", "aria-label": "React " + e, onclick: () => react(m, e) }, emoji(e))));
+    ...EMOJI.map((e) => h("button", { class: e === mine ? "on" : "", "aria-label": "React " + e, onclick: () => react(m, e) }, emoji(e))),
+    threadable ? h("i", { class: "pick-sep" }) : null,
+    threadable ? h("button", { class: "pick-reply", title: "Reply in a thread", "aria-label": "Reply in a thread", onclick: () => openThread(rootOf(m.id)) }, icon("reply")) : null);
 }
 
 function mediaCard(m) {
@@ -611,15 +683,18 @@ function placePicker(r, tl) {
   r.classList.add(b.top - box.top >= p.offsetHeight + 16 ? "pick-above" : "pick-below");
 }
 
-function row(m, c, first, fresh) {
+function row(m, c, first, fresh, P) {
   const el = h("div", { class: "row last" + (m.mine ? " mine" : "") + (first ? " first" : "") + (m.state === "failed" ? " failed" : "") + (m.state === "waiting" ? " waiting" : ""), style: hues(m.from) });
   if (first && !m.mine && (c.kind === "group")) el.append(h("div", { class: "from", text: m.from }));
   if (m.kind === "file" && m.file && m.file.path && MEDIA.test(m.file.path) && m.state !== "failed") el.append(mediaCard(m));
   else if (m.kind === "file") el.append(fileCard(m));
   else el.append(h("div", { class: "bubble", text: m.text, ondblclick: () => canReact(m, c) && react(m, "❤️") }));
-  if (canReact(m, c)) el.append(picker(m));
+  if (m.reply_to && P === S.main && !S.msgs.has(m.reply_to)) el.prepend(h("div", { class: "replied", text: "Replying to an earlier message" }));
+  if (canReact(m, c)) el.append(picker(m, P === S.main));
   const r = reactions(m, fresh);
   if (r) el.append(r);
+  const kids = P === S.main && S.threads.get(m.id);
+  if (kids && kids.size) el.append(threadChip(m.id, kids));
   const meta = h("div", { class: "meta" }, clock(m.at));
   if (m.mine) {
     if (m.state === "sending") meta.append(icon("clock"));
@@ -671,11 +746,10 @@ function onMsg({ conv: id, msg, unread }) {
     l.last = msg;
   }
   if (S.open === id) {
-    const tl = document.querySelector(".timeline");
-    if (tl) {
+    if (S.main) {
       const near = S.stuck;
-      addRow(tl, msg, conv(id), true);
-      if (near || msg.mine) tl.scrollTop = tl.scrollHeight;
+      const where = place(msg, conv(id), true);
+      if (where === S.main && (near || msg.mine)) S.main.tl.scrollTop = S.main.tl.scrollHeight;
     }
     if (unread && document.hasFocus()) call("mark_read", { conv: id });
   }
@@ -1274,14 +1348,29 @@ function settingsSheet() {
     const relay = h("input", { class: "input", value: st.relay, spellcheck: "false" });
     relay.addEventListener("change", () => { st.relay = relay.value.trim(); save(); });
     const vpnText = S.ov.status.vpn_ready
-      ? "Hides your address from the relay, using the VPN you set up with `cloak setup`."
-      : "Set up a VPN first with `cloak setup`: until then the relay sees your address (never your content).";
+      ? "Hides your address from the relay, using your VPN provider."
+      : "Set up your VPN provider first, under System VPN: until then the relay sees your address (never your content).";
+    const login = h("button", { class: "toggle", role: "switch", "aria-checked": "false", "aria-label": "Start cloak when you log in" });
+    call("autostart", { on: null }).then((on) => login.setAttribute("aria-checked", on ? "true" : "false")).catch(() => login.disabled = true);
+    login.addEventListener("click", async () => {
+      const on = login.getAttribute("aria-checked") !== "true";
+      try { login.setAttribute("aria-checked", (await call("autostart", { on })) ? "true" : "false"); }
+      catch (x) { toast(x.message, true); }
+    });
     s.show(h("h2", { text: "Settings" }),
+      h("div", { class: "section", text: "Look" }),
+      themePicker(),
       h("div", { class: "section", text: "Privacy" }),
       h("div", { class: "panel" },
         toggle("vpn", "Connect through your VPN", vpnText),
         toggle("notify", "Notifications", "Say who sent something when the window is in the background, never what."),
-        toggle("history", "Keep history on this device", "Off: conversations are forgotten when you quit.")),
+        toggle("history", "Keep history on this device", S.ov.history_key === "keychain"
+          ? "Encrypted on disk, with a key in your system's keychain. Off: conversations are forgotten when you quit."
+          : "Encrypted on disk, but this system has no keychain, so its key sits next to it, readable by you alone. Off: forgotten when you quit.")),
+      h("div", { class: "section", text: "Running" }),
+      h("div", { class: "panel" },
+        toggle("tray", "Keep running in the tray", "Closing the window keeps cloak receiving. Quit from the tray icon."),
+        h("div", { class: "switch" }, h("div", { class: "txt" }, h("b", { text: "Start cloak when you log in" }), h("span", { text: "In the tray, without opening the window." })), login)),
       h("div", { class: "section", text: "Files and network" }),
       h("div", { class: "field" }, h("label", { text: "Save received files in" }),
         h("div", { style: "display:flex;gap:8px" }, h("input", { class: "input", value: S.ov.downloads, readonly: true, title: S.ov.downloads }),
@@ -1355,10 +1444,665 @@ async function setupDrop() {
   });
 }
 
+// ---------------------------------------------------------------- threads
+
+// Where a message goes: the timeline, or the thread it answers.
+function rootOf(id) {
+  let m = S.msgs.get(id);
+  for (let i = 0; m && m.reply_to && S.msgs.has(m.reply_to) && i < 50; i++) m = S.msgs.get(m.reply_to);
+  return m ? m.id : id;
+}
+
+function place(m, c, animate) {
+  S.msgs.set(m.id, m);
+  const root = m.reply_to && S.msgs.has(m.reply_to) ? rootOf(m.reply_to) : null;
+  if (!root || root === m.id) {
+    addRow(S.main, m, c, animate);
+    if (S.th && S.th.root === m.id) addRow(S.th, m, c, false);
+    return S.main;
+  }
+  const kids = S.threads.get(root) || new Set();
+  const isNew = !kids.has(m.id);
+  kids.add(m.id);
+  S.threads.set(root, kids);
+  if (isNew) addRow(S.main, S.msgs.get(root), c, false); // its chip
+  if (S.th && S.th.root === root) {
+    const near = S.th.tl.scrollHeight - S.th.tl.scrollTop - S.th.tl.clientHeight < 140;
+    addRow(S.th, m, c, animate);
+    countLine();
+    if (near || m.mine) S.th.tl.scrollTop = S.th.tl.scrollHeight;
+    return S.th;
+  }
+  return null;
+}
+
+function threadChip(root, kids) {
+  const replies = [...kids].map((k) => S.msgs.get(k)).filter(Boolean);
+  const people = [...new Map(replies.map((r) => [r.from, r])).values()].slice(-3);
+  const last = replies.reduce((a, b) => (b.at > a.at ? b : a), replies[0]);
+  return h("button", { class: "thread-chip", onclick: () => openThread(root), "aria-label": `Open the thread: ${replies.length} replies` },
+    h("span", { class: "faces" }, ...people.map((r) => avatar({ name: r.mine ? (S.ov.me.name || "you") : r.from, key: r.mine ? S.ov.me.key : r.from }, "xs"))),
+    h("b", { text: replies.length === 1 ? "1 reply" : `${replies.length} replies` }),
+    h("span", { text: last ? when(last.at) : "" }));
+}
+
+function countLine() {
+  if (!S.th) return;
+  const n = (S.threads.get(S.th.root) || new Set()).size;
+  S.th.count.textContent = n ? (n === 1 ? "1 reply" : `${n} replies`) : "No replies yet";
+}
+
+function hoverPicker(tl) {
+  tl.addEventListener("mouseover", (e) => {
+    const r = e.target.closest && e.target.closest(".row");
+    if (r && r !== tl.lastPicked) { tl.lastPicked = r; placePicker(r, tl); }
+  });
+}
+
+function openThread(root) {
+  const c = conv(S.open);
+  const m = S.msgs.get(root);
+  if (!c || !m) return;
+  if (S.th && S.th.root === root) { S.th.ta.focus(); return; }
+  const split = document.querySelector("#main .split");
+  const had = !!S.th;
+  closeThread(true);
+  const tl = h("div", { class: "timeline thread-tl" });
+  const count = h("div", { class: "thread-count" });
+  const ta = h("textarea", { rows: 1, placeholder: "Reply in the thread", spellcheck: "true" });
+  const send = h("button", { class: "send", "aria-label": "Send the reply" }, icon("send"));
+  const grow = () => {
+    ta.style.height = "auto";
+    ta.style.height = Math.min(ta.scrollHeight, 160) + "px";
+    send.classList.toggle("ready", ta.value.trim().length > 0);
+  };
+  const submit = async () => {
+    const text = ta.value;
+    if (!text.trim()) return;
+    ta.value = ""; grow();
+    try { await call("send_text", { conv: S.open, text, replyTo: root }); }
+    catch (e) { toast(e.message, true); }
+  };
+  ta.addEventListener("input", grow);
+  ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); } });
+  send.addEventListener("click", submit);
+  hoverPicker(tl);
+  const pane = h("aside", { class: "thread" + (had || reduced ? "" : " enter"), "aria-label": "Thread" },
+    h("header", { class: "thread-head" },
+      h("div", { class: "who" }, h("h2", { text: "Thread" }), h("div", { class: "sub", text: c.kind === "group" ? "@" + c.name : "with " + c.name })),
+      h("button", { class: "icon-btn", title: "Close the thread (Esc)", "aria-label": "Close the thread", onclick: () => closeThread() }, icon("x"))),
+    h("div", { class: "tl-wrap" }, tl),
+    h("div", { class: "composer" }, h("div", { class: "compose-box" }, ta, send)));
+  const width = () => clampThread(S.ov.settings.thread_width || 380);
+  pane.style.width = width() + "px";
+  const handle = h("div", { class: "split-handle", role: "separator", "aria-orientation": "vertical", "aria-label": "Thread width", tabindex: "0" });
+  splitter(handle, {
+    get: () => pane.offsetWidth, dir: -1, min: 300, max: () => Math.max(300, split.offsetWidth - 380),
+    set: (w) => { pane.style.width = w + "px"; },
+    save: (w) => saveSetting({ thread_width: Math.round(w) }),
+    reset: () => 380,
+  });
+  split.append(handle, pane);
+  const P = { tl, rows: new Map(), last: null, root, count, pane, handle, ta };
+  S.th = P;
+  addRow(P, m, c, false);
+  tl.append(count);
+  P.last = { at: m.at, kind: "system" }; // replies start their own run below the line
+  const replies = [...(S.threads.get(root) || [])].map((k) => S.msgs.get(k)).filter(Boolean).sort((a, b) => a.at - b.at);
+  for (const r of replies) addRow(P, r, c, false);
+  countLine();
+  for (const [id, el] of S.main.rows) el.classList.toggle("in-thread", id === root);
+  tl.scrollTop = tl.scrollHeight;
+  setTimeout(() => ta.focus(), 60);
+}
+
+function clampThread(w) {
+  const split = document.querySelector("#main .split");
+  const max = split ? Math.max(300, split.offsetWidth - 380) : 600;
+  return Math.max(300, Math.min(max, w));
+}
+
+function closeThread(instant) {
+  const P = S.th;
+  if (!P) return;
+  S.th = null;
+  if (S.main) for (const el of S.main.rows.values()) el.classList.remove("in-thread");
+  P.handle.remove();
+  if (instant || reduced) { P.pane.remove(); return; }
+  P.pane.classList.add("leave");
+  setTimeout(() => P.pane.remove(), 220);
+}
+
+// Leaving a conversation or the VPN view.
+function leaving() {
+  closeThread(true);
+  S.main = null;
+  if (S.open === "vpn") { call("vpn_watch", { on: false }); S.vpn.listEl = null; }
+}
+
+// ---------------------------------------------------------------- split panes
+
+// Dragging (or arrow keys on) a handle resizes the pane beside it.
+// dir: 1 when dragging right makes it wider, -1 when it makes it narrower.
+function splitter(handle, o) {
+  const clamp = (w) => Math.round(Math.max(o.min, Math.min(o.max(), w)));
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    const x0 = e.clientX, w0 = o.get();
+    document.body.classList.add("resizing");
+    handle.classList.add("on");
+    const move = (ev) => o.set(clamp(w0 + o.dir * (ev.clientX - x0)));
+    const up = () => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", up);
+      handle.removeEventListener("pointercancel", up);
+      document.body.classList.remove("resizing");
+      handle.classList.remove("on");
+      o.save(o.get());
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", up);
+  });
+  handle.addEventListener("keydown", (e) => {
+    const step = e.shiftKey ? 64 : 16;
+    const d = e.key === "ArrowRight" ? step : e.key === "ArrowLeft" ? -step : 0;
+    if (!d) return;
+    e.preventDefault();
+    o.set(clamp(o.get() + o.dir * d));
+    o.save(o.get());
+  });
+  handle.addEventListener("dblclick", () => { o.set(clamp(o.reset())); o.save(o.get()); });
+}
+
+function setupRail() {
+  const app = document.getElementById("app");
+  const rail = document.querySelector(".rail");
+  const set = (w) => { app.style.setProperty("--rail", w + "px"); movePill(false); };
+  if (S.ov.settings.rail_width) set(Math.max(240, Math.min(460, S.ov.settings.rail_width)));
+  const handle = h("div", { class: "split-handle rail-handle", role: "separator", "aria-orientation": "vertical", "aria-label": "Sidebar width", tabindex: "0" });
+  splitter(handle, {
+    get: () => rail.offsetWidth, dir: 1, min: 240, max: () => Math.min(460, window.innerWidth - 520),
+    set, save: (w) => saveSetting({ rail_width: w }), reset: () => 300,
+  });
+  rail.append(handle);
+  window.addEventListener("resize", () => { if (S.th) S.th.pane.style.width = clampThread(S.th.pane.offsetWidth) + "px"; });
+
+  const entry = h("button", { class: "vpn-entry", id: "vpn-entry", onclick: () => vpnView() },
+    h("div", { class: "avatar vpn-glyph" }, icon("shield")),
+    h("div", { class: "name", text: "System VPN" }),
+    h("div", { class: "preview", text: "Checking…" }),
+    h("i", { class: "lamp" }));
+  document.getElementById("convs").before(entry);
+}
+
+async function saveSetting(patch) {
+  Object.assign(S.ov.settings, patch);
+  try { await call("set_settings", { settings: S.ov.settings }); }
+  catch (e) { toast(e.message, true); }
+}
+
+// ---------------------------------------------------------------- themes
+
+const THEMES = [
+  ["night", "Night", "#090718", "#17143a", "#00ecff", "#a855f7"],
+  ["dusk", "Dusk", "#120818", "#281533", "#ffa866", "#d65cb6"],
+  ["aurora", "Aurora", "#041312", "#0d2a26", "#48f0aa", "#788cff"],
+  ["daylight", "Daylight", "#f8f9fc", "#eceef7", "#265ceb", "#7c3aed"],
+  ["contrast", "Contrast", "#000000", "#1c1c1c", "#ffde00", "#ffffff"],
+];
+
+function applyTheme(t, animate) {
+  const root = document.documentElement;
+  const name = THEMES.some(([id]) => id === t) ? t : "night";
+  if ((root.dataset.theme || "night") === name) return;
+  if (animate && !reduced) {
+    root.classList.add("theming");
+    setTimeout(() => root.classList.remove("theming"), 320);
+  }
+  if (name === "night") delete root.dataset.theme; else root.dataset.theme = name;
+}
+
+function themePicker() {
+  const now = S.ov.settings.theme || "night";
+  const box = h("div", { class: "themes", role: "radiogroup", "aria-label": "Theme" });
+  for (const [id, label, bg, surface, accent, second] of THEMES) {
+    const b = h("button", { class: "theme", role: "radio", "aria-checked": id === now ? "true" : "false", "aria-label": label,
+      onclick: () => {
+        box.querySelectorAll(".theme").forEach((x) => x.setAttribute("aria-checked", "false"));
+        b.setAttribute("aria-checked", "true");
+        applyTheme(id, true);
+        saveSetting({ theme: id });
+      } },
+      h("div", { class: "swatch", style: `background:${bg}` },
+        h("i", { style: `background:${surface}` }),
+        h("i", { style: `background:linear-gradient(120deg, ${accent}, ${second})` }),
+        h("i", { style: `background:${surface}` })),
+      h("span", { text: label }));
+    box.append(b);
+  }
+  return box;
+}
+
+// ---------------------------------------------------------------- the system VPN
+
+const KINDS = [["all", "All"], ["vpn", "VPN"], ["direct", "Direct"], ["blocked", "Blocked"]];
+
+async function vpnPoll() {
+  try { S.vpn.info = await call("vpn_info"); }
+  catch (e) { S.vpn.info = null; }
+  renderVpnEntry();
+  return S.vpn.info;
+}
+
+function vpnRoute(info) {
+  const st = info && info.status;
+  if (!st) return "";
+  if (st.vpn_paused) return "Paused: going out directly";
+  if (st.default === "direct") return "Watching and blocking, no VPN";
+  if (st.default === "block") return "Blocking everything";
+  const countries = [...new Set((st.profiles || []).flatMap((p) => p.countries || []))];
+  return countries.length && countries.length <= 3 ? `Through ${countries.map((c) => c.toUpperCase()).join(", ")}` : "Everything through the VPN";
+}
+
+function renderVpnEntry() {
+  const el = document.getElementById("vpn-entry");
+  if (!el) return;
+  const info = S.vpn.info;
+  const state = info ? info.state : "off";
+  el.dataset.state = state;
+  el.classList.toggle("on", S.open === "vpn");
+  el.querySelector(".preview").textContent =
+    !info ? "Not available" :
+    state === "on" ? vpnRoute(info) :
+    state === "locked" ? "On, started outside cloak" :
+    info.configured.length ? "Off" : "Not set up";
+}
+
+function host(e) { return e.port ? `${e.host}:${e.port}` : e.host; }
+
+function vpnView() {
+  leaving();
+  S.open = "vpn";
+  renderRail();
+  renderVpnEntry();
+  const main = document.getElementById("main");
+  const view = h("section", { class: "vpnview view-in" });
+  main.replaceChildren(view);
+  S.vpn.view = view;
+  drawVpn();
+  vpnPoll().then(drawVpn);
+  call("vpn_watch", { on: true });
+  clearInterval(S.vpn.timer);
+  S.vpn.timer = setInterval(async () => {
+    if (S.open !== "vpn") { clearInterval(S.vpn.timer); return; }
+    const before = S.vpn.info && S.vpn.info.state;
+    await vpnPoll();
+    if (S.open !== "vpn") return;
+    if ((S.vpn.info && S.vpn.info.state) !== before) drawVpn(); else vpnNumbers();
+  }, 2000);
+}
+
+async function vpnDo(request, ok) {
+  try {
+    const r = await call("vpn_request", { request });
+    if (!r.ok) throw new Error(r.text || "it said no");
+    if (ok) toast(ok);
+    await vpnPoll();
+    if (S.open === "vpn") drawVpn();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function vpnStart(route, btn) {
+  if (btn) { btn.disabled = true; btn.classList.add("busy"); btn.lastChild.textContent = "Waiting for your password…"; }
+  try {
+    await call("vpn_start", { default: route || null });
+    toast(route === "direct" ? "Watching your connections" : "The VPN is on");
+  } catch (e) {
+    if (e.message !== "cancelled") toast(e.message, true);
+  }
+  await vpnPoll();
+  if (S.open === "vpn") drawVpn();
+}
+
+async function vpnStop(btn) {
+  if (btn) { btn.disabled = true; btn.lastChild.textContent = "Stopping…"; }
+  try { await call("vpn_stop"); toast("The VPN is off. Your network is back to normal."); }
+  catch (e) { toast(e.message, true); }
+  await vpnPoll();
+  if (S.open === "vpn") drawVpn();
+}
+
+function drawVpn() {
+  const view = S.vpn.view;
+  if (!view || S.open !== "vpn") return;
+  const info = S.vpn.info;
+  const state = info ? info.state : "off";
+  const head = h("header", { class: "chat-head" },
+    h("div", { class: "avatar vpn-glyph" + (state === "on" ? " live" : "") }, icon("shield")),
+    h("div", { class: "who" }, h("h2", { text: "System VPN" }), h("div", { class: "sub", id: "vpn-sub", text: vpnSub(info) })));
+  if (state === "on") {
+    const stop = h("button", { class: "btn small", onclick: () => vpnStop(stop) }, icon("power"), h("span", { text: "Turn off" }));
+    head.append(stop);
+  }
+  const body = h("div", { class: "vpn-body" });
+  if (!info) body.append(h("div", { class: "vpn-hero" }, h("p", { class: "lede", text: "The VPN can't be reached from here." })));
+  else if (state === "on") body.append(vpnControls(info), vpnTraffic());
+  else if (state === "locked") body.append(vpnLocked(info));
+  else body.append(vpnOff(info));
+  if (info && state !== "on") body.append(vpnProviders(info));
+  view.replaceChildren(head, body);
+  if (state === "on") renderEvents(true);
+}
+
+function vpnSub(info) {
+  if (!info) return "";
+  if (info.state === "on") {
+    const st = info.status || {};
+    return `On for ${ago(st.uptime || 0)}. ${vpnRoute(info)}.`;
+  }
+  if (info.state === "locked") return "On, but cloak wasn't given access to it";
+  return "Off: this computer connects directly";
+}
+
+function ago(secs) {
+  if (secs < 60) return `${secs}s`;
+  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
+  return `${Math.floor(secs / 86400)}d ${Math.floor((secs % 86400) / 3600)}h`;
+}
+
+function vpnOff(info) {
+  const ready = info.configured.length > 0;
+  const go = h("button", { class: "power", disabled: !ready, onclick: () => vpnStart(null, go) }, icon("power"), h("span", { text: "Turn on the VPN" }));
+  const names = info.configured.map(([, n]) => n).join(", ");
+  return h("div", { class: "vpn-hero" },
+    go,
+    h("h1", { text: ready ? "Every app, through your VPN" : "Set up your VPN first" }),
+    h("p", { class: "lede", text: ready
+      ? `Your whole computer's connections go through ${names}, on tunnels that change as you go. Ads and trackers are blocked. Your system asks for an administrator's password to start it.`
+      : "cloak uses the VPN you already pay for. Choose your provider below and give it the WireGuard file or login it asks for." }),
+    ready ? h("button", { class: "linkish", text: "Or just watch and block, without a VPN", onclick: (e) => vpnStart("direct", null) }) : null,
+    info.platform === "windows" ? h("p", { class: "help", text: "On Windows only administrators can watch and change it while it runs: start it here, and run cloak as an administrator for the live view." }) : null);
+}
+
+function vpnLocked(info) {
+  return h("div", { class: "vpn-hero" },
+    h("div", { class: "glyph" }, icon("lock")),
+    h("h1", { text: "It's on, started somewhere else" }),
+    h("p", { class: "lede" }, ...withCode("It was started from a terminal (`sudo cloak up`), which doesn't let this app watch or change it. Stop it there with `sudo cloak down`, then start it here.")));
+}
+
+function vpnProviders(info) {
+  const list = h("div", { class: "panel" });
+  if (!info.configured.length) list.append(h("div", { class: "li empty", text: "No provider set up yet." }));
+  for (const [id, name] of info.configured) {
+    list.append(h("div", { class: "li" },
+      h("div", { class: "ai" }, icon("key")),
+      h("div", { class: "txt" }, h("b", { text: name }), h("span", { text: id.startsWith("wireguard:") ? "WireGuard files" : "Credentials saved" })),
+      h("button", { class: "icon-btn", title: "Forget " + name, "aria-label": "Forget " + name, onclick: async () => {
+        if (!confirm(`Forget your ${name} credentials on this computer?`)) return;
+        try { await call("vpn_setup_forget", { id }); await vpnPoll(); drawVpn(); } catch (e) { toast(e.message, true); }
+      } }, icon("trash"))));
+  }
+  return h("div", { class: "vpn-providers" },
+    h("div", { class: "section-head" }, h("div", { class: "section", text: "Your VPN providers" }),
+      h("button", { class: "btn small", onclick: () => vpnSetup(info) }, icon("plus"), "Add a provider")),
+    list,
+    h("div", { class: "help", text: `Kept only on this computer, readable by you alone, in ${info.credentials_dir}. The command line tools use them too.` }));
+}
+
+function vpnControls(info) {
+  const st = info.status || {};
+  const profiles = (st.profiles || []).map((p) => p.name);
+  const route = st.default;
+  const opts = [...profiles.map((p) => [p, profiles.length > 1 ? p : "VPN"]), ["direct", "Direct"], ["block", "Block all"]];
+  const routeSeg = segmented(opts, route, (v) => vpnDo({ cmd: "set", profile: null, args: [], route: v }, v === "direct" ? "Going out directly" : v === "block" ? "Blocking everything" : "Through the VPN"));
+  const country = h("input", { class: "input", placeholder: "Any", spellcheck: "false", value: (profileOpt(st, "--country") || "").toUpperCase(), "aria-label": "Countries" });
+  const setCountry = () => {
+    const v = country.value.trim().toLowerCase().replace(/\s+/g, "");
+    vpnDo(v ? { cmd: "set", profile: null, args: ["--country", v], route: null } : { cmd: "reset", profile: null }, v ? `Servers in ${v.toUpperCase()}` : "Servers anywhere");
+  };
+  country.addEventListener("keydown", (e) => { if (e.key === "Enter") setCountry(); });
+  country.addEventListener("change", setCountry);
+  const pause = st.vpn_paused
+    ? h("button", { class: "btn small", onclick: () => vpnDo({ cmd: "resume", what: "vpn" }, "The VPN is back") }, icon("play"), `Resume (paused ${st.vpn_paused})`)
+    : h("div", { class: "pause-btns" }, h("span", { class: "help", text: "Pause" }),
+        ...[["10 min", 600], ["1 hour", 3600]].map(([l, s]) => h("button", { class: "btn small ghost", text: l, onclick: () => vpnDo({ cmd: "pause", what: "vpn", seconds: s }, `Paused for ${l}: going out directly`) })));
+  const block = h("button", { class: "toggle", role: "switch", "aria-checked": st.blocking && !st.blocking_paused ? "true" : "false", "aria-label": "Block ads and trackers" });
+  block.addEventListener("click", () => vpnDo({ cmd: st.blocking ? "block-off" : "block-on" }));
+  const errors = (st.profiles || []).filter((p) => p.error);
+  return h("div", { class: "vpn-controls" },
+    errors.length ? h("div", { class: "err", role: "alert" }, icon("alert"), h("span", { text: errors.map((p) => p.error).join("; ") })) : null,
+    h("div", { class: "vpn-stats", id: "vpn-stats" }, ...stats(st)),
+    h("div", { class: "panel ctl" },
+      h("div", { class: "ctl-row" }, h("div", { class: "txt" }, h("b", { text: "Connections go" }), h("span", { text: "Rules in your config still apply first." })), routeSeg),
+      h("div", { class: "ctl-row" }, h("div", { class: "txt" }, h("b", { text: "Countries" }), h("span", { text: "Codes like ch, se. Empty for any." })), country),
+      h("div", { class: "ctl-row" }, h("div", { class: "txt" }, h("b", { text: "Block ads and trackers" }), h("span", { text: `${(st.blocked_domains || 0).toLocaleString()} domains on ${(st.lists || []).length} lists` })), block),
+      h("div", { class: "ctl-row" }, h("div", { class: "txt" }, h("b", { text: "Pause the VPN" }), h("span", { text: "For a site that won't work through it." })), pause)));
+}
+
+function profileOpt(st, flag) {
+  for (const p of st.profiles || []) {
+    const i = (p.options || []).indexOf(flag);
+    if (i >= 0) return p.options[i + 1];
+  }
+  return "";
+}
+
+function stats(st) {
+  const c = st.counters || {};
+  const stat = (n, label, cls) => h("div", { class: "vstat " + cls }, h("b", { text: (n || 0).toLocaleString() }), h("span", { text: label }));
+  return [stat(c.vpn, "through the VPN", "vpn"), stat(c.direct, "direct", "direct"), stat((c.blocked || 0) + (c.dns_blocked || 0), "blocked", "blocked"), stat(c.errors, "failed", "failed")];
+}
+
+function vpnNumbers() {
+  const info = S.vpn.info;
+  const sub = document.getElementById("vpn-sub");
+  if (sub) sub.textContent = vpnSub(info);
+  const box = document.getElementById("vpn-stats");
+  if (box && info && info.status) box.replaceChildren(...stats(info.status));
+}
+
+// The live list and, beside it, the selected connection.
+function vpnTraffic() {
+  const q = h("input", { class: "input", placeholder: "Filter by host or program", value: S.vpn.q, spellcheck: "false", "aria-label": "Filter" });
+  q.addEventListener("input", () => { S.vpn.q = q.value; renderEvents(true); });
+  const freeze = h("button", { class: "icon-btn", title: "Pause the list", "aria-label": "Pause the list", onclick: () => {
+    S.vpn.paused = !S.vpn.paused;
+    freeze.replaceChildren(icon(S.vpn.paused ? "play" : "pause"));
+    freeze.title = S.vpn.paused ? "Resume the list" : "Pause the list";
+    if (!S.vpn.paused) renderEvents(true);
+  } }, icon(S.vpn.paused ? "play" : "pause"));
+  const list = h("div", { class: "events", role: "listbox", "aria-label": "Connections" });
+  S.vpn.listEl = list;
+  const detail = h("aside", { class: "event-detail" });
+  S.vpn.detailEl = detail;
+  const split = h("div", { class: "traffic-split" });
+  const handle = h("div", { class: "split-handle", role: "separator", "aria-orientation": "vertical", "aria-label": "Details width", tabindex: "0" });
+  detail.style.width = Math.max(260, S.vpn.detailW || 320) + "px";
+  splitter(handle, {
+    get: () => detail.offsetWidth, dir: -1, min: 240, max: () => Math.max(240, split.offsetWidth - 320),
+    set: (w) => { detail.style.width = w + "px"; S.vpn.detailW = w; }, save: () => {}, reset: () => 320,
+  });
+  split.append(h("div", { class: "events-col" }, list), handle, detail);
+  drawDetail();
+  return h("div", { class: "traffic" },
+    h("div", { class: "traffic-bar" }, h("h3", { text: "Live" }),
+      segmented(KINDS, S.vpn.kind, (v) => { S.vpn.kind = v; renderEvents(true); }), q, freeze),
+    split);
+}
+
+function matches(e) {
+  if (S.vpn.kind !== "all" && e.what !== S.vpn.kind && !(S.vpn.kind === "blocked" && e.what === "failed")) return false;
+  const q = S.vpn.q.trim().toLowerCase();
+  return !q || e.host.toLowerCase().includes(q) || (e.program || "").toLowerCase().includes(q);
+}
+
+function eventRow(e, fresh) {
+  const t = new Date(e.time);
+  const el = h("button", { class: "ev " + e.what + (fresh && !reduced ? " new" : "") + (S.vpn.sel === e ? " sel" : ""), role: "option",
+    onclick: () => { S.vpn.sel = e; S.vpn.listEl.querySelectorAll(".ev.sel").forEach((x) => x.classList.remove("sel")); el.classList.add("sel"); drawDetail(); } },
+    h("span", { class: "t", text: t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) }),
+    h("i", { class: "vdot" }),
+    h("span", { class: "hst", text: host(e), title: host(e) }),
+    h("span", { class: "prog", text: e.program || "" }),
+    h("span", { class: "where", text: e.what === "vpn" ? (e.country ? e.country.toUpperCase() : "VPN") : e.what === "blocked" ? "blocked" : e.what === "failed" ? "failed" : "direct" }));
+  el._ev = e;
+  return el;
+}
+
+function renderEvents(all) {
+  const list = S.vpn.listEl;
+  if (!list || !list.isConnected) return;
+  if (all) {
+    const shown = S.vpn.events.filter(matches).slice(-300).reverse();
+    list.replaceChildren(...shown.map((e) => eventRow(e, false)));
+    if (!shown.length) list.append(h("div", { class: "events-empty", text: S.vpn.events.length ? "Nothing matches." : "Connections show up here as apps make them." }));
+  }
+}
+
+function vpnEvents(batch) {
+  S.vpn.events.push(...batch);
+  if (S.vpn.events.length > 3000) S.vpn.events.splice(0, S.vpn.events.length - 3000);
+  const list = S.vpn.listEl;
+  if (!list || !list.isConnected || S.vpn.paused) return;
+  const fresh = batch.filter(matches);
+  if (!fresh.length) return;
+  const empty = list.querySelector(".events-empty");
+  if (empty) empty.remove();
+  const top = list.scrollTop < 8;
+  const keep = list.scrollHeight - list.scrollTop;
+  list.prepend(...fresh.reverse().map((e) => eventRow(e, top)));
+  while (list.childElementCount > 300) list.lastElementChild.remove();
+  if (!top) list.scrollTop = list.scrollHeight - keep; // stay on what you were reading
+}
+
+function drawDetail() {
+  const d = S.vpn.detailEl;
+  if (!d) return;
+  const e = S.vpn.sel;
+  if (!e) {
+    d.replaceChildren(h("div", { class: "detail-empty" }, icon("globe"), h("span", { text: "Choose a connection to see where it went and why." })));
+    return;
+  }
+  const row = (k, v) => v ? h("div", { class: "kv" }, h("span", { text: k }), h("b", { text: String(v) })) : null;
+  const what = { vpn: "Through the VPN", direct: "Direct", blocked: "Blocked", failed: "Failed" }[e.what];
+  d.replaceChildren(
+    h("div", { class: "detail-head" }, h("i", { class: "vdot " + e.what }), h("span", { text: what })),
+    h("h3", { class: "detail-host", text: e.host }),
+    h("div", { class: "kvs" },
+      row("Port", e.port || null), row("Program", e.program), row("Country", e.country && e.country.toUpperCase()),
+      row("Server", e.via), row("Because", e.reason), row("Error", e.error),
+      row("At", new Date(e.time).toLocaleTimeString())),
+    h("div", { class: "detail-actions" },
+      e.what === "blocked"
+        ? h("button", { class: "btn small", onclick: () => vpnDo({ cmd: "allow", hosts: [e.host], seconds: null }, `${e.host} is allowed`) }, icon("check"), "Allow this host")
+        : h("button", { class: "btn small", onclick: () => vpnDo({ cmd: "deny", hosts: [e.host] }, `${e.host} is blocked`) }, icon("ban"), "Block this host"),
+      h("button", { class: "btn small ghost", onclick: () => copy(e.host, "host") }, icon("copy"), "Copy")));
+}
+
+// Setting up a provider: which one, then what it needs.
+function vpnSetup(info) {
+  sheet((s) => {
+    const pick = () => {
+      const grid = h("div", { class: "providers" },
+        ...info.providers.map((p) => h("button", { class: "provider", onclick: () => form(p) }, h("b", { text: p.name }))),
+        h("button", { class: "provider other", onclick: () => other() }, h("b", { text: "Another provider" }), h("span", { text: "WireGuard files" })));
+      s.show(h("h2", { text: "Which VPN do you have?" }),
+        h("p", { class: "lede", text: "cloak connects through it with WireGuard. Nothing about your account leaves this computer except to the provider itself." }),
+        grid);
+    };
+    // Provider pages are shown, not opened: a browser opened from here
+    // would go out without the VPN.
+    const how = (text) => {
+      const parts = text.replace(/\n/g, " ").split(/(https?:\/\/[^\s),]+)/);
+      return h("div", { class: "how" },
+        h("p", {}, ...parts.map((p, i) => (i % 2 ? h("span", { class: "url" }, h("code", { text: p }), h("button", { class: "icon-btn tiny", title: "Copy the link", "aria-label": "Copy the link", onclick: () => copy(p, "link") }, icon("copy"))) : p))),
+        /https?:\/\//.test(text) ? h("p", { class: "help", text: "Your browser connects to it directly unless the system VPN is already on." }) : null);
+    };
+    const done = (name) => {
+      s.show(doneMark(), h("h2", { text: `${name} is set up` }),
+        h("p", { class: "lede", text: "Turn the VPN on whenever you like. The command line tools use these credentials too, and cloak's own connection to the relay does from its next start." }),
+        h("div", { class: "foot" }, h("button", { class: "btn ghost", text: "Later", onclick: async () => { s.close(); await vpnPoll(); drawVpn(); } }),
+          h("button", { class: "btn primary", text: "Turn on the VPN", onclick: async () => { s.close(); await vpnPoll(); drawVpn(); vpnStart(null, document.querySelector(".vpnview .power")); } })));
+    };
+    const field = (label, input, help) => h("div", { class: "field" }, h("label", { text: label }), input, help ? h("div", { class: "help", text: help }) : null);
+    const inp = (ph, type) => h("input", { class: "input", placeholder: ph || "", type: type || "text", spellcheck: "false", autocomplete: "off" });
+    const form = (p) => {
+      const a = {};
+      const err = h("div");
+      const fields = h("div");
+      const countries = inp("Any");
+      if (p.needs === "conf") {
+        let conf = null;
+        const chosen = h("div", { class: "files-picked" });
+        const key = inp("Private key (44 characters, ending in =)"), addr = inp(p.default_address || "10.64.1.2"), psk = inp("PresharedKey");
+        const byHand = h("div", { class: "hidden" }, field("Private key", key), field("Address", addr, p.default_address ? `Leave empty for ${p.default_address}.` : null));
+        const choose = h("button", { class: "drop-zone", style: "width:100%", onclick: async () => {
+          const path = await T.dialog.open({ multiple: false, directory: false, filters: [{ name: "WireGuard config", extensions: ["conf"] }] });
+          if (!path) return;
+          try {
+            conf = await call("vpn_read_conf", { path });
+            chosen.replaceChildren(h("div", { text: path.split(/[\\/]/).pop(), title: path }));
+          } catch (e) { err.replaceChildren(errLine(e.message)); }
+        } }, icon("upload"), h("div", { text: "Choose the .conf file you downloaded" }));
+        fields.append(...[choose, chosen,
+          h("button", { class: "linkish", text: "Or type the private key instead", onclick: (e) => { byHand.classList.remove("hidden"); e.target.remove(); key.focus(); } }),
+          byHand,
+          p.preshared !== "no" ? field(p.preshared === "required" ? "Preshared key" : "Preshared key, if it shows one", psk, p.preshared === "required" ? "Only if your file doesn't have it already." : null) : null].filter(Boolean));
+        a.read = () => ({ conf, private_key: key.value || null, address: addr.value || null, preshared_key: psk.value || null });
+      } else if (p.needs === "token") {
+        const t = inp("Access token", "password");
+        fields.append(field("Access token", t));
+        a.read = () => ({ token: t.value });
+      } else {
+        const u = inp("p1234567"), pw = inp("", "password");
+        fields.append(field("Username", u), field("Password", pw));
+        a.read = () => ({ user: u.value, password: pw.value });
+      }
+      const save = async () => {
+        try {
+          await call("vpn_setup_save", { id: p.id, answers: { ...a.read(), countries: countries.value || null } });
+          done(p.name);
+        } catch (e) { err.replaceChildren(errLine(e.message)); }
+      };
+      s.show(h("h2", { text: p.name }), how(p.how), fields,
+        field("Only servers in", countries, "Country codes like ch, se. Empty for any. You can change it while it runs."),
+        err,
+        h("div", { class: "foot" }, h("button", { class: "btn ghost", text: "Back", onclick: pick }), h("button", { class: "btn primary", text: "Save", onclick: save })));
+    };
+    const other = () => {
+      let paths = [];
+      const name = inp("torguard");
+      const chosen = h("div", { class: "files-picked" });
+      const err = h("div");
+      const choose = h("button", { class: "drop-zone", style: "width:100%", onclick: async () => {
+        const p = await T.dialog.open({ multiple: true, directory: false, filters: [{ name: "WireGuard config", extensions: ["conf"] }] });
+        if (!p) return;
+        paths = Array.isArray(p) ? p : [p];
+        chosen.replaceChildren(...paths.map((x) => h("div", { text: x.split(/[\\/]/).pop(), title: x })));
+      } }, icon("upload"), h("div", { text: "Choose WireGuard .conf files" }));
+      s.show(h("h2", { text: "Another provider" }),
+        h("p", { class: "lede", text: "Any provider that gives you WireGuard config files works. Download one per server or location you want to use." }),
+        choose, chosen, field("A short name for it", name, "Letters, digits, - and _."), err,
+        h("div", { class: "foot" }, h("button", { class: "btn ghost", text: "Back", onclick: pick }), h("button", { class: "btn primary", text: "Save", onclick: async () => {
+          if (!paths.length) { err.replaceChildren(errLine("Choose at least one .conf file.")); return; }
+          try { const n = await call("vpn_setup_configs", { name: name.value, paths }); done(`${name.value} (${n} server${n === 1 ? "" : "s"})`); }
+          catch (e) { err.replaceChildren(errLine(e.message)); }
+        } })));
+    };
+    pick();
+  }, { wide: true });
+}
+
 // ---------------------------------------------------------------- start
 
 async function refresh() {
   S.ov = await call("overview");
+  applyTheme(S.ov.settings.theme);
   renderRoute(S.ov.status);
   if (S.open && !conv(S.open)) home();
   else renderRail();
@@ -1370,7 +2114,7 @@ async function start() {
   document.getElementById("new-btn").addEventListener("click", newMenu);
   document.getElementById("settings-btn").addEventListener("click", settingsSheet);
   document.getElementById("route").addEventListener("click", settingsSheet);
-  document.getElementById("search").addEventListener("input", (e) => { S.filter = e.target.value; renderRail(); });
+  document.getElementById("search").addEventListener("input", (e) => { S.filter = e.target.value; searchMessages(); renderRail(); });
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); document.getElementById("search").focus(); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") { e.preventDefault(); newMenu(); }
@@ -1396,9 +2140,17 @@ async function start() {
       if (S.tray.has(ev.id) && ev.state === "error") { trayDrop(ev.id); toast(ev.error, true); }
     }
   });
+  await listen("vpn-events", (e) => vpnEvents(e.payload));
+  await listen("vpn-changed", () => vpnPoll());
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && S.th && !document.querySelector(".layer, .lightbox")) closeThread();
+  });
   await refresh();
+  setupRail();
   home();
   setupDrop();
+  vpnPoll();
+  setInterval(() => { if (S.open !== "vpn") vpnPoll(); }, 5000);
 }
 
 start().catch((e) => toast(String(e.message || e), true));

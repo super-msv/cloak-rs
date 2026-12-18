@@ -49,6 +49,10 @@ pub struct Offer {
     /// The sender can continue an interrupted transfer (see [`receive`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume: bool,
+    /// A message: the ID of the message it answers, in a thread. Clients
+    /// that don't know threads show it as an ordinary message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
 }
 
 impl Offer {
@@ -122,24 +126,28 @@ impl Source {
                 name: name(p),
                 size: Some(std::fs::metadata(p)?.len()),
                 resume: true,
+                reply_to: None,
             },
             Source::Folder(p) => Offer {
                 what: What::Folder,
                 name: name(p),
                 size: None,
                 resume: false,
+                reply_to: None,
             },
             Source::Stdin => Offer {
                 what: What::Stream,
                 name: String::new(),
                 size: None,
                 resume: false,
+                reply_to: None,
             },
             Source::Bytes { name, data } => Offer {
                 what: What::File,
                 name: name.clone(),
                 size: Some(data.len() as u64),
                 resume: true,
+                reply_to: None,
             },
         })
     }
@@ -706,6 +714,7 @@ mod tests {
             name: name.into(),
             size: None,
             resume: false,
+            reply_to: None,
         }
     }
 

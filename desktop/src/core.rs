@@ -51,6 +51,14 @@ pub struct Settings {
     pub history: bool,
     /// Where received files go (the Downloads folder if unset).
     pub downloads: Option<PathBuf>,
+    /// The look: "night", "dusk", "aurora", "daylight" or "paper".
+    pub theme: String,
+    /// Keep running in the tray (and receiving) when the window closes.
+    pub tray: bool,
+    /// The width of the conversation list and of the thread pane, as
+    /// last dragged.
+    pub rail_width: Option<u32>,
+    pub thread_width: Option<u32>,
 }
 
 impl Default for Settings {
@@ -61,6 +69,10 @@ impl Default for Settings {
             notify: true,
             history: true,
             downloads: None,
+            theme: "night".into(),
+            tray: true,
+            rail_width: None,
+            thread_width: None,
         }
     }
 }
@@ -98,6 +110,9 @@ pub struct Msg {
     /// Emoji people put on it.
     #[serde(default)]
     pub reactions: Vec<Reacted>,
+    /// In a thread: the message it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
 }
 
 /// Someone's reaction to a message.
@@ -122,6 +137,7 @@ impl Msg {
             state: String::new(),
             progress: None,
             reactions: Vec::new(),
+            reply_to: None,
         }
     }
 
@@ -162,6 +178,7 @@ pub struct Core {
     settings: Mutex<Settings>,
     link: tokio::sync::Mutex<Option<Link>>,
     history: Mutex<History>,
+    pub vault: crate::vault::Vault,
     pub jobs: Mutex<HashMap<u64, Running>>,
     next_job: AtomicU64,
     /// Tells the inbox to look again (contacts, groups or settings changed).
@@ -207,12 +224,14 @@ impl Core {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
+        let vault = crate::vault::Vault::open(&dir);
         let history = if settings.history {
-            std::fs::read_to_string(dir.join("desktop-history.json"))
-                .ok()
+            vault
+                .load()
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_default()
         } else {
+            vault.remove();
             History::default()
         };
         Ok(Core {
@@ -222,6 +241,7 @@ impl Core {
             settings: Mutex::new(settings),
             link: tokio::sync::Mutex::new(None),
             history: Mutex::new(history),
+            vault,
             jobs: Mutex::new(HashMap::new()),
             next_job: AtomicU64::new(1),
             kick: Notify::new(),
@@ -259,7 +279,7 @@ impl Core {
             self.kick.notify_one();
         }
         if !new.history {
-            let _ = std::fs::remove_file(self.dir.join("desktop-history.json"));
+            self.vault.remove();
         } else if !old.history {
             self.save_history();
         }
@@ -464,7 +484,36 @@ impl Core {
 
     pub fn clear_history(&self) {
         self.history.lock().unwrap().convs.clear();
-        let _ = std::fs::remove_file(self.dir.join("desktop-history.json"));
+        self.vault.remove();
+    }
+
+    /// Messages whose text or file name holds every word of `query`
+    /// (case ignored), newest first: (conversation, message).
+    pub fn search(&self, query: &str, limit: usize) -> Vec<(String, Msg)> {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let history = self.history.lock().unwrap();
+        let mut found: Vec<(String, Msg)> = Vec::new();
+        for (id, conv) in &history.convs {
+            for m in &conv.msgs {
+                if m.kind == "system" {
+                    continue;
+                }
+                let mut hay = m.text.to_lowercase();
+                if let Some(f) = &m.file {
+                    hay.push(' ');
+                    hay.push_str(&f.name.to_lowercase());
+                }
+                if words.iter().all(|w| hay.contains(w.as_str())) {
+                    found.push((id.clone(), m.clone()));
+                }
+            }
+        }
+        found.sort_by_key(|f| std::cmp::Reverse(f.1.at));
+        found.truncate(limit);
+        found
     }
 
     fn save_history(&self) {
@@ -491,7 +540,7 @@ impl Core {
             };
             serde_json::to_string(&kept).expect("json")
         };
-        if let Err(e) = write_private(&self.dir.join("desktop-history.json"), &text) {
+        if let Err(e) = self.vault.save(&text) {
             tracing::warn!("saving history: {e}");
         }
     }

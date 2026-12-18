@@ -77,6 +77,14 @@ enum Command {
         /// More logging.
         #[arg(short, long)]
         verbose: bool,
+        /// Read the VPN credentials from this folder (a user's settings
+        /// folder) instead of the system's.
+        #[arg(long, value_name = "DIR")]
+        credentials: Option<PathBuf>,
+        /// Let this user control and watch it too, as root can (Linux and
+        /// macOS; what the desktop app asks for when it starts the VPN).
+        #[arg(long, value_name = "USER")]
+        control_user: Option<String>,
     },
     /// Stop the VPN and put the system's network back as it was.
     Down,
@@ -258,6 +266,14 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
         }
     );
     if daemon_here {
+        if let Command::Up {
+            credentials: Some(dir),
+            ..
+        } = &cli.command
+        {
+            // SAFETY: still single-threaded.
+            unsafe { std::env::set_var("CLOAK_CONFIG_DIR", dir) };
+        }
         if std::env::var_os("CLOAK_CONFIG_DIR").is_none()
             && let Ok(config) = Config::load(&config_path())
         {
@@ -313,7 +329,7 @@ fn run_as_service() -> Result<(), String> {
         }
         tokio::runtime::Runtime::new()
             .map_err(|e| e.to_string())?
-            .block_on(up(None, false))
+            .block_on(up(None, false, None))
     })
 }
 
@@ -352,11 +368,17 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
             foreground,
             default,
             verbose,
+            credentials,
+            control_user,
         } => {
             if foreground {
-                up(default, verbose).await
+                up(default, verbose, control_user).await
             } else {
-                start_background(default, verbose, reexec).await
+                let extra = Extra {
+                    credentials,
+                    control_user,
+                };
+                start_background(default, verbose, &extra, reexec).await
             }
         }
         Command::Down => down().await,
@@ -603,9 +625,16 @@ async fn stop_signal() {
     }
 }
 
+/// Options `up` passes on to the daemon it starts.
+struct Extra {
+    credentials: Option<PathBuf>,
+    control_user: Option<String>,
+}
+
 async fn start_background(
     default: Option<String>,
     verbose: bool,
+    extra: &Extra,
     reexec: &[&str],
 ) -> Result<(), String> {
     need_root()?;
@@ -629,6 +658,12 @@ async fn start_background(
     }
     if verbose {
         cmd.arg("--verbose");
+    }
+    if let Some(dir) = &extra.credentials {
+        cmd.arg("--credentials").arg(dir);
+    }
+    if let Some(user) = &extra.control_user {
+        cmd.args(["--control-user", user]);
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
@@ -665,7 +700,11 @@ async fn start_background(
     ))
 }
 
-async fn up(default: Option<String>, verbose: bool) -> Result<(), String> {
+async fn up(
+    default: Option<String>,
+    verbose: bool,
+    control_user: Option<String>,
+) -> Result<(), String> {
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| {
         if verbose {
             "cloak_vpn=debug,cloak_reqwest=debug"
@@ -712,7 +751,7 @@ async fn up(default: Option<String>, verbose: bool) -> Result<(), String> {
     daemon.allow_servers();
     let watcher = tokio::spawn(system::watch(bypass, tun.name().to_string()));
 
-    let result = serve(daemon.clone(), &config, tun).await;
+    let result = serve(daemon.clone(), &config, tun, control_user.as_deref()).await;
 
     tracing::info!("stopping");
     watcher.abort();
@@ -727,9 +766,10 @@ async fn serve(
     daemon: Arc<daemon::Daemon>,
     config: &Config,
     tun: cloak_netstack::Tun,
+    control_user: Option<&str>,
 ) -> Result<(), String> {
     let dir = &config.network.runtime_dir;
-    let listener = ipc::Listener::bind(dir, config.control_group.as_deref())?;
+    let listener = ipc::Listener::bind(dir, config.control_group.as_deref(), control_user)?;
     tokio::spawn(daemon.clone().serve(listener));
     tokio::spawn(daemon.clone().refresh_blocklists());
 

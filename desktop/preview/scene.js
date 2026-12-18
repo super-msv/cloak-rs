@@ -3,6 +3,21 @@
 
 const SCENES = {
   home: () => {},
+  thread: () => { openConv("g:team"); setTimeout(() => openThread("draftmsg"), 300); },
+  vpn: () => setTimeout(() => vpnView(), 100),
+  "vpn-off": () => { window.MOCK_VPN = "off"; setTimeout(() => vpnView(), 100); },
+  "vpn-none": () => { window.MOCK_VPN = "none"; setTimeout(() => vpnView(), 100); },
+  "vpn-locked": () => { window.MOCK_VPN = "locked"; setTimeout(() => vpnView(), 100); },
+  "vpn-setup": () => { window.MOCK_VPN = "none"; setTimeout(async () => { await vpnPoll(); vpnSetup(S.vpn.info); }, 100); },
+  "vpn-form": () => { window.MOCK_VPN = "none"; setTimeout(async () => { await vpnPoll(); vpnSetup(S.vpn.info); setTimeout(() => document.querySelector(".provider").click(), 100); }, 100); },
+  "vpn-detail": () => setTimeout(() => { vpnView(); setTimeout(() => document.querySelectorAll(".ev")[1].click(), 400); }, 100),
+  search: () => setTimeout(() => { const s = document.getElementById("search"); s.value = "draft"; s.dispatchEvent(new Event("input")); }, 100),
+  dusk: () => { applyTheme("dusk"); openThread && openConv("g:team"); setTimeout(() => openThread("draftmsg"), 300); },
+  aurora: () => { applyTheme("aurora"); setTimeout(() => vpnView(), 100); },
+  daylight: () => { applyTheme("daylight"); openConv("c:" + MOCK.sam); },
+  "daylight-vpn": () => { applyTheme("daylight"); setTimeout(() => vpnView(), 100); },
+  contrast: () => { applyTheme("contrast"); openConv("g:team"); },
+  "daylight-settings": () => { applyTheme("daylight"); settingsSheet(); },
   glyphs: () => {
     const row = h("div", { style: "display:flex;gap:28px;padding:60px;background:#17143a;border-radius:24px" },
       ...EMOJI.map((e) => { const g = emoji(e); g.style.cssText = "width:96px;height:96px"; return g; }));

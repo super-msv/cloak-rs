@@ -1,0 +1,429 @@
+//! The system-wide VPN from the window: setting up the credentials,
+//! starting and stopping it (the system asks for an administrator's
+//! password), its controls, and what it's doing live.
+//!
+//! The app is also the VPN: started as `cloak-desktop vpn …` it runs the
+//! same daemon as `cloak up`, so nothing else needs installing.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use cloak_reqwest::setup::{self, Answers};
+use cloak_vpn::config::{self, Config};
+use cloak_vpn::control::{self, Event, Request, Response};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::mpsc;
+
+type Res<T> = Result<T, String>;
+
+/// The live view's task, while the VPN view is open.
+#[derive(Default)]
+pub struct Watching(Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
+
+/// Where the daemon's control socket is.
+fn runtime_dir() -> PathBuf {
+    Config::load(&cloak_vpn::config_path())
+        .map(|c| c.network.runtime_dir)
+        .unwrap_or_else(|_| config::default_runtime_dir())
+}
+
+/// Your own settings folder, where `cloak setup` keeps credentials.
+fn credentials_dir() -> Res<PathBuf> {
+    cloak_reqwest::envfile::config_dir().ok_or_else(|| "can't tell where your settings go".into())
+}
+
+#[derive(Serialize)]
+pub struct Info {
+    /// "linux", "macos" or "windows".
+    platform: &'static str,
+    /// "off", "on" or "locked" (running, but started without giving this
+    /// app access: by `sudo cloak up`, say).
+    state: &'static str,
+    /// The daemon's `status --json`, when on.
+    status: serde_json::Value,
+    /// The providers setup knows.
+    providers: Vec<setup::ProviderInfo>,
+    /// The ones you've set up: (id, name).
+    configured: Vec<(String, String)>,
+    credentials_dir: String,
+    /// A message for when it's locked or couldn't be asked.
+    note: String,
+}
+
+fn platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+#[tauri::command]
+pub async fn vpn_info() -> Res<Info> {
+    let dir = credentials_dir()?;
+    let (state, status, note) = match control::request(&runtime_dir(), &Request::Status).await {
+        Ok(r) => ("on", r.data, String::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            ("locked", serde_json::Value::Null, e.to_string())
+        }
+        Err(_) => ("off", serde_json::Value::Null, String::new()),
+    };
+    Ok(Info {
+        platform: platform(),
+        state,
+        status,
+        providers: setup::providers(),
+        configured: setup::configured(&dir),
+        credentials_dir: dir.display().to_string(),
+        note,
+    })
+}
+
+#[tauri::command]
+pub fn vpn_setup_save(id: String, answers: Answers) -> Res<()> {
+    setup::save(&credentials_dir()?, &id, &answers).map(|_| ())
+}
+
+/// Another provider: its WireGuard config files.
+#[tauri::command]
+pub fn vpn_setup_configs(name: String, paths: Vec<String>) -> Res<usize> {
+    let mut files = Vec::new();
+    for p in &paths {
+        let path = PathBuf::from(p);
+        let meta = std::fs::metadata(&path).map_err(|e| format!("{p}: {e}"))?;
+        if meta.len() > 64 * 1024 {
+            return Err(format!("{p} is too big to be a WireGuard config"));
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{p}: {e}"))?;
+        files.push((p.clone(), text));
+    }
+    setup::save_configs(&credentials_dir()?, &name, &files)
+}
+
+#[tauri::command]
+pub fn vpn_setup_forget(id: String) -> Res<()> {
+    setup::forget(&credentials_dir()?, &id)
+}
+
+/// The text of a file picked to set up a provider (its WireGuard config).
+#[tauri::command]
+pub fn vpn_read_conf(path: String) -> Res<String> {
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > 64 * 1024 {
+        return Err("that's too big to be a WireGuard config".into());
+    }
+    std::fs::read_to_string(&path).map_err(|e| e.to_string())
+}
+
+/// Sends one request to the running VPN.
+#[tauri::command]
+pub async fn vpn_request(request: Request) -> Res<Response> {
+    if matches!(request, Request::Monitor { .. }) {
+        return Err("use vpn_watch".into());
+    }
+    control::request(&runtime_dir(), &request)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The executable to start as the VPN: inside an AppImage, the AppImage
+/// itself (its mount isn't root's to read).
+fn exe() -> Res<PathBuf> {
+    if let Some(a) = std::env::var_os("APPIMAGE").filter(|a| !a.is_empty()) {
+        return Ok(a.into());
+    }
+    std::env::current_exe().map_err(|e| e.to_string())
+}
+
+#[cfg(unix)]
+fn user_name() -> Res<String> {
+    // SAFETY: getpwuid for our own uid; read at once.
+    let pw = unsafe { libc::getpwuid(libc::getuid()) };
+    if pw.is_null() {
+        return Err("can't tell who you are".into());
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) };
+    Ok(name.to_string_lossy().into_owned())
+}
+
+fn log_path() -> PathBuf {
+    std::env::temp_dir().join("cloak-desktop-vpn.log")
+}
+
+fn tail(path: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(6)..].join("\n")
+}
+
+/// Starts the VPN as an administrator, with your credentials, letting
+/// this app control it. `default` overrides where connections go
+/// ("direct": no VPN, just watching and blocking).
+#[tauri::command]
+pub async fn vpn_start(default: Option<String>) -> Res<()> {
+    let dir = runtime_dir();
+    if control::is_up(&dir).await {
+        return Ok(());
+    }
+    let creds = credentials_dir()?;
+    let exe = exe()?;
+    let mut args: Vec<String> = vec!["vpn".into(), "up".into()];
+    args.push("--credentials".into());
+    args.push(creds.display().to_string());
+    if let Some(d) = default.filter(|d| !d.is_empty()) {
+        args.push("--default".into());
+        args.push(d);
+    }
+    start_elevated(&exe, args, &dir).await
+}
+
+#[cfg(target_os = "linux")]
+async fn start_elevated(
+    exe: &std::path::Path,
+    mut args: Vec<String>,
+    dir: &std::path::Path,
+) -> Res<()> {
+    // In the foreground, under pkexec: the daemon's process stays the one
+    // pkexec started (which keeps an AppImage mounted).
+    args.push("--foreground".into());
+    args.push("--control-user".into());
+    args.push(user_name()?);
+    let log = std::fs::File::create(log_path()).map_err(|e| e.to_string())?;
+    let mut child = std::process::Command::new("pkexec")
+        .arg(exe)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone().map_err(|e| e.to_string())?)
+        .stderr(log)
+        .spawn()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                "starting it needs pkexec (polkit), or run `sudo cloak up` in a terminal"
+                    .to_string()
+            }
+            _ => e.to_string(),
+        })?;
+    // Waits for the password prompt, then for the tunnels.
+    for _ in 0..1800 {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(match status.code() {
+                Some(126) => "cancelled".into(),
+                Some(127) => "not allowed to start it (no administrator password given)".into(),
+                _ => format!("it stopped:\n{}", tail(&log_path())),
+            });
+        }
+        if control::is_up(dir).await {
+            // Reaped by a thread so it doesn't linger as a zombie.
+            std::thread::spawn(move || child.wait());
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!(
+        "it didn't come up within 3 minutes:\n{}",
+        tail(&log_path())
+    ))
+}
+
+#[cfg(target_os = "macos")]
+async fn start_elevated(
+    exe: &std::path::Path,
+    mut args: Vec<String>,
+    dir: &std::path::Path,
+) -> Res<()> {
+    args.push("--control-user".into());
+    args.push(user_name()?);
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let mut shell = quote(&exe.display().to_string());
+    for a in &args {
+        shell.push(' ');
+        shell.push_str(&quote(a));
+    }
+    shell.push_str(&format!(
+        " > {} 2>&1",
+        quote(&log_path().display().to_string())
+    ));
+    let script = format!(
+        "do shell script \"{}\" with prompt \"cloak wants to start the VPN.\" with administrator privileges",
+        shell.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let out = tokio::process::Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("-128") {
+            return Err("cancelled".into());
+        }
+        return Err(format!("it didn't start:\n{}", tail(&log_path())));
+    }
+    if control::is_up(dir).await {
+        Ok(())
+    } else {
+        Err(format!("it didn't start:\n{}", tail(&log_path())))
+    }
+}
+
+#[cfg(windows)]
+async fn start_elevated(
+    exe: &std::path::Path,
+    args: Vec<String>,
+    dir: &std::path::Path,
+) -> Res<()> {
+    run_elevated_windows(exe, &args).await?;
+    if control::is_up(dir).await {
+        return Ok(());
+    }
+    // Running, but only administrators may talk to it.
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn run_elevated_windows(exe: &std::path::Path, args: &[String]) -> Res<()> {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let list: Vec<String> = args.iter().map(|a| quote(&format!("\"{a}\""))).collect();
+    let script = format!(
+        "$p = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
+        quote(&exe.display().to_string()),
+        list.join(",")
+    );
+    let out = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else if String::from_utf8_lossy(&out.stderr).contains("canceled") {
+        Err("cancelled".into())
+    } else {
+        Err("it didn't start: try `cloak up` from an Administrator terminal".into())
+    }
+}
+
+/// Stops the VPN and puts the network back.
+#[tauri::command]
+pub async fn vpn_stop() -> Res<()> {
+    let dir = runtime_dir();
+    match control::request(&dir, &Request::Shutdown).await {
+        Ok(_) => {}
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            run_elevated_windows(&exe()?, &["vpn".into(), "down".into()]).await?;
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    for _ in 0..150 {
+        if !control::is_up(&dir).await {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err("it didn't stop within 15 seconds".into())
+}
+
+/// One connection or lookup, for the live view.
+#[derive(Clone, Serialize)]
+struct Seen {
+    time: u64,
+    /// "vpn", "direct", "blocked" or "failed".
+    what: &'static str,
+    host: String,
+    port: u16,
+    route: String,
+    via: Option<String>,
+    country: Option<String>,
+    reason: String,
+    program: Option<String>,
+    error: Option<String>,
+}
+
+fn seen(e: Event) -> Seen {
+    let what = match e.kind.as_str() {
+        "block" | "dns-block" => "blocked",
+        "error" => "failed",
+        _ if e.route == "direct" => "direct",
+        _ => "vpn",
+    };
+    Seen {
+        time: e.time,
+        what,
+        host: e.host,
+        port: e.port,
+        route: e.route,
+        via: e.via,
+        country: e.country,
+        reason: e.reason,
+        program: e.program,
+        error: e.error,
+    }
+}
+
+/// Starts (or stops) sending the VPN's events to the window, as
+/// "vpn-events" batches, starting with recent ones.
+#[tauri::command]
+pub fn vpn_watch(app: AppHandle, watching: State<'_, Watching>, on: bool) {
+    let mut task = watching.0.lock().unwrap();
+    if let Some(t) = task.take() {
+        t.abort();
+    }
+    if !on {
+        return;
+    }
+    *task = Some(tauri::async_runtime::spawn(async move {
+        loop {
+            let (tx, mut rx) = mpsc::channel::<Event>(4096);
+            let dir = runtime_dir();
+            let reader =
+                tokio::spawn(async move { cloak_vpn::monitor::stream(&dir, 300, tx).await });
+            let mut batch: Vec<Seen> = Vec::new();
+            let mut tick = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    e = rx.recv() => match e {
+                        Some(e) => batch.push(seen(e)),
+                        None => break,
+                    },
+                    _ = tick.tick() => {
+                        if !batch.is_empty() {
+                            let _ = app.emit("vpn-events", std::mem::take(&mut batch));
+                        }
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let _ = app.emit("vpn-events", batch);
+            }
+            reader.abort();
+            // Not running, or it stopped: look again in a while.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }));
+}
+
+/// Started as `cloak-desktop vpn …`: the VPN itself, not the window.
+pub fn run_if_asked() -> Option<std::process::ExitCode> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "vpn") {
+        let rest = std::iter::once(std::ffi::OsString::from("cloak vpn"))
+            .chain(args.into_iter().skip(2))
+            .collect();
+        return Some(cloak_vpn::main_from(rest, &["vpn"]));
+    }
+    None
+}
+
+/// Whether the app can see the VPN is on (for the tray).
+pub async fn is_on() -> bool {
+    control::is_up(&runtime_dir()).await
+}
+
+pub fn manage(app: &tauri::App) {
+    app.manage(Watching::default());
+}

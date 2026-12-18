@@ -6,20 +6,40 @@
 mod commands;
 mod core;
 mod inbox;
+mod tray;
+mod vault;
+mod vpn;
 
 use std::sync::Arc;
 
 use tauri::Manager;
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    // `cloak-desktop vpn …` is the system-wide VPN, started by the window
+    // as an administrator.
+    if let Some(code) = vpn::run_if_asked() {
+        return code;
+    }
     let _ = cloak_reqwest::envfile::load_default();
     tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let core = Arc::new(core::Core::new(app.handle().clone())?);
             app.manage(core.clone());
+            vpn::manage(app);
+            tray::build(app)?;
+            // Started at login: stay in the tray.
+            if std::env::args().any(|a| a == "--hidden")
+                && let Some(w) = app.get_webview_window("main")
+            {
+                let _ = w.hide();
+            }
             tauri::async_runtime::spawn(inbox::run(core));
             // Debug builds: CLOAK_DESKTOP_EVAL runs a script in the page
             // once it's up (for testing what the window does).
@@ -61,7 +81,29 @@ fn main() {
             commands::unseal,
             commands::react,
             commands::save_paste,
+            commands::autostart,
+            commands::search,
+            vpn::vpn_info,
+            vpn::vpn_setup_save,
+            vpn::vpn_setup_configs,
+            vpn::vpn_setup_forget,
+            vpn::vpn_read_conf,
+            vpn::vpn_request,
+            vpn::vpn_start,
+            vpn::vpn_stop,
+            vpn::vpn_watch,
         ])
+        .on_window_event(|window, event| {
+            // With the tray on, closing the window keeps cloak receiving.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let core = window.state::<Arc<core::Core>>();
+                if core.settings().tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("cloak's window");
+    std::process::ExitCode::SUCCESS
 }

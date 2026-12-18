@@ -825,6 +825,24 @@ pub async fn post_as(
     content: &[u8],
     id: Option<&str>,
 ) -> Result<(), String> {
+    post_reply_as(link, dir, group, what, name, content, id, None).await
+}
+
+/// Like [`post_as`], in reply to an earlier item (its ID), for a thread.
+#[allow(clippy::too_many_arguments)]
+pub async fn post_reply_as(
+    link: &Link,
+    dir: &Path,
+    group: &Group,
+    what: What,
+    name: &str,
+    content: &[u8],
+    id: Option<&str>,
+    reply_to: Option<&str>,
+) -> Result<(), String> {
+    if reply_to.is_some_and(|r| !mailbox::valid_id(r)) {
+        return Err("not a message ID".into());
+    }
     let id = match id {
         Some(id) if mailbox::valid_id(id) => id.to_string(),
         Some(_) => return Err("an item ID is letters and digits, up to 64".into()),
@@ -844,6 +862,7 @@ pub async fn post_as(
             name: name.to_string(),
             size: Some(content.len() as u64),
             resume: false,
+            reply_to: reply_to.map(str::to_string),
         },
     };
     let frames = seal(group, &header, content);
@@ -965,6 +984,7 @@ mod tests {
                 name: String::new(),
                 size: Some(len as u64),
                 resume: false,
+                reply_to: None,
             },
         }
     }

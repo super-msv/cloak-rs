@@ -356,15 +356,252 @@ pub fn run<R: BufRead, W: Write>(p: &mut Prompt<R, W>, dir: &Path) -> Result<Pat
     if file.exists() && !p.yes(&format!("{} exists. Replace it?", file.display()), false)? {
         return Err("left it as it was".into());
     }
+    write_env(&file, provider, &vars)?;
+    Ok(file)
+}
+
+fn write_env(file: &Path, provider: &Provider, vars: &[(String, String)]) -> Result<(), String> {
     let mut text = format!(
         "# {} credentials, written by `cloak setup`. Keep this file private.\n",
         provider.name
     );
-    for (k, v) in &vars {
+    for (k, v) in vars {
         text.push_str(&format!("{k}={v}\n"));
     }
-    write_private(&file, &text)?;
+    write_private(file, &text)
+}
+
+/// A provider setup knows, for a form (the desktop app's).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProviderInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Where to get what it needs.
+    pub how: &'static str,
+    /// "conf" (a WireGuard file, or its private key), "token" or "login".
+    pub needs: &'static str,
+    /// Whether a preshared key is "no", "optional" or "required".
+    pub preshared: &'static str,
+    /// The address to assume when the file doesn't give one.
+    pub default_address: Option<&'static str>,
+}
+
+/// Every provider setup knows.
+pub fn providers() -> Vec<ProviderInfo> {
+    PROVIDERS
+        .iter()
+        .map(|p| {
+            let (needs, preshared, default_address) = match &p.kind {
+                Kind::Conf { psk, address } => (
+                    "conf",
+                    match psk {
+                        Psk::No => "no",
+                        Psk::Optional => "optional",
+                        Psk::Required => "required",
+                    },
+                    *address,
+                ),
+                Kind::Nord => ("token", "no", None),
+                Kind::Pia => ("login", "no", None),
+            };
+            ProviderInfo {
+                id: p.id,
+                name: p.name,
+                how: p.how,
+                needs,
+                preshared,
+                default_address,
+            }
+        })
+        .collect()
+}
+
+/// What a form gives for one provider.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Answers {
+    /// A downloaded WireGuard config's text.
+    pub conf: Option<String>,
+    /// Or its parts.
+    pub private_key: Option<String>,
+    pub address: Option<String>,
+    pub preshared_key: Option<String>,
+    /// NordVPN.
+    pub token: Option<String>,
+    /// Private Internet Access.
+    pub user: Option<String>,
+    pub password: Option<String>,
+    /// Only servers in these countries, like "ch,se".
+    pub countries: Option<String>,
+}
+
+fn given(v: &Option<String>) -> Option<String> {
+    v.as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Saves a provider's credentials without asking (what [`run`] does in a
+/// terminal), replacing what was there. Returns the file written.
+pub fn save(dir: &Path, id: &str, a: &Answers) -> Result<PathBuf, String> {
+    let provider = PROVIDERS
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| format!("no provider `{id}`"))?;
+    let prefix = provider.id.to_ascii_uppercase();
+    let mut vars: Vec<(String, String)> = Vec::new();
+    match &provider.kind {
+        Kind::Conf { psk, address } => {
+            let conf = given(&a.conf).map(|t| parse_conf(&t)).unwrap_or_default();
+            let key = given(&a.private_key)
+                .or(conf.private_key)
+                .ok_or("that has no private key: is it a WireGuard config?")?;
+            check_key("private key", &key)?;
+            vars.push((format!("{prefix}_PRIVATE_KEY"), key));
+            let addresses = given(&a.address)
+                .or_else(|| (!conf.addresses.is_empty()).then(|| conf.addresses.join(",")))
+                .or_else(|| address.map(str::to_string))
+                .ok_or("the address it gave you is missing (Address, like 10.64.1.2)")?;
+            for addr in addresses.split(',') {
+                let addr = addr.trim().split('/').next().unwrap_or("");
+                addr.parse::<std::net::IpAddr>()
+                    .map_err(|_| format!("`{addr}` isn't an IP address"))?;
+            }
+            vars.push((format!("{prefix}_ADDRESS"), addresses));
+            let preshared = given(&a.preshared_key).or(conf.preshared_key);
+            match (psk, preshared) {
+                (Psk::Required, None) => {
+                    return Err("it needs the preshared key (PresharedKey) too".into());
+                }
+                (Psk::No, _) | (_, None) => {}
+                (_, Some(k)) => {
+                    check_key("preshared key", &k)?;
+                    vars.push((format!("{prefix}_PRESHARED_KEY"), k));
+                }
+            }
+        }
+        Kind::Nord => {
+            let token = given(&a.token).ok_or("paste the access token")?;
+            if token.len() < 20 || token.contains(char::is_whitespace) {
+                return Err("that doesn't look like an access token".into());
+            }
+            vars.push(("NORDVPN_TOKEN".into(), token));
+        }
+        Kind::Pia => {
+            let user = given(&a.user).ok_or("no username")?;
+            let pass = a.password.clone().unwrap_or_default();
+            if pass.is_empty() {
+                return Err("no password".into());
+            }
+            vars.push(("PIA_USER".into(), user));
+            vars.push(("PIA_PASS".into(), pass));
+        }
+    }
+    if let Some(c) = given(&a.countries) {
+        vars.push((format!("{prefix}_COUNTRY"), c.to_ascii_lowercase()));
+    }
+    let file = dir.join(format!("{}.env", provider.id));
+    write_env(&file, provider, &vars)?;
     Ok(file)
+}
+
+/// What's set up in `dir`: provider IDs with their names, and the
+/// WireGuard config folders by name (as "wireguard:NAME").
+pub fn configured(dir: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for p in PROVIDERS {
+        if dir.join(format!("{}.env", p.id)).is_file() {
+            out.push((p.id.to_string(), p.name.to_string()));
+        }
+    }
+    for name in wireguard_entries(dir)
+        .iter()
+        .filter_map(|e| e.split_once('=').map(|(n, _)| n.to_string()))
+    {
+        out.push((format!("wireguard:{name}"), name));
+    }
+    out
+}
+
+fn wireguard_entries(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("wireguard.env"))
+        .ok()
+        .and_then(|t| {
+            crate::envfile::parse(&t)
+                .into_iter()
+                .find(|(k, _)| k == "CLOAK_WG_CONFIG")
+                .map(|(_, v)| v.split(';').map(str::to_string).collect())
+        })
+        .unwrap_or_default()
+}
+
+/// Removes what [`save`] or [`save_configs`] wrote for `id` (from
+/// [`configured`]).
+pub fn forget(dir: &Path, id: &str) -> Result<(), String> {
+    if let Some(name) = id.strip_prefix("wireguard:") {
+        let mut entries = wireguard_entries(dir);
+        entries.retain(|e| !e.starts_with(&format!("{name}=")) && !e.is_empty());
+        let _ = std::fs::remove_dir_all(dir.join("wireguard").join(name));
+        let file = dir.join("wireguard.env");
+        if entries.is_empty() {
+            let _ = std::fs::remove_file(&file);
+            return Ok(());
+        }
+        return write_wireguard_env(&file, &entries);
+    }
+    if !PROVIDERS.iter().any(|p| p.id == id) {
+        return Err(format!("no provider `{id}`"));
+    }
+    match std::fs::remove_file(dir.join(format!("{id}.env"))) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+fn write_wireguard_env(file: &Path, entries: &[String]) -> Result<(), String> {
+    write_private(
+        file,
+        &format!(
+            "# WireGuard config folders, written by `cloak setup`.\nCLOAK_WG_CONFIG={}\n",
+            entries.join(";")
+        ),
+    )
+}
+
+/// Another provider, without asking: keeps these WireGuard configs (file
+/// name and text) under `name`. Returns how many were complete.
+pub fn save_configs(dir: &Path, name: &str, files: &[(String, String)]) -> Result<usize, String> {
+    let name = name.trim().to_ascii_lowercase();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("a name of letters, digits, - and _".into());
+    }
+    let good: Vec<&(String, String)> = files
+        .iter()
+        .filter(|(_, text)| {
+            let c = parse_conf(text);
+            c.private_key.is_some() && c.endpoint.is_some() && !c.addresses.is_empty()
+        })
+        .collect();
+    if good.is_empty() {
+        return Err("no complete WireGuard configs among those".into());
+    }
+    let target = dir.join("wireguard").join(&name);
+    std::fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    for (file, text) in &good {
+        let file = Path::new(file)
+            .file_name()
+            .ok_or("a config without a file name")?;
+        write_private(&target.join(file), text)?;
+    }
+    let mut entries = wireguard_entries(dir);
+    entries.retain(|e| !e.starts_with(&format!("{name}=")) && !e.is_empty());
+    entries.push(format!("{name}={}", target.display()));
+    write_wireguard_env(&dir.join("wireguard.env"), &entries)?;
+    Ok(good.len())
 }
 
 /// Another provider: copies its .conf files and points CLOAK_WG_CONFIG at
@@ -512,6 +749,89 @@ mod tests {
 
     const KEY: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
     const PSK: &str = "HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw=";
+
+    #[test]
+    fn saves_from_a_form() {
+        let d = dir("form");
+        let conf = format!(
+            "[Interface]\nPrivateKey = {KEY}\nAddress = 10.64.1.2/32\n[Peer]\nEndpoint = 1.2.3.4:51820\n"
+        );
+        let a = Answers {
+            conf: Some(conf.clone()),
+            countries: Some("CH,se".into()),
+            ..Answers::default()
+        };
+        let file = save(&d, "mullvad", &a).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(&format!("MULLVAD_PRIVATE_KEY={KEY}")));
+        assert!(text.contains("MULLVAD_ADDRESS=10.64.1.2"));
+        assert!(text.contains("MULLVAD_COUNTRY=ch,se"));
+        // Windscribe needs the preshared key.
+        assert!(
+            save(
+                &d,
+                "windscribe",
+                &Answers {
+                    conf: Some(conf.clone()),
+                    ..Answers::default()
+                }
+            )
+            .is_err()
+        );
+        let with_psk = Answers {
+            conf: Some(conf.clone()),
+            preshared_key: Some(PSK.into()),
+            ..Answers::default()
+        };
+        save(&d, "windscribe", &with_psk).unwrap();
+        // Proton has a default address.
+        let key_only = Answers {
+            private_key: Some(KEY.into()),
+            ..Answers::default()
+        };
+        assert!(
+            std::fs::read_to_string(save(&d, "proton", &key_only).unwrap())
+                .unwrap()
+                .contains("PROTON_ADDRESS=10.2.0.2")
+        );
+        assert!(
+            save(
+                &d,
+                "mullvad",
+                &Answers {
+                    private_key: Some("nope".into()),
+                    ..Answers::default()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            save_configs(
+                &d,
+                "TorGuard",
+                &[
+                    ("a.conf".into(), conf.clone()),
+                    ("b.conf".into(), "junk".into())
+                ]
+            )
+            .unwrap(),
+            1
+        );
+        let ids: Vec<String> = configured(&d).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            ids,
+            ["mullvad", "proton", "windscribe", "wireguard:torguard"]
+        );
+        forget(&d, "wireguard:torguard").unwrap();
+        forget(&d, "proton").unwrap();
+        let ids: Vec<String> = configured(&d).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["mullvad", "windscribe"]);
+        assert!(
+            providers()
+                .iter()
+                .any(|p| p.id == "pia" && p.needs == "login")
+        );
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("cloak-setup-{name}-{}", std::process::id()));

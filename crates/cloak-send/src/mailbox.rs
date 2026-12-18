@@ -42,7 +42,8 @@ const OVERHEAD: u64 = 64 * 1024;
 /// Largest content an item can carry.
 pub const CONTENT_MAX: u64 = relay::ITEM_MAX - OVERHEAD - (relay::ITEM_MAX / FRAME_MAX as u64) * 17;
 
-pub(crate) fn valid_id(id: &str) -> bool {
+/// Whether `id` can name an item: letters and digits, up to 64.
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
@@ -88,6 +89,8 @@ pub enum Content<'a> {
     Group(&'a [u8]),
     /// A reaction (see [`crate::reaction`]).
     Reaction(&'a crate::reaction::Reaction),
+    /// A message in reply to another one (its ID), for a thread.
+    Reply(&'a str, &'a str),
 }
 
 /// A connection to a mailbox.
@@ -221,12 +224,17 @@ pub async fn leave_as(
                 source.offer().map_err(|e| e.to_string())?,
                 source.reader().await.map_err(|e| e.to_string())?,
             ),
-            Content::Message(text) => (
+            Content::Message(text) | Content::Reply(text, _) => (
                 Offer {
                     what: What::Message,
                     name: String::new(),
                     size: Some(text.len() as u64),
                     resume: false,
+                    reply_to: match content {
+                        Content::Reply(_, to) if valid_id(to) => Some(to.to_string()),
+                        Content::Reply(..) => return Err("not a message ID".into()),
+                        _ => None,
+                    },
                 },
                 Box::pin(std::io::Cursor::new(text.as_bytes().to_vec())),
             ),
@@ -236,6 +244,7 @@ pub async fn leave_as(
                     name: String::new(),
                     size: Some(data.len() as u64),
                     resume: false,
+                    reply_to: None,
                 },
                 Box::pin(std::io::Cursor::new(data.to_vec())),
             ),
@@ -247,6 +256,7 @@ pub async fn leave_as(
                         name: String::new(),
                         size: Some(data.len() as u64),
                         resume: false,
+                        reply_to: None,
                     },
                     Box::pin(std::io::Cursor::new(data)),
                 )

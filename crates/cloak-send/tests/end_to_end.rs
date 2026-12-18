@@ -466,6 +466,58 @@ mod mailbox {
     }
 
     #[tokio::test]
+    async fn replies_name_the_message_they_answer() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, sam, alex_contact) = two();
+        let d = dir("replies");
+        mailbox::leave_as(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("plan?"),
+            Some("root1"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Reply("in the thread", "root1"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(
+            mailbox::leave(
+                &link,
+                &alex,
+                &sam_contact,
+                Content::Reply("x", "not an id!"),
+                &mut |_, _| {}
+            )
+            .await
+            .is_err()
+        );
+        let got = mailbox::collect(
+            &link,
+            &sam,
+            &alex_contact,
+            &d,
+            &mut |_| Ok(Choice::Memory(65_536)),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].header.id, "root1");
+        assert_eq!(got[0].header.offer.reply_to, None);
+        assert_eq!(got[1].header.offer.reply_to.as_deref(), Some("root1"));
+        assert_eq!(got[1].data.as_deref(), Some(&b"in the thread"[..]));
+    }
+
+    #[tokio::test]
     async fn leave_then_collect() {
         let (link, _) = relay().await;
         let (alex, sam_contact, sam, alex_contact) = two();

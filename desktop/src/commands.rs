@@ -94,6 +94,7 @@ pub fn overview(core: Shared) -> Res<Value> {
         "status": core.status(),
         "downloads": core.downloads(),
         "version": env!("CARGO_PKG_VERSION"),
+        "history_key": core.vault.keeper,
     }))
 }
 
@@ -104,6 +105,21 @@ pub fn history(core: Shared, conv: String) -> Vec<Msg> {
         core.allow_media(m);
     }
     msgs
+}
+
+#[derive(Serialize)]
+pub struct Found {
+    conv: String,
+    msg: Msg,
+}
+
+/// Searches every conversation's messages kept on this device.
+#[tauri::command]
+pub fn search(core: Shared, query: String) -> Vec<Found> {
+    core.search(&query, 60)
+        .into_iter()
+        .map(|(conv, msg)| Found { conv, msg })
+        .collect()
 }
 
 #[tauri::command]
@@ -122,6 +138,19 @@ pub async fn set_settings(core: Shared<'_>, settings: Settings) -> Res<()> {
     core.set_settings(settings).await?;
     let _ = core.app.emit("convs", ());
     Ok(())
+}
+
+/// Whether the app starts when you log in.
+#[tauri::command]
+pub fn autostart(core: Shared, on: Option<bool>) -> Res<bool> {
+    use tauri_plugin_autostart::ManagerExt;
+    let launcher = core.app.autolaunch();
+    match on {
+        Some(true) => launcher.enable().map_err(|e| e.to_string())?,
+        Some(false) => launcher.disable().map_err(|e| e.to_string())?,
+        None => {}
+    }
+    launcher.is_enabled().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -171,7 +200,13 @@ fn to(core: &Core, conv: &str) -> Res<To> {
 }
 
 #[tauri::command]
-pub async fn send_text(core: Shared<'_>, conv: String, text: String) -> Res<()> {
+pub async fn send_text(
+    core: Shared<'_>,
+    conv: String,
+    text: String,
+    reply_to: Option<String>,
+) -> Res<()> {
+    let reply_to = reply_to.filter(|r| mailbox::valid_id(r));
     let text = text.trim_end().to_string();
     if text.is_empty() {
         return Ok(());
@@ -183,6 +218,7 @@ pub async fn send_text(core: Shared<'_>, conv: String, text: String) -> Res<()> 
     let mut msg = Msg::new("text", true, "you");
     msg.text = text.clone();
     msg.state = "sending".into();
+    msg.reply_to = reply_to.clone();
     core.post(&conv, msg.clone(), false);
     let core = core.inner().clone();
     tokio::spawn(async move {
@@ -191,13 +227,16 @@ pub async fn send_text(core: Shared<'_>, conv: String, text: String) -> Res<()> 
             let me = core.me();
             match &target {
                 To::Contact(c) => {
-                    let content = Content::Message(&text);
+                    let content = match &reply_to {
+                        Some(r) => Content::Reply(&text, r),
+                        None => Content::Message(&text),
+                    };
                     mailbox::leave_as(&link, &me, c, content, Some(&msg.id), &mut |_, _| {}).await
                 }
                 To::Group(g) => {
                     let data = text.as_bytes();
-                    group::post_as(&link, &core.dir, g, What::Message, "", data, Some(&msg.id))
-                        .await
+                    let (id, r) = (Some(msg.id.as_str()), reply_to.as_deref());
+                    group::post_reply_as(&link, &core.dir, g, What::Message, "", data, id, r).await
                 }
             }
         }

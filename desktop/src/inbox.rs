@@ -183,6 +183,7 @@ fn to_msg(item: &Collected, from: &str) -> Msg {
         }
     }
     msg.id = item.header.id.clone();
+    msg.reply_to = offer.reply_to.clone().filter(|r| mailbox::valid_id(r));
     msg.at = item.header.at;
     msg
 }
@@ -265,6 +266,12 @@ async fn collect_groups(core: &Core, link: &Link, me: &Identity) -> Result<(), S
             core.notify(&format!("{} sent a file to @{}", p.from, p.group));
         }
         msg.id = p.header.id.clone();
+        msg.reply_to = p
+            .header
+            .offer
+            .reply_to
+            .clone()
+            .filter(|r| mailbox::valid_id(r));
         msg.at = p.header.at;
         core.post(&conv, msg, true);
     }

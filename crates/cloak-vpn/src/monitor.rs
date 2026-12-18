@@ -191,7 +191,9 @@ fn color(e: &Event) -> Color {
     }
 }
 
-async fn stream(runtime_dir: &Path, history: usize, tx: mpsc::Sender<Event>) -> io::Result<()> {
+/// Streams the daemon's events (after up to `history` recent ones) into
+/// `tx`, until the daemon or the receiver goes.
+pub async fn stream(runtime_dir: &Path, history: usize, tx: mpsc::Sender<Event>) -> io::Result<()> {
     let s = control::connect(runtime_dir).await?;
     let (r, mut w) = tokio::io::split(s);
     let mut req = serde_json::to_string(&Request::Monitor { history }).expect("serializable");

@@ -40,7 +40,10 @@
       msg({ at: now - 6900, from: "rin (via sam)", text: "hey! sam added me, nice to meet you both" }),
       msg({ at: now - 6800, mine: true, from: "you", text: "welcome rin. standup at 10 tomorrow?", state: "sent" }),
       msg({ at: now - 6700, from: "jo", text: "works for me", reactions: [{ key: "a1".repeat(32), name: "sam", emoji: "👍" }, { key: "ee".repeat(32), name: "you", emoji: "👍" }, { key: "c3".repeat(32), name: "rin (via sam)", emoji: "🙏" }] }),
-      msg({ at: now - 6650, from: "jo", text: "I'll bring the draft" }),
+      msg({ id: "draftmsg", at: now - 6650, from: "jo", text: "I'll bring the draft" }),
+      msg({ at: now - 6500, from: "sam", text: "can you add the relay numbers to it? the ones from last week", reply_to: "draftmsg" }),
+      msg({ at: now - 6400, from: "jo", text: "sure, I'll pull them from the dashboard tonight", reply_to: "draftmsg" }),
+      msg({ at: now - 6300, mine: true, from: "you", text: "include the eviction rate too if you can, that's the one people asked about", state: "sent", reply_to: "draftmsg" }),
       msg({ at: now - 300, from: "rin (via sam)", kind: "file", file: { name: "roadmap-q1.pdf", size: 1_840_000, path: "/tmp/roadmap.pdf", folder: false } }),
     ],
   };
@@ -59,7 +62,29 @@
     },
   ].map((c) => ({ ...c, last: (history[c.id] || []).slice(-1)[0] || null })).filter(() => !window.MOCK_EMPTY);
 
-  const settings = { relay: "wss://relay.cloak-rs.com", vpn: true, notify: true, history: true, downloads: null };
+  const settings = { relay: "wss://relay.cloak-rs.com", vpn: true, notify: true, history: true, downloads: null, theme: window.MOCK_THEME || "night", tray: true };
+  const providers = [
+    ["mullvad", "Mullvad", "conf", "no"], ["proton", "Proton VPN", "conf", "no"], ["ivpn", "IVPN", "conf", "optional"],
+    ["nordvpn", "NordVPN", "token", "no"], ["surfshark", "Surfshark", "conf", "no"], ["windscribe", "Windscribe", "conf", "required"],
+    ["airvpn", "AirVPN", "conf", "required"], ["ovpn", "OVPN", "conf", "no"], ["azirevpn", "AzireVPN", "conf", "no"], ["pia", "Private Internet Access", "login", "no"],
+  ].map(([id, name, needs, preshared]) => ({ id, name, needs, preshared, default_address: null,
+    how: id === "mullvad" ? "Log in at https://mullvad.net/en/account/wireguard-config, generate a key,\npick any server and download the configuration file." : "Download a WireGuard config for any server." }));
+  const vpnState = () => window.MOCK_VPN || "on";
+  const status = {
+    uptime: 4230, default: "default", rules: 2, vpn_paused: null, blocking: true, blocking_paused: null, blocked_domains: 148213,
+    lists: [{ name: "ads", domains: 120000 }, { name: "trackers", domains: 28213 }],
+    profiles: [{ name: "default", endpoints: 38, countries: ["ch", "se"], options: ["--country", "ch,se"], error: null }],
+    counters: { connections: 5120, vpn: 4380, direct: 212, blocked: 498, dns_blocked: 1032, errors: 30 },
+    kill_switch: true, interface: "cloak0",
+  };
+  const sites = [["github.com", 443, "firefox", "vpn", "ch"], ["doubleclick.net", 443, "firefox", "blocked"], ["api.spotify.com", 443, "spotify", "vpn", "se"],
+    ["192.168.1.20", 445, "nautilus", "direct"], ["relay.cloak-rs.com", 443, "cloak-desktop", "vpn", "ch"], ["telemetry.example.com", 443, "code", "blocked"],
+    ["fonts.gstatic.com", 443, "firefox", "vpn", "ch"], ["update.example.org", 443, "updater", "failed"], ["imap.mailbox.org", 993, "thunderbird", "vpn", "se"]];
+  const fakeEvent = (i, t) => {
+    const [host, port, program, what, country] = sites[i % sites.length];
+    return { time: t, what, host, port, route: what === "direct" ? "direct" : "default", via: what === "vpn" ? `${country}-zrh-wg-${200 + i % 7}` : null, country: country || null,
+      reason: what === "blocked" ? "blocklist ads" : what === "direct" ? "rule: local network" : "default", program, error: what === "failed" ? "connection refused" : null };
+  };
   const emit = (name, payload) => (handlers[name] || []).forEach((f) => f({ payload }));
   window.MOCK = { emit, history, sam, jo, rin, alex, key, nextJob: () => nextJob };
 
@@ -67,8 +92,25 @@
     overview: () => ({
       me: { key: key("ee"), age: "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq", linked: false },
       convs: convs(), settings, status: { route: "vpn", note: "", vpn_ready: true },
-      downloads: "/home/you/Downloads", version: "0.6.0",
+      downloads: "/home/you/Downloads", version: "0.6.0", history_key: "keychain",
     }),
+    vpn_info: () => ({
+      platform: "linux", state: vpnState() === "none" ? "off" : vpnState(), status: vpnState() === "on" ? status : null, providers,
+      configured: vpnState() === "none" ? [] : [["mullvad", "Mullvad"]], credentials_dir: "/home/you/.config/cloak", note: "",
+    }),
+    vpn_watch: ({ on }) => {
+      if (!on || vpnState() !== "on") return;
+      const t0 = Date.now();
+      setTimeout(() => emit("vpn-events", Array.from({ length: 40 }, (_, i) => fakeEvent(i, t0 - (40 - i) * 1300))), 50);
+    },
+    vpn_request: () => ({ ok: true, text: "", data: null }),
+    autostart: () => false,
+    search: ({ query }) => {
+      const q = query.toLowerCase();
+      const out = [];
+      for (const [conv, msgs] of Object.entries(history)) for (const m of msgs) if (m.kind !== "system" && (m.text + " " + (m.file ? m.file.name : "")).toLowerCase().includes(q)) out.push({ conv, msg: m });
+      return out.sort((a, b) => b.msg.at - a.msg.at);
+    },
     history: ({ conv }) => history[conv] || [],
     code_open: () => ({ id: nextJob++, code: "7-otter-tulip" }),
     code_join: () => {
