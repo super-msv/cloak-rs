@@ -270,7 +270,9 @@ impl ClientBuilder {
 
     async fn split(self) -> Result<(Connector, Vec<Configure>)> {
         // Server lists are public data, fetched directly rather than via a VPN.
+        // `no_proxy`: provider logins must not go to an inherited HTTPS_PROXY.
         let direct = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(30))
             .build()?;
         let mut endpoints = Vec::new();

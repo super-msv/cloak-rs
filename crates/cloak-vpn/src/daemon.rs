@@ -527,6 +527,12 @@ impl Daemon {
     /// is missing or old, through a VPN profile when there is one.
     pub async fn load_blocklists(&self, download: bool) -> String {
         let config = self.config();
+        // A reload may point it somewhere new: root only trusts its own.
+        #[cfg(unix)]
+        if let Err(e) = crate::folders::private_dir(&config.block.cache_dir) {
+            tracing::warn!("{e}");
+            return e;
+        }
         let runtime = self.runtime.lock().unwrap().clone();
         let lists =
             cloak_policy::blocklist::resolve(&block_lists(&config, &runtime)).unwrap_or_default();
@@ -575,6 +581,7 @@ impl Daemon {
         match connector {
             Some(c) => c.client().await.ok().map(Download::Vpn),
             None => reqwest::Client::builder()
+                .no_proxy()
                 .build()
                 .ok()
                 .map(Download::Direct),

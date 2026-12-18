@@ -17,6 +17,7 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::mem;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -348,14 +349,54 @@ impl TempFile {
             .map(PathBuf::from)
             .filter(|d| d.is_dir())
             .unwrap_or_else(std::env::temp_dir);
-        let path = dir.join(format!("cloak-tunnel-{}-{name}", std::process::id()));
-        fs::write(&path, contents)?;
-        Ok(TempFile { path })
+        // A name nobody can guess, created fresh (never through a link
+        // someone left in /tmp), readable only by us.
+        let path = dir.join(format!(
+            "cloak-tunnel-{}-{:016x}-{name}",
+            std::process::id(),
+            random()
+        ));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        // Removed again if writing fails.
+        let temp = TempFile { path };
+        io::Write::write_all(&mut file, contents)?;
+        Ok(temp)
     }
+}
+
+/// 64 random bits (std seeds every `RandomState` from the OS).
+fn random() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
 }
 
 impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn temp_files_are_private_and_new() {
+        let a = TempFile::new("t.conf", b"hi").unwrap();
+        let b = TempFile::new("t.conf", b"there").unwrap();
+        assert_ne!(a.path, b.path);
+        assert_eq!(fs::read(&a.path).unwrap(), b"hi");
+        let mode = fs::metadata(&a.path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let path = a.path.clone();
+        drop(a);
+        assert!(!path.exists());
     }
 }

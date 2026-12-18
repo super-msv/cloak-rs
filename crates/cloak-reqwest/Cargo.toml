@@ -32,6 +32,7 @@ smoltcp.workspace = true
 thiserror = "2"
 tokio.workspace = true
 tracing.workspace = true
+zeroize = "1.9.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
