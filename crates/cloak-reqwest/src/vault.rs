@@ -309,6 +309,7 @@ fn secret_files(dir: &Path) -> Vec<PathBuf> {
         "groups.json",
         "seen.json",
         "sent.json",
+        "prekeys.json",
     ] {
         let p = dir.join("send").join(name);
         if p.is_file() {
