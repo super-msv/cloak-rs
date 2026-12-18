@@ -292,6 +292,13 @@ impl LinkArgs {
         }
         let builder = match self.vpn.builder() {
             Ok(b) => b,
+            Err(e) if e.starts_with("no VPN configured") && cloak_reqwest::envfile::locked() => {
+                return Err(
+                    "your VPN settings couldn't be decrypted (see the warnings above), \
+                     so not connecting directly"
+                        .into(),
+                );
+            }
             Err(e) if e.starts_with("no VPN configured") => {
                 eprintln!(
                     "note: no VPN set up (`cloak setup`), so the relay sees your address. \

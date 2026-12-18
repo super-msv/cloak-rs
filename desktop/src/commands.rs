@@ -162,12 +162,90 @@ pub fn reveal(core: Shared, path: String) -> Res<()> {
         .map_err(|e| e.to_string())
 }
 
+/// File types that load things from the internet (outside the VPN) or run
+/// something when opened: shown in their folder instead.
+const RISKY: &[&str] = &[
+    "html",
+    "htm",
+    "xhtml",
+    "shtml",
+    "mht",
+    "mhtml",
+    "svg",
+    "svgz",
+    "xml",
+    "pdf",
+    "url",
+    "webloc",
+    "desktop",
+    "lnk",
+    "website",
+    "inetloc",
+    "exe",
+    "com",
+    "bat",
+    "cmd",
+    "msi",
+    "ps1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "scr",
+    "pif",
+    "cpl",
+    "reg",
+    "jar",
+    "app",
+    "command",
+    "tool",
+    "pkg",
+    "dmg",
+    "sh",
+    "appimage",
+    "run",
+    "py",
+    "terminal",
+    "scpt",
+    "applescript",
+    "workflow",
+    "library-ms",
+    "searchconnector-ms",
+];
+
 #[tauri::command]
 pub fn open_file(core: Shared, path: String) -> Res<()> {
-    use tauri_plugin_opener::OpenerExt;
-    core.app
-        .opener()
-        .open_path(&path, None::<&str>)
+    let ext = std::path::Path::new(&path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if RISKY.contains(&ext.as_str()) {
+        reveal(core, path)?;
+        return Err(format!(
+            "a .{ext} file can reach the internet outside the VPN or run something, \
+             so it's shown in its folder instead: open it there if you trust it"
+        ));
+    }
+    // Started here rather than by the opener plugin, so the program that
+    // opens it doesn't get your VPN credentials.
+    #[cfg(target_os = "linux")]
+    let mut cmd = std::process::Command::new("xdg-open");
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(windows)]
+    let mut cmd = std::process::Command::new("explorer");
+    cloak_reqwest::envfile::scrub(&mut cmd)
+        .arg(&path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|mut child| {
+            std::thread::spawn(move || child.wait());
+        })
         .map_err(|e| e.to_string())
 }
 

@@ -54,8 +54,24 @@ pub fn load_default() -> Vec<String> {
         .collect();
     files.sort();
 
+    // Root reading a folder someone else owns (the desktop app's
+    // `--credentials`): the paths in it must stay inside it.
+    #[cfg(unix)]
+    let confine = (!owner)
+        .then(|| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&dir).ok().filter(|m| m.uid() != 0)?;
+            dir.canonicalize().ok()
+        })
+        .flatten();
+    #[cfg(not(unix))]
+    let confine: Option<PathBuf> = None;
     for file in files {
-        match load_file(&file) {
+        let result = load_file(&file, confine.as_deref());
+        if result.is_err() {
+            *LOCKED.lock().unwrap() = true;
+        }
+        match result {
             Ok(mut w) => warnings.append(&mut w),
             Err(e) => warnings.push(format!("{}: {e}", file.display())),
         }
@@ -63,7 +79,64 @@ pub fn load_default() -> Vec<String> {
     warnings
 }
 
-fn load_file(path: &Path) -> std::io::Result<Vec<String>> {
+/// Whether a settings file may set this variable: cloak's own and the VPN
+/// providers' only. Anything else (`LD_PRELOAD`, `PATH`, ...) would reach
+/// every program cloak runs, as root for the system VPN.
+pub fn allowed(key: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "CLOAK_",
+        "IVPN_",
+        "MULLVAD_",
+        "PROTON_",
+        "NORDVPN_",
+        "SURFSHARK_",
+        "WINDSCRIBE_",
+        "AIRVPN_",
+        "OVPN_",
+        "AZIREVPN_",
+        "PIA_",
+    ];
+    // Where settings come from is the caller's to say, not a file's.
+    const NEVER: &[&str] = &["CLOAK_CONFIG_DIR", "CLOAK_VPN_CONFIG", "CLOAK_KEYCHAIN"];
+    PREFIXES.iter().any(|p| key.starts_with(p)) && !NEVER.contains(&key)
+}
+
+/// The variables [`load_default`] set, so programs cloak starts can be
+/// started without them (they're credentials).
+pub fn loaded() -> Vec<String> {
+    LOADED.lock().unwrap().clone()
+}
+
+/// Leaves out of `cmd`'s environment what [`load_default`] set: programs
+/// cloak starts don't get your VPN credentials.
+pub fn scrub(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    for key in loaded() {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+static LOADED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static LOCKED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// Whether [`load_default`] found settings files it couldn't read (its
+/// key wasn't there: a locked keychain, say). Then "no VPN configured"
+/// isn't true, and nothing should go out without one.
+pub fn locked() -> bool {
+    *LOCKED.lock().unwrap()
+}
+
+/// Paths in a value (`[NAME=]PATH;...`) that lead outside `root`.
+fn escapes(value: &str, root: &Path) -> bool {
+    value.split(';').filter(|e| !e.is_empty()).any(|entry| {
+        let path = entry.split_once('=').map_or(entry, |(_, p)| p);
+        !Path::new(path)
+            .canonicalize()
+            .is_ok_and(|p| p.starts_with(root))
+    })
+}
+
+fn load_file(path: &Path, confine: Option<&Path>) -> std::io::Result<Vec<String>> {
     let text = crate::vault::read_to_string(path)?;
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut warnings = Vec::new();
@@ -80,7 +153,26 @@ fn load_file(path: &Path) -> std::io::Result<Vec<String>> {
         }
     }
     for (key, value) in parse(&text) {
+        if !allowed(&key) {
+            warnings.push(format!(
+                "{}: ignoring {key} (only cloak's and VPN providers' settings belong here)",
+                path.display()
+            ));
+            continue;
+        }
+        if let Some(root) = confine
+            && matches!(key.as_str(), "CLOAK_WG_CONFIG" | "PROTON_CONFIG_DIR")
+            && escapes(&value, root)
+        {
+            warnings.push(format!(
+                "{}: ignoring {key}: the system VPN only reads configs inside {}",
+                path.display(),
+                root.display()
+            ));
+            continue;
+        }
         if std::env::var_os(&key).is_none() {
+            LOADED.lock().unwrap().push(key.clone());
             // SAFETY: called at startup, before any other threads exist (see
             // `load_default`'s contract).
             unsafe { std::env::set_var(&key, value) };
@@ -118,6 +210,35 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_cloaks_own_variables() {
+        assert!(allowed("IVPN_PRIVATE_KEY"));
+        assert!(allowed("CLOAK_WG_CONFIG"));
+        for k in [
+            "LD_PRELOAD",
+            "PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "CLOAK_CONFIG_DIR",
+            "HOME",
+        ] {
+            assert!(!allowed(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn confined_paths() {
+        let d = std::env::temp_dir().join(format!("cloak-confine-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("wireguard/x")).unwrap();
+        let root = d.canonicalize().unwrap();
+        let inside = root.join("wireguard/x").display().to_string();
+        assert!(!escapes(&format!("x={inside}"), &root));
+        assert!(escapes("x=/etc/shadow", &root));
+        assert!(escapes(&format!("a={inside};b=/etc"), &root));
+        assert!(escapes(&format!("{inside}/../../.."), &root));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     use super::*;
 
     #[test]

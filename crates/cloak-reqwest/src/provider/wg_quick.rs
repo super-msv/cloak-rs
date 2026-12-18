@@ -84,7 +84,7 @@ fn parse(provider: &str, name: &str, text: &str) -> Result<Endpoint> {
     let mut keepalive = None;
     let mut peers = 0;
 
-    for line in text.lines() {
+    for (number, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -97,7 +97,9 @@ fn parse(provider: &str, name: &str, text: &str) -> Result<Endpoint> {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
-            return Err(bad(&format!("unexpected line `{line}`")));
+            // The line number, not the line: it may not be a WireGuard
+            // file at all, and errors end up in logs.
+            return Err(bad(&format!("line {} isn't `key = value`", number + 1)));
         };
         let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
         let list = || value.split(',').map(str::trim).filter(|s| !s.is_empty());

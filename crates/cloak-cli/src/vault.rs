@@ -175,11 +175,13 @@ fn edit(path: &Path) -> Result<(), String> {
             });
         // The editor may come with arguments (`code --wait`).
         let mut parts = editor.split_whitespace();
-        let status = std::process::Command::new(parts.next().unwrap_or("vi"))
-            .args(parts)
-            .arg(&tmp)
-            .status()
-            .map_err(|e| format!("starting {editor}: {e}"))?;
+        let status = cloak_reqwest::envfile::scrub(&mut std::process::Command::new(
+            parts.next().unwrap_or("vi"),
+        ))
+        .args(parts)
+        .arg(&tmp)
+        .status()
+        .map_err(|e| format!("starting {editor}: {e}"))?;
         if !status.success() {
             return Err(format!("{editor} failed; nothing changed"));
         }

@@ -64,8 +64,26 @@ impl Offer {
             .chars()
             .map(|c| if ":*?\"<>|".contains(c) { '_' } else { c })
             .collect();
-        let name = name.trim().to_string();
-        (!name.is_empty() && name != "." && name != "..").then_some(name)
+        // No hidden files (`.bashrc`, `.profile`), and nothing Windows
+        // won't create or treats specially (trailing dots, CON, NUL...).
+        let name = name
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches(['.', ' '])
+            .to_string();
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit());
+        if reserved {
+            return Some(format!("_{name}"));
+        }
+        (!name.is_empty()).then_some(name)
     }
 }
 
@@ -425,9 +443,17 @@ impl Sink {
                     archive.set_preserve_permissions(false);
                     archive.set_unpack_xattrs(false);
                     archive.set_overwrite(false);
-                    // unpack() keeps every entry inside `dir` (no `..`,
-                    // absolute paths or writes through links).
-                    archive.unpack(&dir)?;
+                    // Files and folders only: no links (which could point
+                    // anywhere, and be followed when the folder is sent on)
+                    // and no devices. unpack_in() keeps each inside `dir`
+                    // (no `..`, absolute paths or writes through links).
+                    for entry in archive.entries()? {
+                        let mut entry = entry?;
+                        let kind = entry.header().entry_type();
+                        if kind.is_file() || kind.is_dir() {
+                            entry.unpack_in(&dir)?;
+                        }
+                    }
                     // Read to the end so the writer never blocks.
                     let mut rest = archive.into_inner();
                     io::copy(&mut rest, &mut io::sink())?;
@@ -726,6 +752,11 @@ mod tests {
         assert_eq!(offer("a\x1b[2Jb").safe_name().unwrap(), "a\u{FFFD}[2Jb");
         assert_eq!(offer("x:y").safe_name().unwrap(), "x_y");
         assert!(offer("..").safe_name().is_none());
+        assert_eq!(offer(".bash_profile").safe_name().unwrap(), "bash_profile");
+        assert_eq!(offer("notes. ").safe_name().unwrap(), "notes");
+        assert_eq!(offer("nul.txt").safe_name().unwrap(), "_nul.txt");
+        assert_eq!(offer("COM1").safe_name().unwrap(), "_COM1");
+        assert_eq!(offer("console.log").safe_name().unwrap(), "console.log");
         assert!(offer("dir/").safe_name().is_none());
         assert!(offer("").safe_name().is_none());
     }

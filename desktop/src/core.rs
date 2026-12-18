@@ -332,6 +332,17 @@ impl Core {
                         }
                     }
                 }
+                // Settings that couldn't be opened aren't "none": never
+                // fall back to connecting directly then.
+                Err(e)
+                    if e.starts_with("no VPN configured") && cloak_reqwest::envfile::locked() =>
+                {
+                    let e = "your VPN settings couldn't be decrypted (is your keychain locked?): \
+                             not connecting directly; quit and reopen cloak once it's unlocked"
+                        .to_string();
+                    self.set_status("offline", &e);
+                    return Err(e);
+                }
                 Err(e) if e.starts_with("no VPN configured") && !s.vpn_only => Route::Direct,
                 Err(e) if e.starts_with("no VPN configured") => {
                     self.set_status("offline", &refuse());

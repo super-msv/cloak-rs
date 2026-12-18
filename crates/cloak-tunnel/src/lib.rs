@@ -138,7 +138,14 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
     let _ = REEXEC.set(reexec.iter().map(|s| s.to_string()).collect());
     // Settings from ~/.config/cloak/*.env, under real environment variables.
     // Done before anything else: it sets environment variables.
-    let warnings = cloak_reqwest::envfile::load_default();
+    // Not the namespace's child, which runs your program: it needs none of
+    // them, and the program mustn't get your credentials.
+    let child = args.get(1).is_some_and(|a| a == "__child");
+    let warnings = if child {
+        Vec::new()
+    } else {
+        cloak_reqwest::envfile::load_default()
+    };
     let cli = match Cli::try_parse_from(args) {
         Ok(c) => c,
         Err(e) => e.exit(),

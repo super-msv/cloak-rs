@@ -100,6 +100,19 @@ fn key(dir: &Path, create: bool) -> io::Result<Option<Key>> {
     let found = find(dir)?;
     let key = match found {
         Some(k) => k,
+        // Files encrypted with a key that isn't here (a locked keychain, a
+        // session without one): a new key would leave them unreadable to
+        // each other. Better to fail.
+        None if create && any_sealed(dir) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "the key to the encrypted settings in {} isn't available \
+                     (is the keychain locked, or is this another login?)",
+                    dir.display()
+                ),
+            ));
+        }
         None if create => make(dir)?,
         None => return Ok(None),
     };
@@ -143,6 +156,9 @@ fn make(dir: &Path) -> io::Result<Key> {
 
 #[cfg(feature = "keychain")]
 fn keychain_entry(dir: &Path) -> keyring::Result<keyring::Entry> {
+    // The same entry however the folder is written (a trailing slash, a
+    // link to it).
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     keyring::Entry::new(SERVICE, &format!("vault {}", dir.display()))
 }
 
@@ -251,6 +267,23 @@ fn open(k: &Key, bytes: &[u8]) -> Option<Vec<u8>> {
 /// under `wireguard/`, and cloak-send's files under `send/`. Returns what
 /// it couldn't do.
 pub fn seal_existing(dir: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    for f in secret_files(dir) {
+        match std::fs::read(&f) {
+            Ok(b) if is_sealed(&b) => {}
+            Ok(b) => {
+                if let Err(e) = write(&f, &b) {
+                    problems.push(format!("encrypting {}: {e}", f.display()));
+                }
+            }
+            Err(e) => problems.push(format!("{}: {e}", f.display())),
+        }
+    }
+    problems
+}
+
+/// The files the vault keeps encrypted in a settings folder.
+fn secret_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
     let list = |d: &Path, ext: &str| -> Vec<PathBuf> {
         std::fs::read_dir(d)
@@ -273,19 +306,20 @@ pub fn seal_existing(dir: &Path) -> Vec<String> {
             files.push(p);
         }
     }
-    let mut problems = Vec::new();
-    for f in files {
-        match std::fs::read(&f) {
-            Ok(b) if is_sealed(&b) => {}
-            Ok(b) => {
-                if let Err(e) = write(&f, &b) {
-                    problems.push(format!("encrypting {}: {e}", f.display()));
-                }
-            }
-            Err(e) => problems.push(format!("{}: {e}", f.display())),
-        }
-    }
-    problems
+    files
+}
+
+/// Whether anything in `dir` is encrypted already: then its key exists
+/// somewhere, and a new one would split the folder in two.
+fn any_sealed(dir: &Path) -> bool {
+    secret_files(dir).iter().filter(|f| root_of(f) == dir).any(|f| {
+        use std::io::Read;
+        let mut head = [0u8; MAGIC.len()];
+        std::fs::File::open(f)
+            .and_then(|mut file| file.read_exact(&mut head))
+            .is_ok()
+            && is_sealed(&head)
+    })
 }
 
 /// Writes a file only its owner can read (and, on Windows, SYSTEM and
@@ -294,8 +328,11 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
+    // A name of its own, so two writers (the app and a command) never use
+    // or remove each other's.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{:016x}.tmp", rand::random::<u64>()));
+    let tmp = PathBuf::from(tmp);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -304,7 +341,10 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     #[cfg(windows)]
     restrict(path)?;
     Ok(())

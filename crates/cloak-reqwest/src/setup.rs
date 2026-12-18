@@ -539,6 +539,15 @@ fn wireguard_entries(dir: &Path) -> Vec<String> {
 /// [`configured`]).
 pub fn forget(dir: &Path, id: &str) -> Result<(), String> {
     if let Some(name) = id.strip_prefix("wireguard:") {
+        // A name `save_configs` would have made, so nothing outside the
+        // folder can be named.
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(format!("no provider `{id}`"));
+        }
         let mut entries = wireguard_entries(dir);
         entries.retain(|e| !e.starts_with(&format!("{name}=")) && !e.is_empty());
         let _ = std::fs::remove_dir_all(dir.join("wireguard").join(name));

@@ -196,8 +196,36 @@ fn user_name() -> Res<String> {
     Ok(name.to_string_lossy().into_owned())
 }
 
+/// The VPN's output while it starts: in a folder only you can use (not a
+/// shared /tmp, where someone else could make the file first and read it).
 fn log_path() -> PathBuf {
-    std::env::temp_dir().join("cloak-desktop-vpn.log")
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute() && d.is_dir())
+        .or_else(|| {
+            // macOS and Windows give each user a temp folder of their own.
+            (!cfg!(target_os = "linux")).then(std::env::temp_dir)
+        })
+        .or_else(|| credentials_dir().ok())
+        .unwrap_or_else(std::env::temp_dir);
+    dir.join("cloak-desktop-vpn.log")
+}
+
+/// A new log file, readable only by you (an old one is replaced, never
+/// written through).
+#[cfg_attr(windows, allow(dead_code))]
+fn new_log() -> Result<std::fs::File, String> {
+    let path = log_path();
+    let _ = std::fs::remove_file(&path);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn tail(path: &std::path::Path) -> String {
@@ -221,6 +249,14 @@ pub async fn vpn_start(default: Option<String>) -> Res<()> {
     args.push("--credentials".into());
     args.push(creds.display().to_string());
     if let Some(d) = default.filter(|d| !d.is_empty()) {
+        // A profile's name, `direct` or `block`: nothing that could read as
+        // more arguments to the administrator's command.
+        if !d
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(format!("no profile named `{d}`"));
+        }
         args.push("--default".into());
         args.push(d);
     }
@@ -257,7 +293,7 @@ async fn start_elevated(
         // On its standard input: pkexec passes it through.
         args.extend(["--key-from".into(), "-".into()]);
     }
-    let log = std::fs::File::create(log_path()).map_err(|e| e.to_string())?;
+    let log = new_log()?;
     let mut child = std::process::Command::new("pkexec")
         .arg(exe)
         .args(&args)
@@ -330,8 +366,11 @@ async fn start_elevated(
         shell.push(' ');
         shell.push_str(&quote(a));
     }
+    // Your own file, made now: root appends to it rather than creating
+    // one where you can't see.
+    drop(new_log()?);
     shell.push_str(&format!(
-        " > {} 2>&1",
+        " >> {} 2>&1",
         quote(&log_path().display().to_string())
     ));
     let script = format!(
@@ -444,10 +483,38 @@ async fn start_elevated(
     Ok(())
 }
 
+/// One argument as Windows splits a command line (CommandLineToArgvW):
+/// quotes escaped, and the backslashes before them and at the end doubled.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn argv_quote(arg: &str) -> String {
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+                continue;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                slashes = 0;
+                out.push(c);
+                continue;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
+
 #[cfg(windows)]
 async fn run_elevated_windows(exe: &std::path::Path, args: &[String]) -> Res<()> {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    let list: Vec<String> = args.iter().map(|a| quote(&format!("\"{a}\""))).collect();
+    let list: Vec<String> = args.iter().map(|a| quote(&argv_quote(a))).collect();
     let script = format!(
         "$p = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
         quote(&exe.display().to_string()),

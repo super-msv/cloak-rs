@@ -80,15 +80,32 @@ pub fn nameservers(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// A system program, run as root with a clean environment: nothing the
+/// daemon inherited or loaded (credentials, or `LD_PRELOAD` and the like
+/// from a user's files) reaches it, and it's found on the system's own
+/// path.
 #[allow(dead_code)]
-fn command(program: &str) -> Command {
-    #[cfg_attr(not(windows), allow(unused_mut))]
+pub(crate) fn command(program: &str) -> Command {
     let mut cmd = Command::new(program);
+    cmd.env_clear();
+    #[cfg(unix)]
+    cmd.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let mut path = std::path::PathBuf::from(&root)
+            .join("System32")
+            .into_os_string();
+        path.push(";");
+        path.push(std::path::PathBuf::from(&root).join(r"System32\WindowsPowerShell\v1.0"));
+        cmd.env("SystemRoot", &root)
+            .env("windir", &root)
+            .env("PATH", path)
+            .env("PATHEXT", ".COM;.EXE;.BAT;.CMD");
     }
     cmd
 }

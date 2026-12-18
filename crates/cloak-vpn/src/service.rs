@@ -35,7 +35,7 @@ fn absolute(config: &Path) -> PathBuf {
 
 #[cfg(unix)]
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
-    let out = std::process::Command::new(program)
+    let out = crate::system::command(program)
         .args(args)
         .output()
         .map_err(|e| format!("running {program}: {e}"))?;

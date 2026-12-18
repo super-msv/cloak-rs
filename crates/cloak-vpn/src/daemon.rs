@@ -14,7 +14,7 @@ use cloak_policy::rules::{BLOCK, DIRECT};
 use cloak_policy::{Filter, Owner, Route, Rule, Subject};
 use cloak_reqwest::Connector;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Notify, broadcast};
 
@@ -44,6 +44,18 @@ pub struct Runtime {
     pub rules: Vec<cloak_policy::RuleConfig>,
     /// Settings that take effect at the next start.
     pub advanced: Advanced,
+}
+
+/// Lists added while running (or by the desktop app) are presets, groups
+/// and https URLs: a file the VPN would read as root goes in the config
+/// file, which only an admin can change.
+fn user_lists(lists: &[String]) -> Result<(), String> {
+    match lists.iter().find(|l| cloak_policy::blocklist::is_file(l)) {
+        Some(l) => Err(format!(
+            "`{l}`: a list from a file goes in the config file's [block] lists"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Network settings changed at runtime; they apply when the VPN starts.
@@ -112,6 +124,7 @@ impl Runtime {
     fn check(&self, config: &Config) -> Result<(), String> {
         // The advanced settings don't change what rules and lists mean.
         compile(config, self)?;
+        user_lists(&self.added_lists)?;
         cloak_policy::blocklist::resolve(&block_lists(config, self))?;
         Ok(())
     }
@@ -151,6 +164,9 @@ impl Runtime {
             }
             Request::BlockAdd { ref lists } | Request::BlockRemove { ref lists } => {
                 let add = matches!(request, Request::BlockAdd { .. });
+                if add {
+                    user_lists(lists)?;
+                }
                 cloak_policy::blocklist::resolve(lists)?;
                 for l in lists {
                     self.added_lists.retain(|x| x != l);
@@ -861,7 +877,11 @@ impl Daemon {
     async fn client(self: Arc<Self>, stream: impl crate::ipc::Conn) -> io::Result<()> {
         let (read, mut write) = tokio::io::split(stream);
         let mut line = String::new();
-        BufReader::new(read).read_line(&mut line).await?;
+        // One request a line, and a request is small: a client can't make
+        // the daemon hold more than this.
+        BufReader::new(read.take(256 * 1024))
+            .read_line(&mut line)
+            .await?;
         let request: Request = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
@@ -1492,6 +1512,18 @@ mod tests {
             },
         )
         .unwrap();
+        for list in ["/etc/shadow", "./x.txt", "http://lists.example/x"] {
+            assert!(
+                rt.change(
+                    &config,
+                    Request::BlockAdd {
+                        lists: vec![list.into()]
+                    }
+                )
+                .is_err(),
+                "{list}"
+            );
+        }
         assert!(
             rt.change(
                 &config,
