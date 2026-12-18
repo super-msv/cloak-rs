@@ -27,6 +27,9 @@ use crate::session::{Error, Kind, Session};
 use crate::transfer::What;
 use crate::transfer::clean;
 
+/// The error a chat ends with when it has shown the real one already.
+pub const SHOWN: &str = "(the chat ended with an error)";
+
 const PROMPT: &str = "  › ";
 const PROMPT_W: usize = 4;
 /// Before each history line: the margin, the time, and gaps.
@@ -87,6 +90,28 @@ async fn start(peer: &str, note: &str, how: Start<'_>) -> Result<(), String> {
 struct Raw;
 
 static RAW: AtomicBool = AtomicBool::new(false);
+
+/// Debug output (`-v`) to stderr, lined up while the chat screen is in raw
+/// mode (where a newline doesn't go back to the start of the line).
+pub struct LogWriter;
+
+impl Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut err = io::stderr().lock();
+        if RAW.load(Ordering::Relaxed) {
+            let text = String::from_utf8_lossy(buf).replace('\n', "\r\n");
+            err.write_all(b"\r\x1b[2K")?;
+            err.write_all(text.as_bytes())?;
+        } else {
+            err.write_all(buf)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stderr().flush()
+    }
+}
 
 impl Raw {
     fn enable() -> io::Result<Raw> {
@@ -624,8 +649,10 @@ impl Ui {
     }
 
     fn fail(&mut self, e: String) -> Result<(), String> {
-        let _ = self.status(&format!("✗ {e}"), Paint::Bad);
-        Err(e)
+        if self.status(&format!("✗ {e}"), Paint::Bad).is_err() {
+            return Err(e);
+        }
+        Err(SHOWN.to_string())
     }
 }
 

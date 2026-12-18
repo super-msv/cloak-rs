@@ -233,7 +233,7 @@ impl LinkArgs {
         if self.verbose {
             tracing_subscriber::fmt()
                 .with_env_filter("cloak_reqwest=debug,cloak_send=debug")
-                .with_writer(io::stderr)
+                .with_writer(|| crate::chat_ui::LogWriter)
                 .without_time()
                 .with_target(false)
                 .try_init()
@@ -277,6 +277,8 @@ pub fn main_from(args: Vec<OsString>) -> ExitCode {
     };
     match runtime.block_on(run(cli.command)) {
         Ok(()) => ExitCode::SUCCESS,
+        // Already shown (by the chat screen).
+        Err(e) if e == crate::chat_ui::SHOWN => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("cloak: {e}");
             ExitCode::FAILURE
