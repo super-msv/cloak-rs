@@ -18,7 +18,7 @@ By hand:
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install worker-build
+cargo install worker-build --locked --version 0.9.0
 CLOUDFLARE_API_TOKEN=… CLOUDFLARE_ACCOUNT_ID=… npx wrangler@4 deploy
 ```
 
