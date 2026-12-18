@@ -86,6 +86,7 @@ impl AirVpn {
                     // AirVPN's generated configs use MTU 1320 and keepalive 15.
                     mtu: 1320,
                     keepalive: Some(15),
+                    obfuscation: Default::default(),
                 },
             });
         }

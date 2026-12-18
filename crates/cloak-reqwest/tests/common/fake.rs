@@ -85,6 +85,56 @@ pub async fn fake_entry(name: &'static str) -> (Endpoint, Arc<AtomicUsize>) {
     (start(name, None, Some(forwarded.clone())).await, forwarded)
 }
 
+/// A udp-over-tcp server in front of `endpoint`'s fake server, as Mullvad
+/// runs on its relays: takes TCP connections, unwraps each length-prefixed
+/// datagram and sends it on over UDP, and wraps the replies. Points the
+/// endpoint at it, and counts the datagrams that came in over TCP.
+pub async fn behind_udp_over_tcp(endpoint: &mut Endpoint) -> Arc<AtomicUsize> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let wireguard = endpoint.wireguard.server;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    endpoint.wireguard.obfuscation =
+        cloak_reqwest::Obfuscation::UdpOverTcp(listener.local_addr().unwrap());
+    let unwrapped = Arc::new(AtomicUsize::new(0));
+    let count = unwrapped.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let count = count.clone();
+            tokio::spawn(async move {
+                let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                udp.connect(wireguard).await.unwrap();
+                let (mut rx, mut tx) = tcp.into_split();
+                let udp = Arc::new(udp);
+                let replies = udp.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65535];
+                    while let Ok(n) = replies.recv(&mut buf[2..]).await {
+                        buf[..2].copy_from_slice(&(n as u16).to_be_bytes());
+                        if tx.write_all(&buf[..2 + n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                let mut buf = vec![0u8; 65535];
+                loop {
+                    let mut len = [0u8; 2];
+                    if rx.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let len = u16::from_be_bytes(len) as usize;
+                    if rx.read_exact(&mut buf[..len]).await.is_err() {
+                        return;
+                    }
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let _ = udp.send(&buf[..len]).await;
+                }
+            });
+        }
+    });
+    unwrapped
+}
+
 async fn start(
     name: &'static str,
     psk: Option<[u8; 32]>,
@@ -107,6 +157,7 @@ async fn start(
             dns: vec![SERVER_IP.parse().unwrap()],
             mtu: MTU,
             keepalive: None,
+            obfuscation: Default::default(),
         },
     };
     let client_public = PublicKey::from(&StaticSecret::from(client_secret));

@@ -71,6 +71,7 @@ Techlore's chart and how to set each one up.
   - [The desktop app](#the-desktop-app)
 - [Choosing servers](#choosing-servers)
   - [Multihop across providers](#multihop-across-providers)
+  - [Networks that block VPNs](#networks-that-block-vpns)
 - [When something fails](#when-something-fails)
 - [Using the library](#using-the-library)
 - [Python](#python)
@@ -991,6 +992,7 @@ command, and each has an environment variable for your `.env` files.
 | `--strategy provider-weighted` | | Pick a provider first (evenly, or by `--provider-weight ivpn=2,proton=1`), then a random endpoint within it, so a provider with 7,000 routes doesn't swamp one with 40. |
 | `--country us,ch` | `CLOAK_COUNTRY` | Only endpoints whose traffic *exits* in these countries, across all providers. |
 | `--entry ivpn:ch` | `CLOAK_ENTRY` | Multihop across providers: reach every exit through a tunnel to this provider (optionally entering in these countries). See below. |
+| `--obfuscate tcp` or `port` | `CLOAK_OBFUSCATE` | Get past networks that block or flag WireGuard. See [below](#networks-that-block-vpns). |
 | `--no-shuffle` | | Keep servers in the provider's listing order (they're shuffled by default). |
 | `--list-endpoints` | | Print the endpoints that would be used, and exit. |
 
@@ -1045,6 +1047,57 @@ Each packet carries a second WireGuard header, so the inner tunnel's MTU is
 One entry tunnel is shared by all the exits in use; if it fails, another
 entry server is tried.
 
+### Networks that block VPNs
+
+Some networks (offices, hotels, some countries) block WireGuard: by its
+port, by blocking UDP altogether, or by recognising its packets.
+`--obfuscate` (`CLOAK_OBFUSCATE`) changes what your tunnel looks like on
+the wire:
+
+| Mode | Providers | What the network sees |
+|---|---|---|
+| `--obfuscate port` | IVPN, Windscribe (UDP 443); Mullvad (UDP 53) | WireGuard on a port networks leave open, the one QUIC (443) or DNS (53) uses. Gets past port blocks; a filter that looks at the packets still recognises WireGuard. |
+| `--obfuscate tcp` | Mullvad | One TCP connection to port 443 with WireGuard inside, using Mullvad's [udp-over-tcp](https://github.com/mullvad/udp-over-tcp). Gets past networks that only let TCP out. It isn't TLS, so a filter that reads into the connection can tell it's not HTTPS. |
+
+```console
+$ cloak-curl --provider mullvad --obfuscate tcp https://api.ipify.org
+$ CLOAK_OBFUSCATE=tcp CLOAK_ENTRY=mullvad cloak-tunnel run -- firefox   # exits at other providers
+```
+
+It only changes what your network and ISP see, and only the shape of the
+traffic: the server's address is still the provider's, and server lists are
+public, so a network that blocks by address still blocks it. The VPN
+provider and the sites you visit see exactly what they did before.
+Obfuscation doesn't make you more anonymous; it keeps you from being
+blocked.
+
+It applies to the servers this machine talks to. With `--entry`, that's the
+entry provider's (the exits run inside the entry tunnel, out of the
+network's sight), so `--entry mullvad --obfuscate tcp` hides the route to
+any exit. Without `--entry`, every configured provider must support the
+mode, or it's an error: narrow them with `--provider`. Providers' own
+multi-hop (`--mullvad-multihop`, `--ivpn-multihop`) can't be combined with
+it; use `--entry` instead. `--obfuscate port` overrides `*_PORT`.
+
+TCP has a cost: WireGuard's packets wait in line behind any lost one, so on
+a lossy network it's slower than UDP. Use it where UDP doesn't get through.
+
+Not supported, and why:
+
+- **Mullvad's Shadowsocks mode** wraps WireGuard in Shadowsocks (AES-256-GCM
+  with a public password), which looks like random bytes rather than
+  WireGuard. Its ports are only in Mullvad's app relay list, not in the
+  server list cloak reads; it may come later.
+- **Mullvad's QUIC mode** sends WireGuard as HTTP/3 datagrams (MASQUE). It
+  needs an HTTP/3 client with datagram support, which cloak doesn't have.
+- **AmneziaWG** changes WireGuard's headers, so it needs servers that run
+  AmneziaWG, and none of the supported providers do. Its junk packets alone
+  would pass an ordinary WireGuard server, but every real packet would still
+  show WireGuard's header.
+- **Proton's Stealth, NordVPN's obfuscated servers, Surfshark's NoBorders**
+  are the providers' own protocols (or OpenVPN only), not documented for
+  other clients.
+
 ## When something fails
 
 cloak keeps two kinds of failure apart: **the VPN** being broken, and
@@ -1074,7 +1127,8 @@ Run with `-v` (or `RUST_LOG=cloak_reqwest=debug`) to see each decision, with
 the endpoint involved. Some handshake errors are specific:
 
 - **"no WireGuard handshake reply"**: wrong key or address for that provider,
-  or UDP to the server is blocked on your network. Try another `*_PORT`.
+  or UDP to the server is blocked on your network. Try another `*_PORT`, or
+  [`--obfuscate`](#networks-that-block-vpns).
 - **"the server answered the handshake but its reply did not verify"**: a
   preshared key is missing or wrong (IVPN needs one).
 

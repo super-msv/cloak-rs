@@ -114,6 +114,7 @@ impl Ivpn {
                         dns: dns.into_iter().collect(),
                         mtu: 1420,
                         keepalive: Some(25),
+                        obfuscation: Default::default(),
                     },
                 });
             }
@@ -160,6 +161,7 @@ impl Ivpn {
                         dns: entry.dns().into_iter().collect(),
                         mtu: 1420,
                         keepalive: Some(25),
+                        obfuscation: Default::default(),
                     },
                 });
             }

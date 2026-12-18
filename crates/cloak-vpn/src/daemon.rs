@@ -1377,7 +1377,7 @@ fn allow_endpoints(connector: &Connector) {
     let addrs: Vec<IpAddr> = connector
         .endpoints()
         .iter()
-        .map(|e| e.wireguard.server.ip())
+        .map(|e| e.wireguard.remote().ip())
         .collect();
     crate::system::allow(&addrs);
 }

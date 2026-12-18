@@ -247,7 +247,7 @@ async fn run(args: Args) -> Result<(), Failure> {
                 e.provider,
                 e.country.as_deref().unwrap_or("-"),
                 e.name,
-                e.wireguard.server
+                e.wireguard.remote_label()
             );
             // A closed pipe (e.g. `| head`) just means nobody wants the rest.
             if line.is_err() {

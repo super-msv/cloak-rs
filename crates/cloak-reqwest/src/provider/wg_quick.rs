@@ -154,6 +154,7 @@ fn parse(provider: &str, name: &str, text: &str) -> Result<Endpoint> {
             dns,
             mtu,
             keepalive,
+            obfuscation: Default::default(),
         },
     })
 }

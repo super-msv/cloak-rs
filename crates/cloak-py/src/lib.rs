@@ -231,7 +231,7 @@ impl Pool {
                 d.set_item("name", &e.name)?;
                 d.set_item("country", &e.country)?;
                 d.set_item("city", &e.city)?;
-                d.set_item("server", e.wireguard.server.to_string())?;
+                d.set_item("server", e.wireguard.remote_label())?;
                 Ok(d)
             })
             .collect()

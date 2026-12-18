@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use cloak_reqwest::Client;
 use cloak_reqwest::strategy::{RoundRobin, Sequential};
-use common::fake::{BIG, SERVER_IP, fake_entry, fake_server, fake_server_psk};
+use common::fake::{BIG, SERVER_IP, behind_udp_over_tcp, fake_entry, fake_server, fake_server_psk};
 
 fn url(path: &str) -> String {
     format!("http://{SERVER_IP}{path}")
@@ -350,6 +350,59 @@ async fn multihop_enters_through_another_provider() {
     let body = body.unwrap();
     assert_eq!(body.len(), BIG);
     assert!(body.iter().all(|&b| b == b'x'));
+}
+
+/// A UDP address nothing answers on.
+async fn dead_udp_address() -> std::net::SocketAddr {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    drop(socket);
+    addr
+}
+
+#[tokio::test]
+async fn udp_over_tcp_carries_the_tunnel() {
+    let mut endpoint = fake_server("over-tcp").await;
+    let unwrapped = behind_udp_over_tcp(&mut endpoint).await;
+    // Plain UDP to the server would go nowhere.
+    endpoint.wireguard.server = dead_udp_address().await;
+    let client = Client::builder()
+        .provider(vec![endpoint])
+        .handshake_timeout(Duration::from_secs(3))
+        .build()
+        .await
+        .unwrap();
+
+    let body = client.get(url("/")).send().await.unwrap().text().await;
+    assert_eq!(body.unwrap(), "over-tcp");
+    assert!(unwrapped.load(std::sync::atomic::Ordering::Relaxed) > 0);
+
+    let body = client.get(url("/big")).send().await.unwrap().bytes().await;
+    let body = body.unwrap();
+    assert_eq!(body.len(), BIG);
+    assert!(body.iter().all(|&b| b == b'x'));
+}
+
+#[tokio::test]
+async fn multihop_entry_over_tcp() {
+    let (mut entry, forwarded) = fake_entry("entry").await;
+    entry.provider = "first".into();
+    let unwrapped = behind_udp_over_tcp(&mut entry).await;
+    entry.wireguard.server = dead_udp_address().await;
+    let mut exit = fake_server("exit").await;
+    exit.provider = "second".into();
+
+    let client = Client::builder()
+        .provider(vec![entry, exit])
+        .entry("first", None::<&str>)
+        .handshake_timeout(Duration::from_secs(3))
+        .build()
+        .await
+        .unwrap();
+    let body = client.get(url("/")).send().await.unwrap().text().await;
+    assert_eq!(body.unwrap(), "exit");
+    assert!(unwrapped.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(forwarded.load(std::sync::atomic::Ordering::Relaxed) > 0);
 }
 
 #[tokio::test]

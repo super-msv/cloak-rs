@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use serde::Deserialize;
 
 use super::{BoxFuture, Provider, country_matches, get_json, iso_country, parse_addresses};
-use crate::{Endpoint, Error, Key, Result, WireGuard};
+use crate::{Endpoint, Error, Key, Obfuscation, Result, WireGuard};
 
 /// Mullvad's public list of WireGuard relays (the one behind its servers page).
 const SERVERS_URL: &str = "https://api.mullvad.net/www/relays/wireguard/";
@@ -29,6 +29,7 @@ pub struct Mullvad {
     owned_only: bool,
     multihop: bool,
     entry_countries: Vec<String>,
+    tcp_port: Option<u16>,
 }
 
 impl Mullvad {
@@ -43,6 +44,7 @@ impl Mullvad {
             owned_only: false,
             multihop: false,
             entry_countries: Vec::new(),
+            tcp_port: None,
         })
     }
 
@@ -58,6 +60,15 @@ impl Mullvad {
     /// `https://api.mullvad.net/app/v1/relays`.
     pub fn port(mut self, port: u16) -> Self {
         self.port = port;
+        self
+    }
+
+    /// Carry WireGuard over TCP to this port of each server, with Mullvad's
+    /// udp-over-tcp, for networks that block UDP or WireGuard. Mullvad's app
+    /// uses ports 80, 443 and 5001 for it. [`port`](Self::port) is not used,
+    /// and [`multihop`](Self::multihop) can't be combined with it.
+    pub fn udp_over_tcp(mut self, port: u16) -> Self {
+        self.tcp_port = Some(port);
         self
     }
 
@@ -99,6 +110,16 @@ impl Mullvad {
             })
             .collect();
         if self.multihop {
+            if self.tcp_port.is_some() {
+                // The TCP connection ends at the entry server, which hands
+                // the datagrams to its own WireGuard, not to the exit's
+                // multihop port.
+                return Err(Error::Config(
+                    "Mullvad's multihop can't run over TCP; enter through Mullvad with \
+                     --entry mullvad instead"
+                        .into(),
+                ));
+            }
             return self.multihop_endpoints(&relays);
         }
         Ok(relays
@@ -160,6 +181,10 @@ impl Mullvad {
                 dns: vec![DNS.parse().unwrap()],
                 mtu: 1420,
                 keepalive: Some(25),
+                obfuscation: match self.tcp_port {
+                    Some(port) => Obfuscation::UdpOverTcp(SocketAddr::new(server.ip(), port)),
+                    None => Obfuscation::None,
+                },
             },
         }
     }
@@ -266,6 +291,18 @@ mod tests {
                 .parse()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn udp_over_tcp_goes_to_the_same_server() {
+        let e = &mullvad().udp_over_tcp(443).endpoints_from(list()).unwrap()[0];
+        assert_eq!(
+            e.wireguard.obfuscation,
+            Obfuscation::UdpOverTcp("45.142.26.2:443".parse().unwrap())
+        );
+        assert_eq!(e.wireguard.remote_label(), "45.142.26.2:443/tcp");
+        let multihop = mullvad().multihop().entry_country("se").udp_over_tcp(443);
+        assert!(multihop.endpoints_from(list()).is_err());
     }
 
     #[test]

@@ -44,11 +44,12 @@ pub mod setup;
 mod socks;
 pub mod strategy;
 mod tunnel;
+mod udp_over_tcp;
 pub mod vault;
 
 pub use bypass::{Bypass, set_mark as set_socket_mark};
 pub use client::{Client, ClientBuilder, Connector};
-pub use endpoint::{Endpoint, Key, WireGuard};
+pub use endpoint::{Endpoint, Key, Obfuscation, WireGuard};
 pub use error::{Error, Result};
 pub use provider::Provider;
 pub use socks::{SocksAuth, SocksServer};

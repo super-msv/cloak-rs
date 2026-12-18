@@ -21,8 +21,8 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::WireGuard;
 use crate::dns;
+use crate::{Obfuscation, WireGuard};
 
 /// A tunnel with no connections for this long shuts down; it is re-established
 /// on next use.
@@ -154,6 +154,16 @@ impl Tunnel {
         handshake_timeout: Duration,
         bypass: Option<&crate::Bypass>,
     ) -> Result<Tunnel, String> {
+        if let Obfuscation::UdpOverTcp(addr) = wg.obfuscation {
+            let (tx, rx) = crate::udp_over_tcp::connect(addr, handshake_timeout, bypass).await?;
+            let tcp = Channel {
+                tx,
+                rx,
+                wake: None,
+                _entry: None,
+            };
+            return Tunnel::launch(wg, Transport::Channel(tcp), handshake_timeout).await;
+        }
         let bind: IpAddr = match wg.server {
             SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
             SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
@@ -192,13 +202,19 @@ impl Tunnel {
             .map_err(|_| closed())?;
         entry.wake.notify_one();
         let (tx, rx) = result.await.map_err(|_| closed())??;
-        let relay = Relay {
+        let relay = Channel {
             tx,
             rx,
-            wake: entry.wake.clone(),
-            _entry: entry.clone(),
+            wake: Some(entry.wake.clone()),
+            _entry: Some(entry.clone()),
         };
-        Tunnel::launch(wg, Transport::Relay(relay), handshake_timeout).await
+        // Only the entry tunnel is on the network; this one's own
+        // obfuscation doesn't apply.
+        let wg = WireGuard {
+            obfuscation: Obfuscation::None,
+            ..wg.clone()
+        };
+        Tunnel::launch(&wg, Transport::Channel(relay), handshake_timeout).await
     }
 
     async fn launch(
@@ -215,11 +231,17 @@ impl Tunnel {
         // On any error, dropping `cmd` stops the task.
         match tokio::time::timeout(handshake_timeout, ready_rx).await {
             Ok(Ok(Ok(()))) => Ok(Tunnel { cmd, wake }),
-            Ok(Ok(Err(e))) => Err(format!("{}: {e}", wg.server)),
-            _ => Err(format!(
-                "no WireGuard handshake reply from {} (key not accepted, or UDP blocked)",
-                wg.server
-            )),
+            Ok(Ok(Err(e))) => Err(format!("{}: {e}", wg.remote_label())),
+            _ => Err(match wg.obfuscation {
+                Obfuscation::None => format!(
+                    "no WireGuard handshake reply from {} (key not accepted, or UDP blocked)",
+                    wg.server
+                ),
+                Obfuscation::UdpOverTcp(addr) => format!(
+                    "no WireGuard handshake reply over TCP from {addr} (key not accepted, \
+                     or the connection was cut)"
+                ),
+            }),
         }
     }
 
@@ -251,20 +273,22 @@ impl Tunnel {
 }
 
 /// Where a tunnel's WireGuard datagrams go: a UDP socket of this machine,
-/// or a UDP flow inside another tunnel.
+/// or channels to whatever carries them on (another tunnel, or a TCP
+/// connection).
 enum Transport {
     Udp(UdpSocket),
-    Relay(Relay),
+    Channel(Channel),
 }
 
-/// Our end of a UDP flow inside another (entry) tunnel.
-struct Relay {
+/// Our ends of a UDP flow inside another (entry) tunnel, or of a
+/// udp-over-tcp connection.
+struct Channel {
     tx: mpsc::Sender<Bytes>,
     rx: mpsc::Receiver<Bytes>,
     /// Wakes the entry tunnel to send what we queued.
-    wake: Arc<Notify>,
+    wake: Option<Arc<Notify>>,
     /// Keeps the entry tunnel up while this one uses it.
-    _entry: Tunnel,
+    _entry: Option<Tunnel>,
 }
 
 impl Transport {
@@ -273,10 +297,12 @@ impl Transport {
             Transport::Udp(udp) => {
                 let _ = udp.send(datagram).await;
             }
-            Transport::Relay(relay) => {
+            Transport::Channel(channel) => {
                 // A full queue drops the datagram, as a busy network would.
-                let _ = relay.tx.try_send(Bytes::copy_from_slice(datagram));
-                relay.wake.notify_one();
+                let _ = channel.tx.try_send(Bytes::copy_from_slice(datagram));
+                if let Some(wake) = &channel.wake {
+                    wake.notify_one();
+                }
             }
         }
     }
@@ -284,7 +310,7 @@ impl Transport {
     async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Transport::Udp(udp) => udp.recv(buf).await,
-            Transport::Relay(relay) => match relay.rx.recv().await {
+            Transport::Channel(channel) => match channel.rx.recv().await {
                 Some(data) => Ok(copy(&data, buf)),
                 None => Err(io::ErrorKind::NotConnected.into()),
             },
@@ -294,18 +320,18 @@ impl Transport {
     fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Transport::Udp(udp) => udp.try_recv(buf),
-            Transport::Relay(relay) => match relay.rx.try_recv() {
+            Transport::Channel(channel) => match channel.rx.try_recv() {
                 Ok(data) => Ok(copy(&data, buf)),
                 Err(_) => Err(io::ErrorKind::WouldBlock.into()),
             },
         }
     }
 
-    /// The entry tunnel this one ran over is gone.
+    /// The entry tunnel or TCP connection this one ran over is gone.
     fn is_closed(&self) -> bool {
         match self {
             Transport::Udp(_) => false,
-            Transport::Relay(relay) => relay.rx.is_closed() && relay.rx.is_empty(),
+            Transport::Channel(channel) => channel.rx.is_closed() && channel.rx.is_empty(),
         }
     }
 }

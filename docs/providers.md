@@ -131,6 +131,9 @@ Options:
 - `MULLVAD_COUNTRY=SE,CH` filters servers.
 - `MULLVAD_PORT` sets the UDP port: 51820 (the default), 53, 123, or most ports
   from 4000 to 60000 (`wireguard.port_ranges` in Mullvad's app API).
+- `CLOAK_OBFUSCATE=tcp` (`--obfuscate tcp`) carries WireGuard over TCP to
+  port 443 of the same servers, with Mullvad's udp-over-tcp; `port` uses UDP
+  port 53. See "Networks that block VPNs" in the README.
 - `MULLVAD_OWNED_ONLY=1` uses only servers Mullvad owns.
 - `MULLVAD_MULTIHOP=1` with `MULLVAD_ENTRY_COUNTRY=SE` enters at a server in
   SE and exits from one in another country (`MULLVAD_COUNTRY` filters the

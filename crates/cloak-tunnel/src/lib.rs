@@ -222,7 +222,7 @@ async fn connector(vpn: &VpnArgs) -> Result<Option<Connector>, String> {
                 e.provider,
                 e.country.as_deref().unwrap_or("-"),
                 e.name,
-                e.wireguard.server
+                e.wireguard.remote_label()
             );
         }
         return Ok(None);

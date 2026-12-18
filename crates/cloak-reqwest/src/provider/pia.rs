@@ -186,6 +186,7 @@ async fn add_key(
                 .collect(),
             mtu: 1420,
             keepalive: Some(25),
+            obfuscation: Default::default(),
         },
     })
 }

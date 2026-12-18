@@ -351,6 +351,7 @@ mod tests {
                     dns: vec![],
                     mtu: 1420,
                     keepalive: None,
+                    obfuscation: Default::default(),
                 },
             })
             .collect()
