@@ -22,6 +22,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const WIREGUARD_OVERHEAD: usize = 80;
 /// Entry servers tried before giving up on bringing an exit up.
 const ENTRY_ATTEMPTS: usize = 3;
+/// How the error starts when no entry server could be reached.
+const ENTRY_FAILED: &str = "entry ";
 /// Keepalive (seconds) for both tunnels of a multihop route, so the entry
 /// server's NAT keeps the inner tunnel's flow open.
 const MULTIHOP_KEEPALIVE: u16 = 25;
@@ -43,6 +45,9 @@ pub(crate) struct Pool {
     entries: Vec<Endpoint>,
     /// The entry tunnel in use, and its index in `entries`.
     entry: Mutex<Option<(usize, Tunnel)>>,
+    /// Until when each entry server is left out after failing (ms since
+    /// `started`).
+    entry_cooldown: Vec<AtomicU64>,
     /// Per endpoint: skip it until this many ms after `started`.
     cooldown: Vec<AtomicU64>,
     started: Instant,
@@ -61,11 +66,13 @@ impl Pool {
     ) -> Arc<Pool> {
         let tunnels = endpoints.iter().map(|_| Mutex::new(None)).collect();
         let cooldown = endpoints.iter().map(|_| AtomicU64::new(0)).collect();
+        let entry_cooldown = entries.iter().map(|_| AtomicU64::new(0)).collect();
         Arc::new(Pool {
             endpoints,
             tunnels,
             entries,
             entry: Mutex::new(None),
+            entry_cooldown,
             cooldown,
             started: Instant::now(),
             unresolvable: Default::default(),
@@ -136,6 +143,11 @@ impl Pool {
                             }
                         }
                     }
+                }
+                // No entry server works: every exit would fail the same
+                // way, and none of them is to blame.
+                Err(e) if e.starts_with(ENTRY_FAILED) => {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionRefused, e));
                 }
                 Err(e) => Err(ConnectError::Tunnel(e)),
             };
@@ -295,8 +307,13 @@ impl Pool {
         *slot = None;
         let start = rand::random_range(0..self.entries.len());
         let mut last_error = String::new();
-        for i in 0..self.entries.len().min(ENTRY_ATTEMPTS) {
-            let index = (start + i) % self.entries.len();
+        let now = self.now_ms();
+        // Those not cooling down first, then the rest.
+        let mut order: Vec<usize> = (0..self.entries.len())
+            .map(|i| (start + i) % self.entries.len())
+            .collect();
+        order.sort_by_key(|&i| self.entry_cooldown[i].load(Ordering::Relaxed) > now);
+        for &index in order.iter().take(ENTRY_ATTEMPTS) {
             let entry = &self.entries[index];
             tracing::debug!(entry = %entry.name, "starting entry tunnel");
             let mut wg = entry.wireguard.clone();
@@ -314,7 +331,9 @@ impl Pool {
                 }
                 Err(e) => {
                     tracing::warn!(entry = %entry.name, error = %e, "entry server failed");
-                    last_error = format!("entry {}: {e}", entry.name);
+                    let until = self.now_ms() + self.settings.cooldown.as_millis() as u64;
+                    self.entry_cooldown[index].store(until, Ordering::Relaxed);
+                    last_error = format!("{ENTRY_FAILED}{}: {e}", entry.name);
                 }
             }
         }
