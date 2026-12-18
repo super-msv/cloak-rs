@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>cloak: every site through a different VPN server</title>
-<meta name="description" content="cloak sends each new connection through a different VPN server: one request, one program, or your whole machine. Ad and tracker blocking, per-app rules, a live monitor, and end-to-end encrypted file transfer and chat. Open source, MIT.">
+<meta name="description" content="cloak sends each site you reach through a different VPN server: one request, one program, or your whole machine. Ad and tracker blocking, per-app rules, a live monitor, and end-to-end encrypted file transfer and chat. Open source, MIT.">
 <meta name="referrer" content="no-referrer">
 <meta property="og:title" content="cloak: every site, a different exit">
 <meta property="og:description" content="Rotating VPN tunnels for curl, any program, or your whole machine. Ad blocking, per-app rules, a live monitor. Open source.">
@@ -56,7 +56,7 @@
   <div class="wrap">
     <div class="eyebrow" data-reveal="blur"><b>NEW</b> cloak send &nbsp;//&nbsp; files and chat, end to end encrypted</div>
     <h1 data-decode><span class="neon-c">Every site</span> <span class="neon-m">a different exit.</span></h1>
-    <p class="lede" data-reveal="up" style="--d:.35s">cloak sends each new connection through a different VPN server, picked from every provider you use. One request, one program, or your whole machine. With ad blocking, per-app rules, and a live view of everything leaving your computer.</p>
+    <p class="lede" data-reveal="up" style="--d:.35s">cloak sends each site you reach through a different VPN server, picked from every provider you use. One request, one program, or your whole machine. With ad blocking, per-app rules, and a live view of everything leaving your computer.</p>
     <div class="cta" data-reveal="up" style="--d:.5s">
       <div class="install"><span class="p">$</span><code id="cmd">cargo install cloak-cli</code><button class="copy" data-copy="cargo install cloak-cli">Copy</button></div>
       <a class="btn btn-primary" href="#install">Download</a>
@@ -78,7 +78,7 @@
     <div>
       <span class="kicker">How it works</span>
       <h2 data-decode>One VPN server is a pattern. <em>Thousands aren't.</em></h2>
-      <p class="muted" style="margin-top:1.2rem;font-size:var(--t-md);line-height:1.5;--d:.1s" data-reveal="up">A normal VPN puts all of your traffic behind one address, so everything you do is still tied together. cloak loads every server your VPN subscriptions offer and gives each new connection its own, round robin, random, weighted, or sticky per site when a login needs it.</p>
+      <p class="muted" style="margin-top:1.2rem;font-size:var(--t-md);line-height:1.5;--d:.1s" data-reveal="up">A normal VPN puts all of your traffic behind one address, so everything you do is still tied together. cloak loads every server your VPN subscriptions offer and gives each site its own, so sites can't link your visits by address, and none sees you jump between countries mid-session. Or a new one for every connection: round robin, random or weighted.</p>
       <p class="muted" data-reveal="up">If a server stops answering, it's benched and the connection moves on. If none work, the connection fails. Nothing ever falls back to your real address.</p>
     </div>
     <div class="flow panel" data-flow aria-label="Requests going out through different servers">
