@@ -68,6 +68,14 @@ pub fn load_default() -> Vec<String> {
     let confine: Option<PathBuf> = None;
     for file in files {
         let result = load_file(&file, confine.as_deref());
+        // Gone since it was listed (a locked vault removes its files when
+        // opened with the duress passphrase): as if never there.
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
         if result.is_err() {
             *LOCKED.lock().unwrap() = true;
         }

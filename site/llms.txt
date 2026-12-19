@@ -1,33 +1,75 @@
 # cloak
 
-> cloak sends each site you reach through a different VPN server, picked from every provider you use, and keeps it while you use it: one request, one program, or your whole machine. It uses the WireGuard keys from VPN subscriptions you already have (IVPN, Proton VPN, Mullvad, NordVPN, Surfshark, Windscribe, AirVPN, OVPN, AzireVPN, Private Internet Access, or any WireGuard config). It also sends files and chat between two people, end to end encrypted. Open source, MIT, written in Rust, with Python bindings.
+> cloak is a set of privacy and security tools that share one private network: private browsing and requests, web fetch and search, end-to-end encrypted messages and files, a coding agent and tools for AI agents, a system-wide VPN with a kill switch, and encrypted storage for all of it. The network is built from the VPN subscriptions you already have (IVPN, Proton VPN, Mullvad, NordVPN, Surfshark, Windscribe, AirVPN, OVPN, AzireVPN, Private Internet Access, or any WireGuard config), giving each site a different VPN server, or Tor when you have none. Nothing goes out in the clear unless you ask. Open source, MIT, written in Rust, with Python bindings and a desktop app.
+
+The whole site and documentation as one text file: https://cloak-rs.com/llms-full.txt
+
+What you can do with it:
+
+- Browse and fetch: `cloak curl`, `cloak fetch` and `cloak search` (the web as clean text), `cloak run` (one program), `cloak socks` and `cloak tunnel` (proxies), Tor with bridges and onion services.
+- Talk and send: `cloak send`, `receive`, `chat`, `msg`, `share`, `seal`, `group`, `devices`, and the desktop app. Over your VPN, or Tor when there's none.
+- Run code and agents: `cloak code` (a coding agent in the terminal), `cloak mcp` (an MCP server for any agent), `cloak agent` (egress rules, an encrypted audit log, credentials, memory).
+- Protect the whole machine: `cloak up` (the system VPN and kill switch), `cloak app` (a route per program), `cloak doctor --leaks`, encrypted DNS for cloak's own lookups, ad and tracker blocking.
+- Keep things safe at rest: `cloak vault` (everything encrypted, `vault status`, a passphrase, a duress passphrase), `cloak wipe`, the desktop app's idle lock.
 
 Key facts:
 
-- cloak is not a VPN service. It loads every server your VPN subscriptions offer and gives each site its own (by default; it keeps it for 20 minutes of quiet), with a strategy you choose: round robin, sequential, random, weighted by provider, or your own; `--sticky 0` gives every connection a fresh pick.
-- Userspace WireGuard (boringtun and smoltcp). Names are resolved by the VPN's own DNS, inside the tunnel. If no tunnel works, the connection fails: nothing falls back to your real address.
-- `cloak curl` (crate cloak-curl): a curl-like tool, a new server per request. It looks like Chrome by default (TLS handshake, HTTP/2 settings and headers, through BoringSSL), so sites can't single it out as a script; `--impersonate firefox` or `none` changes that. The Python package does the same.
-- `cloak run`, `cloak socks`, `cloak connect` (crate cloak-tunnel): any program through the pool (Linux only for `run`), a local SOCKS5 proxy, and a `ProxyCommand` for SSH and git. No root needed.
-- `cloak up` (crate cloak-vpn): the whole system through the pool, on Linux, macOS and Windows, with rules per host, program and user, ad, tracker and malware blocking, a kill switch, and a live monitor (`cloak monitor`).
-- cloak-reqwest is the Rust library (a reqwest client whose connections go through the pool); cloak-requests is the Python package (`import cloak`, like requests). cloak-policy (rules and blocklists) and cloak-netstack (the userspace TCP/IP stack) are building blocks. cloak-cli puts every tool behind one `cloak` command.
+- cloak is not a VPN service. It loads every server your VPN subscriptions offer and gives each site (a registrable domain with its subdomains) its own, kept until the site has gone unused for 20 minutes (`--sticky SECONDS`). Different sites see different addresses; one site sees one address, as it would from anyone else. `--sticky 0` gives every connection a fresh pick, which stands out to sites. Strategies: round robin (default), sequential, random, weighted by provider, or your own. `--country` limits exit countries.
+- Userspace WireGuard (boringtun and smoltcp). Names are resolved by the VPN's own DNS, inside the tunnel. If no tunnel works, the connection fails: nothing falls back to your real address. A server that fails is benched for 5 minutes and the connection retried on another.
+- `cloak curl` (crate cloak-curl): a curl-like tool. It looks like Chrome by default (TLS handshake, HTTP/2 settings and headers, through BoringSSL); `--impersonate firefox` or `none` changes that. The Python package does the same. This is in the released binaries and Python wheels; `cargo install cloak-cli` leaves it out unless built with `-F impersonate` (needs CMake and Clang, and NASM on Windows). Programs run through `cloak run`, `cloak up` or the SOCKS proxy keep their own TLS fingerprint.
+- `cloak run`, `cloak socks`, `cloak connect` (crate cloak-tunnel): any program through the pool (Linux only for `run`, no root needed), a local SOCKS5 proxy, and a `ProxyCommand` for SSH and git.
+- `cloak up` (crate cloak-vpn): the whole system through the pool, on Linux, macOS and Windows (newer on macOS and Windows), with rules per host, program, user, systemd unit, address and port; ad, tracker and malware blocking; a kill switch; and a live monitor (`cloak monitor`). `cloak service install` starts it at boot, with a boot block that holds the kill switch from before the network comes up until the VPN is up, and through crashes and restarts. While it blocks, every `cloak` command says so first, with the way out (`sudo cloak up` to start the VPN, `sudo cloak down` to lift the kill switch; `cloak help kill-switch` prints every step offline, also in /etc/cloak/KILL-SWITCH-HELP.txt). Uninstalling the service or the desktop app lifts it.
+- Multihop across providers: `--entry PROVIDER[:COUNTRY]` (e.g. `--entry ivpn:ch`) runs the tunnel to the exit provider inside a tunnel to the entry provider. The entry sees your address but not the sites; the exit sees the sites but not your address. Both together, or someone watching both servers, could match them up by timing.
+- Tor: `--tor` sends connections over Tor through Arti (the Tor Project's Rust client), and `--tor-over-vpn` reaches Tor through your VPN. Each site gets its own circuits; names are looked up by the exit relay. For `cloak curl`, `fetch`, `search`, `run`, `socks`, `connect`, `cloak code` and messaging; not for `cloak up` or the desktop app's VPN. Onion services work over Tor (a `.onion` name is never looked up otherwise). Where Tor is blocked, bridges (`--tor-bridge`, `CLOAK_TOR_BRIDGES`); obfs4, webtunnel and snowflake bridges need lyrebird or snowflake-client (`--tor-transport`, the `tor-pt` feature).
+- Networks that block VPNs: `--obfuscate port` (WireGuard on UDP 443 for IVPN and Windscribe, 53 for Mullvad) and `--obfuscate tcp` (Mullvad's udp-over-tcp on TCP 443). It changes only what your network sees, not what the VPN provider or sites see, and it isn't TLS.
+- `cloak doctor` checks the setup: the address sites see, DNS, IPv6, the system VPN and kill switch, encrypted settings, and versions. It reveals your real address only with `--compare-direct`. `cloak doctor --leaks` is a leak test that asks no outside site: exits through the VPN only, DNS resolvers and open DNS sockets, IPv6, WebRTC, the firewall, and on Linux the kill switch itself, tested in a throwaway network namespace; `--offline` sends nothing at all, `--json` for scripts. The desktop app has the same checks (Check for leaks).
+- Before any tunnel exists, the few names cloak needs are looked up over DNS over HTTPS (Quad9, then Mullvad, then Cloudflare), not the system's resolver. `--quantum-resistant` (Mullvad) mixes a post-quantum preshared key into the WireGuard tunnel.
+- `cloak app NAME --profile P | --vpn | --direct | --block`: a route per program under `cloak up`, matched by path, contents, Flatpak, snap, macOS bundle id or Windows executable. A blocked app stays blocked when renamed or copied; a direct one must be the very program you chose.
+- Encrypted settings: everything cloak keeps (VPN credentials and WireGuard configs; messaging identity, contacts and groups; the desktop app's history; cloak code's keys, sessions and checkpoints; agents' credentials, memory and audit log; settings files) is encrypted at rest (XChaCha20-Poly1305) with one master key kept in the system keychain (Secret Service, macOS Keychain, Windows Credential Manager), or a file only you can read where there is none. Each purpose (VPN, messaging, history, code, agents, settings) gets its own key derived from it (HKDF-SHA256), and each file is bound to its name. `cloak vault status` lists what's left unencrypted and why; `cloak vault lock` puts the key under a passphrase (scrypt); `cloak vault duress` sets a second passphrase that destroys everything when typed instead; `cloak wipe --now` destroys it all. cloak before 0.8 can't read the new format. No cloak program writes crash dumps.
+- Agent tools (crates cloak-web and cloak-agents): `cloak fetch URL` returns a page as Markdown, text or cleaned HTML, in windows; `cloak search QUERY` asks several engines without API keys and merges the results, returning without waiting for slow engines. Each site and each engine gets its own exit. Local and private addresses are refused unless allowed. `cloak mcp` is an MCP server (stdio, or HTTP on 127.0.0.1 with a token) with web, seal and memory tools on by default and send, open and secrets off; `cloak agent` sets per-agent egress profiles (allowed and denied hosts, routes, budgets), keeps an encrypted hash-chained audit log, holds credentials the agent uses by name without seeing them, and asks before anything could carry data out once a session has read the web.
+- cloak code (crate cloak-code): a coding agent in the terminal. Local models (Ollama, llama.cpp, LM Studio, vLLM) are reached directly on this machine; cloud models (Anthropic, OpenAI, Gemini, OpenRouter, Bedrock, any OpenAI-compatible API) and the installed claude, codex and gemini CLIs only through your VPN or Tor. Commands run sandboxed (Linux namespaces, Landlock and seccomp; macOS sandbox-exec) with their network held to cloak's proxy; in the full Linux sandbox they see a neutral identity and no hardware serials or devices unless you allow them. Saved secrets are used by name and redacted from output; `/privacy` swaps personal data for placeholders before a cloud model sees it; `/audit sent` shows what each request carried; `/export` seals a conversation with age. Background agents (`/agents`, ctrl+b), autocompact, sessions saved after every step, plugins pinned to a commit and a hash of their files, checkpoints and rewind, MCP, hooks, scheduled runs, the Agent Client Protocol for editors, and `-p` for scripts.
+- cloak-reqwest is the Rust library (a reqwest client whose connections go through the pool; features `tor` and `impersonate`); cloak-requests is the Python package (`import cloak`, like requests). cloak-web, cloak-agents and cloak-code are the web tools, the agent tools and the coding agent. cloak-policy (rules and blocklists) and cloak-netstack (the userspace TCP/IP stack) are building blocks. cloak-cli puts every tool behind one `cloak` command.
+
+What cloak doesn't do:
+
+- A VPN hides your address, not your identity: cookies, logins, browser fingerprints and habits still identify you.
+- With one hop, your VPN provider sees your address and every site you visit.
+- TCP only: UDP other than DNS (QUIC, WebRTC, games, calls) isn't carried; `ping` doesn't work. Under `cloak up`, `udp = "direct"` lets UDP out around the VPN.
+- IPv6-only sites don't work through providers that hand out IPv4 only.
 
 End-to-end encrypted files and chat (crate cloak-send):
 
-- `cloak send FILE` prints a short code like `7-otter-tulip`; the other side runs `cloak receive CODE`. Files, folders, or stdin (`-`); the receiver is asked first and the checksum is verified.
-- `cloak chat` prints a code; the other side runs `cloak chat CODE`. Live, nothing stored.
-- Contacts: pair once with `cloak pair` (both see the same safety number to compare once), then `cloak send FILE --to sam`, `cloak receive --from alex`, a desktop app (desktop/, Tauri: conversations, groups, pictures and videos in place, reactions, drag and drop), `cloak group new team sam jo` then `cloak msg @team TEXT`, `cloak send FILE --to @team`, `cloak chat @team` (group messages and files, end to end encrypted and signed per member; removing a member rekeys; members someone else added show as "NAME (via WHO)" until you pair with them), `cloak devices link` (the same identity and contacts on another device; mailbox items then reach every linked device), interrupted file transfers continue where they stopped when sent and received again, `cloak seal FILE --to NAME` / `--passphrase` and `cloak open FILE.age` (standard age files, to send any way; contacts' keys work as age keys), `cloak share PORT` (share a local port, like a dev server or SSH, with a code or `--to NAME`; they open it with `cloak receive` and get it on their own localhost; only that port is reachable), `cloak receive --watch` (shows messages and files as they arrive; `--notify` adds desktop notifications naming the sender, not the content), `cloak chat sam` (works offline too: what you type is left in their mailbox, and the chat goes live when they join), `cloak contacts`.
-- Offline delivery: if a contact isn't online, `cloak send FILE --to sam` and `cloak message sam "text"` (alias `msg`) leave it in their mailbox on the relay (up to 32 MB per item, kept 7 days; best effort: when a mailbox or the relay runs out of room, the oldest items are dropped first); they collect it with `cloak receive`. `--wait` waits for them instead. Mailbox items, unlike live transfers, have no forward secrecy.
-- SPAKE2 turns the code into a key; Noise handshakes (NNpsk0 for codes, KK for contacts, one-way K for mailbox items) with ChaCha20-Poly1305, via the snow and spake2 crates. The relay only sees ciphertext, and is reached through cloak's VPN when one is set up.
-- Hosted relay at relay.cloak-rs.com, free to use; run your own with `cloak relay` and use it with `--relay ws://host:port` or `CLOAK_RELAY`.
+- `cloak send FILE` prints a short code like `7-otter-tulip`; the other side runs `cloak receive CODE`. Files, folders, or stdin (`-`); the receiver is asked first and the checksum is verified. Interrupted transfers continue where they stopped when sent and received again.
+- `cloak chat` prints a code; the other side runs `cloak chat CODE`.
+- Contacts: pair once with `cloak pair` (both see the same safety number, eight groups of five digits, to compare once), then `cloak send FILE --to sam`, `cloak receive --from alex`, `cloak chat sam` (works offline too: what you type is left in their mailbox, and the chat goes live when they join), `cloak contacts`.
+- Groups: `cloak group new team sam jo`, then `cloak msg @team TEXT`, `cloak send FILE --to @team`, `cloak chat @team`. Each member signs what they send; each message has its own key from a ratchet, deleted once read; removing a member gives the group new keys. Members someone else added show as "NAME (via WHO)" until you pair with them.
+- `cloak devices link`: the same identity and contacts on another device; mailbox items reach every linked device.
+- `cloak contacts timer sam 1d` (or `cloak group timer team 1d`): disappearing messages, for both sides; deleted from the desktop app's history when due. Not a defence against screenshots or copies.
+- `cloak backup FILE` / `cloak restore FILE`: identity, contacts and groups in one passphrase-encrypted file.
+- `cloak seal FILE --to NAME` / `--passphrase` and `cloak open FILE.age`: standard age files, to send any way; contacts' keys work as age keys. Post-quantum (ML-KEM-768 with X25519) once every recipient's post-quantum key is known.
+- `cloak share PORT`: share a local port (a dev server, SSH) with a code or `--to NAME`; they get it on their own localhost; only that port is reachable.
+- `cloak receive --watch`: shows messages and files as they arrive; `--notify` adds desktop notifications naming the sender, not the content.
+- Offline delivery: if a contact isn't online, `cloak send FILE --to sam` and `cloak message sam "text"` (alias `msg`) leave it in their mailbox on the relay (up to 32 MB per item, kept 7 days; best effort: when a mailbox or the relay runs out of room, the oldest items are dropped first). `--wait` waits for them instead.
+- Forward secrecy for mailbox items: each goes to a one-time prekey the recipient's device left (every linked device leaves its own), with ML-KEM-768 mixed in, and the prekey is deleted once the item is read. Without prekeys (the recipient hasn't checked for mail in over a week), items go to the long-term key alone, with no forward secrecy and not post-quantum; the desktop app and libraries mark those.
+- Less metadata: mailbox names come from the two contacts' shared secret and change daily; live chat channels too; mail is checked at random times and in random order; live frames are padded to one of eight sizes and items to Padmé sizes; `--pad` pads a whole file; `cloak chat --cover` sends cover traffic so typing doesn't show. Items are numbered per device, so missing ones are noticed. Photos, PDFs and office files have their metadata (GPS position, camera, author) stripped from a copy before sending (`--keep-metadata` to send them as they are). `cloak identity rotate` gives you a new identity key that contacts accept without pairing again.
+- SPAKE2 turns the code into a key; Noise handshakes (NNpsk0 for codes, KK for contacts, one-way Kpsk0 or K for mailbox items) with ChaCha20-Poly1305 and ML-KEM-768 mixed in, via the snow, spake2 and ml-kem crates. The relay only sees ciphertext. It is reached through cloak's VPN when one is set up, and over Tor when none is (each mailbox on its own circuits); it sees your address only if you ask with `--direct` or `CLOAK_SEND_DIRECT=1` (`direct=True` in Python). If Tor can't connect, the command fails and names that option; it never quietly goes direct.
+- Hosted relay at relay.cloak-rs.com, free to use. It keeps nothing about who connects, not even a hash of the address: it resists floods with a proof of work under load and limits per mailbox and per channel, not per caller. Run your own with `cloak relay` and use it with `--relay ws://host:port` or `CLOAK_RELAY`.
+
+Desktop app (desktop/, Tauri): the same identity, contacts and groups as the `cloak` command. Conversations, groups, threads, pictures and videos in place, reactions, search, disappearing messages, drag and drop, codes, sharing a port, sealing files, linking devices, backup and restore, twelve themes, notifications that name the sender, not the content. It also runs the system-wide VPN: provider setup, countries, blocklists, rules, kill switch, IPv6 and UDP settings, multihop (`--entry`) and obfuscation, Check for leaks, a live monitor, and messaging settings: "Connect to the relay directly when no VPN is set up" (off by default, so it uses Tor) and "Never connect without your VPN". While the kill switch blocks the internet, a banner offers "Start the VPN" and "Turn the kill switch off". Message history is kept on the device, encrypted with a key in the system keychain. With a passphrase it locks itself when idle or when the computer sleeps, forgetting the key, and hides its window from screen capture on Windows and macOS. Installers for Linux (.deb, AppImage), macOS (.dmg) and Windows, unsigned for now.
 
 ## Install
 
 ```sh
-cargo install cloak-cli      # the cloak command (Rust 1.98 or newer, CMake and Clang)
-pip install cloak-requests   # Python; pre-built wheels, no Rust needed
+cargo install cloak-cli      # the cloak command; needs only Rust 1.92 or newer
+cargo install cloak-cli -F impersonate   # with the browser look; needs Rust 1.98, CMake and Clang (NASM on Windows)
+pip install cloak-requests   # Python; pre-built wheels with the browser look, no Rust needed
 ```
 
-Ready-to-run binaries for Windows, macOS and Linux are on the GitHub releases page. Then run `cloak setup` to add your VPN's WireGuard file.
+Ready-to-run binaries (with the browser look and Tor) and desktop installers for Windows, macOS and Linux are on the GitHub releases page, in a stable and a nightly channel. Then run `cloak setup` to add your VPN's WireGuard file.
+
+Checking a download: every release file has a signed build provenance attestation (`gh attestation verify FILE --repo super-msv/cloak-rs`); `SHA256SUMS` lists every file's checksum and is signed with Sigstore (`SHA256SUMS.sigstore.json`, verify with `cosign verify-blob`). Release builds aim to be reproducible.
+
+Warrant canary: https://cloak-rs.com/canary.txt, signed each month with OpenPGP key 3996EED660E2695DB052258D6A6E2EF9D8801F24 (https://cloak-rs.com/pubkey.txt). Verify with `gpg --import pubkey.txt && gpg --verify canary.txt` and compare the fingerprint; a late, missing or badly signed statement means something may be wrong.
 
 ## Examples
 
@@ -36,6 +78,12 @@ Command line:
 ```sh
 cloak curl -s https://ifconfig.co/country
 cloak run --country ch -- git push
+cloak curl --entry ivpn:ch https://api.ipify.org   # multihop: enter via IVPN, exit at another provider
+cloak run --tor -- git fetch
+cloak doctor --leaks
+cloak fetch https://example.com/article
+cloak search rust async runtimes
+cloak code                     # a coding agent in this folder
 sudo cloak up
 cloak send report.pdf          # prints a code for: cloak receive CODE
 ```
@@ -65,21 +113,44 @@ s.get("https://ifconfig.co/json").json()
 
 cloak.send("report.pdf", on_code=print)            # sender
 data = cloak.receive("7-otter-tulip", as_bytes=True)   # receiver
+page = cloak.fetch("https://example.com/")          # Markdown
 ```
 
 ## Documentation
 
 - [Repository](https://github.com/super-msv/cloak-rs): source code, issues and releases
 - [README](https://github.com/super-msv/cloak-rs#readme): full documentation for every tool and library
+- [Documentation index](https://github.com/super-msv/cloak-rs/blob/main/docs/README.md): every guide, by what you want to do
+- [Changelog](https://github.com/super-msv/cloak-rs/blob/main/CHANGELOG.md): what changed in each release, and upgrade notes
+- [Providers](https://github.com/super-msv/cloak-rs/blob/main/docs/providers.md): how to set up each VPN provider
+- [cloak code](https://github.com/super-msv/cloak-rs/blob/main/docs/code.md): the coding agent, every setting
+- [Agent tools](https://github.com/super-msv/cloak-rs/blob/main/docs/agent-tools.md) and [agents](https://github.com/super-msv/cloak-rs/blob/main/docs/agents.md): fetch, search, the MCP server, egress and audit
+- [Security](https://github.com/super-msv/cloak-rs/blob/main/docs/security.md): the threat model and every construction
 - [cloak-send design](https://github.com/super-msv/cloak-rs/blob/main/docs/design/cloak-send.md): how the end-to-end encrypted transfers work
-- [Releases](https://github.com/super-msv/cloak-rs/releases): binaries for Windows, macOS and Linux
+- [Releases](https://github.com/super-msv/cloak-rs/releases): binaries and desktop installers for Windows, macOS and Linux
 - [Website](https://cloak-rs.com/): overview
+- [llms-full.txt](https://cloak-rs.com/llms-full.txt): the whole site, the README and every guide in one text file
+
+## Website pages
+
+- [The private network](https://cloak-rs.com/network.html): per-site exits, `cloak curl`, `fetch`, `run`, `socks`, `connect`, multihop, Tor, bridges and onion services, obfuscation, the browser look, post-quantum tunnels, providers, `cloak doctor`
+- [The system VPN and kill switch](https://cloak-rs.com/system-vpn.html): `cloak up`, rules, per-app routes, blocking, the monitor, the kill switch from boot, `cloak doctor --leaks`, [internet blocked? get back online](https://cloak-rs.com/system-vpn.html#stuck), every way to go direct on purpose
+- [Messages and files](https://cloak-rs.com/messaging.html): codes, contacts, offline mailboxes, groups, share, seal, devices, Tor by default, forward secrecy, metadata stripping, padding and cover traffic, the relay
+- [The desktop app](https://cloak-rs.com/desktop.html): messages, the system VPN, the kill switch banner, settings, locking
+- [Rust and Python](https://cloak-rs.com/libraries.html): cloak-reqwest, cloak-requests, cloak-send, every crate and feature
+- [Security and threat model](https://cloak-rs.com/security.html): the one rule and its exception, who sees what, cloak code and agents, the vault, releases, the warrant canary, cryptography
+- [Install](https://cloak-rs.com/install.html): downloads, Cargo, the system VPN, Python, checking a download (attestations and cosign), reproducible builds, uninstalling
+- [Agent tools](https://cloak-rs.com/agents.html): `cloak fetch`, `cloak search`, `cloak mcp`, `cloak agent`
+- [cloak code](https://cloak-rs.com/code.html): the coding agent, models, routes, the sandbox, privacy, permissions
 
 ## Crates
 
-- [cloak-cli on crates.io](https://crates.io/crates/cloak-cli): the `cloak` command, every tool behind one command ([docs](https://docs.rs/cloak-cli))
+- [cloak-cli on crates.io](https://crates.io/crates/cloak-cli): the `cloak` command, every tool behind one command
 - [cloak-reqwest on crates.io](https://crates.io/crates/cloak-reqwest): Rust library, a reqwest client through the VPN pool ([docs](https://docs.rs/cloak-reqwest))
 - [cloak-send on crates.io](https://crates.io/crates/cloak-send): end-to-end encrypted transfers, chat, contacts and the relay ([docs](https://docs.rs/cloak-send))
+- [cloak-web on crates.io](https://crates.io/crates/cloak-web): private web fetch and search, cleaned for language models ([docs](https://docs.rs/cloak-web))
+- [cloak-agents on crates.io](https://crates.io/crates/cloak-agents): agent tools, egress policy, audit log, credentials, memory, MCP server ([docs](https://docs.rs/cloak-agents))
+- [cloak-code on crates.io](https://crates.io/crates/cloak-code): the coding agent ([docs](https://docs.rs/cloak-code))
 - [cloak-curl on crates.io](https://crates.io/crates/cloak-curl): a curl-like command line tool ([docs](https://docs.rs/cloak-curl))
 - [cloak-tunnel on crates.io](https://crates.io/crates/cloak-tunnel): any program through the pool, or a SOCKS5 proxy ([docs](https://docs.rs/cloak-tunnel))
 - [cloak-vpn on crates.io](https://crates.io/crates/cloak-vpn): the whole system through the pool, with rules, blocking and a monitor ([docs](https://docs.rs/cloak-vpn))
@@ -88,4 +159,4 @@ data = cloak.receive("7-otter-tulip", as_bytes=True)   # receiver
 
 ## Python
 
-- [cloak-requests on PyPI](https://pypi.org/project/cloak-requests/): `import cloak`, like requests, plus `cloak.send`, `cloak.receive`, `cloak.Chat` and `cloak.pair`
+- [cloak-requests on PyPI](https://pypi.org/project/cloak-requests/): `import cloak`, like requests, plus `cloak.send`, `cloak.receive`, `cloak.Chat`, `cloak.pair`, `cloak.message` and `cloak.inbox`; `cloak.fetch`, `cloak.search`, `cloak.Web`, and `cloak.agents` for your own agent

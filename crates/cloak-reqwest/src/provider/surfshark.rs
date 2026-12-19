@@ -3,9 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::Deserialize;
 
-use super::{
-    BoxFuture, Provider, country_matches, get_json, iso_country, parse_addresses, resolve_hosts,
-};
+use super::{BoxFuture, Fetch, Provider, country_matches, iso_country, parse_addresses};
 use crate::{Endpoint, Key, Result, WireGuard};
 
 /// Surfshark's public list of regular servers (the "generic" cluster type; the
@@ -25,6 +23,16 @@ const DNS: &str = "162.252.172.57";
 ///
 /// The server list is fetched from Surfshark's public API, which names servers
 /// by hostname; they are resolved when the provider loads.
+///
+/// # Examples
+///
+/// ```
+/// # fn run() -> cloak_reqwest::Result<()> {
+/// use cloak_reqwest::provider::Surfshark;
+///
+/// let surfshark = Surfshark::new("yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=")?.country("CH");
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Surfshark {
     private_key: Key,
@@ -91,6 +99,7 @@ impl Surfshark {
                     mtu: 1420,
                     keepalive: Some(25),
                     obfuscation: Default::default(),
+                    quantum: Default::default(),
                 },
             });
         }
@@ -99,10 +108,16 @@ impl Surfshark {
 }
 
 impl Provider for Surfshark {
-    fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+    fn name(&self) -> Option<&str> {
+        Some("surfshark")
+    }
+
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
         Box::pin(async move {
-            let list = self.select(get_json(http, SERVERS_URL).await?);
-            let ips = resolve_hosts(list.iter().map(|s| s.connection_name.clone())).await;
+            let list = self.select(fetch.json("surfshark", SERVERS_URL).await?);
+            let ips = fetch
+                .resolve_hosts(list.iter().map(|s| s.connection_name.clone()))
+                .await;
             Ok(self.endpoints_from(list, &ips))
         })
     }
@@ -166,7 +181,7 @@ mod tests {
     async fn fetches_live_server_list() {
         let endpoints = Surfshark::new(KEY)
             .unwrap()
-            .endpoints(&reqwest::Client::new())
+            .endpoints(&Fetch::direct(None).unwrap())
             .await
             .unwrap();
         assert!(endpoints.len() > 50, "{}", endpoints.len());

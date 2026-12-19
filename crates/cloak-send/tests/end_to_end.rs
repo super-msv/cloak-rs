@@ -145,12 +145,60 @@ async fn the_wrong_code() {
     while wrong == code {
         wrong = Code::random(code.channel);
     }
-    let joined = link.join(&wrong).await;
+    // Each wrong try is dropped, and the next one may try: after the
+    // last, the code is spent.
+    for _ in 0..cloak_send::guard::JOINS {
+        let joined = link
+            .join(&wrong)
+            .await
+            .err()
+            .expect("joining with the wrong code works");
+        assert!(joined.contains("don't match"), "{joined}");
+    }
     let sent = sender.await.unwrap();
-    let joined = joined.err().expect("joining with the wrong code works");
-    assert!(joined.contains("don't match"), "{joined}");
     let sent = sent.expect_err("sending to the wrong code works");
     assert!(sent.contains("don't match"), "{sent}");
+}
+
+/// Someone joining first with the wrong code (a typo, or a stranger
+/// trying codes) doesn't burn it: the right receiver still gets through.
+#[tokio::test]
+async fn a_wrong_try_doesnt_burn_the_code() {
+    let (link, _) = relay().await;
+    let dir = temp("burn");
+    let (code, waiting) = link.open().await.unwrap();
+    let sender = tokio::spawn(async move {
+        let mut session = waiting.establish().await?;
+        let source = Source::Bytes {
+            name: "a.txt".into(),
+            data: b"still here".to_vec().into(),
+        };
+        transfer::send(&mut session, &source, &mut |_, _| {}).await
+    });
+    let mut wrong = Code::random(code.channel);
+    while wrong == code {
+        wrong = Code::random(code.channel);
+    }
+    let e = link.join(&wrong).await.err().unwrap();
+    assert!(e.contains("don't match"), "{e}");
+    // A stranger who joins and leaves at once doesn't burn it either.
+    let url = RelayUrl::parse(&format!("ws://{}:{}", link.relay.host, link.relay.port)).unwrap();
+    let ws = cloak_send::net::connect(
+        &url,
+        &Route::Direct,
+        code.channel,
+        cloak_send::relay::Role::Receive,
+    )
+    .await
+    .unwrap();
+    drop(ws);
+    let (mut session, offer) = link.join(&code).await.unwrap();
+    let target = Target::for_offer(&offer, Some(&dir.join("a.txt"))).unwrap();
+    transfer::receive(&mut session, &offer, &target, &mut |_, _| {})
+        .await
+        .unwrap();
+    sender.await.unwrap().unwrap();
+    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"still here");
 }
 
 #[tokio::test]
@@ -218,10 +266,129 @@ async fn a_chat() {
     let heard = host.await.unwrap();
     assert_eq!(
         heard,
-        vec![Event::Message("hi back \u{FFFD}[31m".into()), Event::Left]
+        // The escape sequence is gone, payload and all.
+        vec![Event::Message("hi back ".into()), Event::Left]
     );
     drop(host_tx);
     assert!(!tap.lock().unwrap().windows(6).any(|w| w == b"SECRET"));
+}
+
+/// What the relay passes on, by size only.
+async fn measured() -> (Link, cloak_send::relay::Sizes) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sizes = cloak_send::relay::Sizes::default();
+    tokio::spawn(cloak_send::relay::serve_measured(listener, sizes.clone()));
+    let url = RelayUrl::parse(&format!("ws://{addr}")).unwrap();
+    (Link::new(url, Route::Direct), sizes)
+}
+
+/// The messages that set up a session have fixed sizes of their own: the
+/// key exchange (one each way), Noise's two, and the post-quantum
+/// step's three.
+const SETUP: usize = 7;
+
+/// The sizes after the session's setup; panics if one isn't a wire
+/// bucket.
+fn after_setup(sizes: &cloak_send::relay::Sizes) -> Vec<usize> {
+    let sizes = sizes.lock().unwrap().clone();
+    let odd: Vec<usize> = sizes
+        .iter()
+        .copied()
+        .filter(|&n| !cloak_send::pad::is_wire_bucket(n))
+        .collect();
+    assert_eq!(odd.len(), SETUP, "sizes that aren't buckets: {odd:?}");
+    sizes
+        .into_iter()
+        .filter(|&n| cloak_send::pad::is_wire_bucket(n))
+        .collect()
+}
+
+/// A chat with cover traffic on both sides: the relay sees only bucket
+/// sizes, as many dummy messages as real ones look alike, and only the
+/// real ones come out the other end.
+#[tokio::test]
+async fn a_chat_with_cover_traffic() {
+    use std::time::Duration;
+    let (link, sizes) = measured().await;
+    let every = Some(Duration::from_millis(20));
+    let (code, waiting) = link.open().await.unwrap();
+    let (host_tx, host_lines) = tokio::sync::mpsc::channel(4);
+    let host = tokio::spawn(async move {
+        let mut session = waiting.establish().await.unwrap();
+        cloak_send::offer_chat(&mut session).await.unwrap();
+        let mut heard = Vec::new();
+        chat::run_with(session, host_lines, every, |e| heard.push(e))
+            .await
+            .unwrap();
+        heard
+    });
+    let (mut session, _) = link.join(&code).await.unwrap();
+    cloak_send::accept_chat(&mut session).await.unwrap();
+    let (guest_tx, guest_lines) = tokio::sync::mpsc::channel(4);
+    let (heard_tx, mut heard_rx) = tokio::sync::mpsc::unbounded_channel();
+    let guest = tokio::spawn(chat::run_with(session, guest_lines, every, move |e| {
+        let _ = heard_tx.send(e);
+    }));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    host_tx.send("first".into()).await.unwrap();
+    assert_eq!(
+        heard_rx.recv().await.unwrap(),
+        Event::Message("first".into())
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    host_tx.send("second".into()).await.unwrap();
+    assert_eq!(
+        heard_rx.recv().await.unwrap(),
+        Event::Message("second".into())
+    );
+    drop(guest_tx);
+    guest.await.unwrap().unwrap();
+    assert_eq!(host.await.unwrap(), vec![Event::Left]);
+    let after = after_setup(&sizes);
+    // The offer and its answer, then many frames: all of 256 bytes.
+    let small = after.iter().filter(|&&n| n == 256).count();
+    assert!(small > 10, "{after:?}");
+    assert!(after.iter().all(|&n| n == 256), "{after:?}");
+}
+
+/// With `--pad`, two files of different sizes in one Padmé bucket look
+/// the same on the wire, frame for frame; each arrives whole.
+#[tokio::test]
+async fn padded_totals_look_alike() {
+    let dir = temp("padded");
+    let mut seen = Vec::new();
+    for len in [100_000usize, 100_300] {
+        let (link, sizes) = measured().await;
+        let content: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("in.bin"), &content).unwrap();
+        let (code, waiting) = link.open().await.unwrap();
+        let source = Source::File(dir.join("in.bin"));
+        let sender = tokio::spawn(async move {
+            let mut session = waiting.establish().await?;
+            session.pad_total(true);
+            assert!(session.pads_total());
+            transfer::send(&mut session, &source, &mut |_, _| {}).await
+        });
+        let (mut session, offer) = link.join(&code).await.unwrap();
+        let out = dir.join(format!("out-{len}.bin"));
+        let target = Target::for_offer(&offer, Some(&out)).unwrap();
+        transfer::receive(&mut session, &offer, &target, &mut |_, _| {})
+            .await
+            .unwrap();
+        sender.await.unwrap().unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), content);
+        // The offer's frame says the name (the same) and the size, padded.
+        seen.push(after_setup(&sizes));
+    }
+    assert_eq!(seen[0], seen[1]);
+    // Padded to 100,352 bytes: one full frame, and the 34,836 left over in
+    // the next, which is over 32 KiB so the largest size too.
+    let full = seen[0]
+        .iter()
+        .filter(|&&n| n == cloak_send::pad::WIRE_MAX)
+        .count();
+    assert_eq!(full, 2);
 }
 
 mod contacts {
@@ -324,10 +491,10 @@ mod contacts {
         // secret), and waits there pretending to be sam with her own key.
         let mallory = Identity::generate();
         let channel = cloak_send::contacts::channel(&alex, sam.public());
-        let mut ws = cloak_send::net::connect(
+        let mut ws = cloak_send::net::connect_named(
             &link.relay,
             &link.route,
-            channel,
+            &channel,
             cloak_send::relay::Role::Send,
         )
         .await
@@ -441,12 +608,20 @@ mod mailbox {
         use std::time::Duration;
         let (link, _) = relay().await;
         let (alex, sam_contact, sam, alex_contact) = two();
+        // A notification waits a random while before it's acted on: here
+        // at most 2 seconds, at least one.
+        mailbox::set_fetch_delay(Duration::from_secs(2));
         let started = std::time::Instant::now();
         let mut watcher = mailbox::Watcher::open(&link, &sam, &alex_contact)
             .await
             .unwrap();
-        let wait =
-            tokio::spawn(async move { assert!(watcher.changed(Duration::from_secs(60)).await) });
+        let wait = tokio::spawn(async move {
+            assert!(
+                watcher
+                    .changed(Duration::from_secs(60), mailbox::Pace::Background)
+                    .await
+            )
+        });
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!wait.is_finished(), "nothing has arrived yet");
         mailbox::leave(
@@ -458,11 +633,49 @@ mod mailbox {
         )
         .await
         .unwrap();
+        let left = std::time::Instant::now();
         tokio::time::timeout(Duration::from_secs(5), wait)
             .await
             .expect("told at once")
             .unwrap();
+        assert!(left.elapsed() >= Duration::from_millis(900));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// News isn't lost when a wait is given up while its fetch delay runs
+    /// (a chat screen waits on other things too).
+    #[tokio::test]
+    async fn news_survives_a_dropped_wait() {
+        use std::time::Duration;
+        let (link, _) = relay().await;
+        let (alex, sam_contact, sam, alex_contact) = two();
+        mailbox::set_fetch_delay(Duration::from_secs(2));
+        let mut watcher = mailbox::Watcher::open(&link, &sam, &alex_contact)
+            .await
+            .unwrap();
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("hi"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        // Long enough to hear the news, too short for its delay.
+        let first = tokio::time::timeout(
+            Duration::from_millis(500),
+            watcher.changed(Duration::from_secs(60), mailbox::Pace::Background),
+        )
+        .await;
+        assert!(first.is_err(), "the delay is at least a second");
+        let again = tokio::time::timeout(
+            Duration::from_secs(5),
+            watcher.changed(Duration::from_secs(60), mailbox::Pace::Background),
+        )
+        .await
+        .expect("the news was kept");
+        assert!(again);
     }
 
     #[tokio::test]
@@ -870,7 +1083,7 @@ mod mailbox {
         contacts.add(alex_contact.clone());
         contacts.save().unwrap();
         let mut file = Vec::new();
-        cloak_send::backup::write(&ds, "a long passphrase", &mut file).unwrap();
+        cloak_send::backup::write(&ds, "correct horse battery staple", &mut file).unwrap();
         mailbox::leave(
             &link,
             &alex,
@@ -881,9 +1094,13 @@ mod mailbox {
         .await
         .unwrap();
         let elsewhere = dir("backup-restored");
-        let got =
-            cloak_send::backup::restore(&elsewhere, "a long passphrase", &mut &file[..], false)
-                .unwrap();
+        let got = cloak_send::backup::restore(
+            &elsewhere,
+            "correct horse battery staple",
+            &mut &file[..],
+            false,
+        )
+        .unwrap();
         assert_eq!(got.contacts, 1);
         let sam_again = Identity::load_or_create(&elsewhere).unwrap();
         assert_eq!(sam_again.public(), sam.public());
@@ -1025,10 +1242,11 @@ mod share {
     #[tokio::test]
     async fn nothing_listening_is_a_closed_connection() {
         let (link, _) = relay().await;
-        // A port nothing listens on.
-        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target = free.local_addr().unwrap().to_string();
-        drop(free);
+        // A port nothing listens on: held (bound, never listening), so no
+        // other test can take it meanwhile.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let target = held.local_addr().unwrap().to_string();
         let (port, _) = shared(&link, target).await;
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let mut buf = Vec::new();
@@ -1154,6 +1372,7 @@ mod groups {
     use super::*;
     use cloak_send::contacts::{Contact, Contacts, Identity};
     use cloak_send::group::{self, Change};
+    use cloak_send::mailbox;
 
     struct Person {
         me: Identity,
@@ -1301,6 +1520,36 @@ mod groups {
         assert_eq!(got, ["three"]);
     }
 
+    /// A group's watcher hears a post (in an open chat, within seconds).
+    #[tokio::test]
+    async fn the_relay_says_when_a_group_post_arrives() {
+        use std::time::Duration;
+        let (link, _) = relay().await;
+        let (alex, sam, _) = a_pair_group(&link, "watch").await;
+        let g = group::Groups::load(&sam.dir)
+            .unwrap()
+            .get("pair")
+            .unwrap()
+            .clone();
+        let mut watcher = mailbox::Watcher::open_group(&link, &g).await.unwrap();
+        let g = group::Groups::load(&alex.dir)
+            .unwrap()
+            .get("pair")
+            .unwrap()
+            .clone();
+        group::post(&link, &alex.dir, &g, What::Message, "", b"hi")
+            .await
+            .unwrap();
+        let told = tokio::time::timeout(
+            Duration::from_secs(5),
+            watcher.changed(Duration::from_secs(60), mailbox::Pace::Chat),
+        )
+        .await
+        .expect("told within seconds");
+        assert!(told);
+        assert!(watcher.is_open());
+    }
+
     #[tokio::test]
     async fn a_group_timer_reaches_every_member() {
         use cloak_send::timer;
@@ -1339,5 +1588,503 @@ mod groups {
             .unwrap();
         assert!(sync(&link, &sam).await.is_empty());
         assert!(group::Groups::load(&sam.dir).unwrap().list.is_empty());
+    }
+}
+
+/// Metadata removed from what's sent (`cloak send`, without
+/// `--keep-metadata`): the receiver gets none of it, the relay sees none
+/// of it, and the sender's own file stays as it was.
+mod metadata {
+    use super::*;
+    use cloak_send::contacts::{Contact, Identity};
+    use cloak_send::mailbox::{self, Choice, Content};
+    use cloak_send::strip::testing::{MARK, docx, find, pdf_file, photo};
+
+    #[tokio::test]
+    async fn a_photo_arrives_without_its_metadata() {
+        let (link, tap) = relay().await;
+        let dir = temp("strip-photo");
+        let original = photo(image::ImageFormat::Jpeg);
+        let path = dir.join("IMG_2041.jpg");
+        std::fs::write(&path, &original).unwrap();
+        let (source, reports) = Source::File(path.clone()).stripped().unwrap();
+        let line = reports[0].line().unwrap();
+        assert!(
+            line.starts_with("IMG_2041.jpg: removed ") && line.contains("GPS position"),
+            "{line}"
+        );
+        let (sent, received) = transfer(&link, source, &dir.join("got.jpg")).await;
+        sent.unwrap();
+        received.unwrap();
+        let got = std::fs::read(dir.join("got.jpg")).unwrap();
+        assert!(!find(&got, MARK.as_bytes()), "metadata arrived");
+        assert!(!find(&got, b"MarkCam"), "the camera arrived");
+        // It still opens, with the same pixels.
+        let decoded = image::load_from_memory(&got).unwrap();
+        assert_eq!(decoded, image::load_from_memory(&original).unwrap());
+        // The sender's file is untouched.
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(!find(&tap.lock().unwrap(), MARK.as_bytes()));
+    }
+
+    #[tokio::test]
+    async fn kept_when_asked() {
+        let (link, _) = relay().await;
+        let dir = temp("strip-kept");
+        let original = photo(image::ImageFormat::Png);
+        std::fs::write(dir.join("a.png"), &original).unwrap();
+        // --keep-metadata: the source as it is.
+        let (sent, received) =
+            transfer(&link, Source::File(dir.join("a.png")), &dir.join("b.png")).await;
+        sent.unwrap();
+        received.unwrap();
+        assert_eq!(std::fs::read(dir.join("b.png")).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn a_folder_without_times_owners_or_metadata() {
+        let (link, _) = relay().await;
+        let dir = temp("strip-folder");
+        let src = dir.join("trip");
+        std::fs::create_dir_all(src.join("day-2")).unwrap();
+        std::fs::write(src.join("beach.jpg"), photo(image::ImageFormat::Jpeg)).unwrap();
+        std::fs::write(src.join("day-2/plan.pdf"), pdf_file()).unwrap();
+        std::fs::write(src.join("day-2/notes.txt"), "just notes").unwrap();
+        // An old file, to see its time isn't sent.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(src.join("day-2/notes.txt"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let (source, reports) = Source::Folder(src.clone()).stripped().unwrap();
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        let (sent, received) = transfer(&link, source, &dir.join("copy")).await;
+        sent.unwrap();
+        received.unwrap();
+        for f in ["beach.jpg", "day-2/plan.pdf"] {
+            let got = std::fs::read(dir.join("copy").join(f)).unwrap();
+            assert!(!find(&got, MARK.as_bytes()), "{f}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("copy/day-2/notes.txt")).unwrap(),
+            "just notes"
+        );
+        // Dated when received, not when written (nor 1970).
+        let t = std::fs::metadata(dir.join("copy/day-2/notes.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(t.elapsed().unwrap() < std::time::Duration::from_secs(600));
+        let pdf = lopdf::Document::load(dir.join("copy/day-2/plan.pdf")).unwrap();
+        assert_eq!(pdf.get_pages().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn left_in_a_mailbox_without_metadata() {
+        let (link, tap) = relay().await;
+        let (alex, sam) = (Identity::generate(), Identity::generate());
+        let to_sam = Contact {
+            name: "sam".into(),
+            key: *sam.public(),
+        };
+        let from_alex = Contact {
+            name: "alex".into(),
+            key: *alex.public(),
+        };
+        let dir = temp("strip-mailbox");
+        std::fs::write(dir.join("offer.docx"), docx()).unwrap();
+        let (source, _) = Source::File(dir.join("offer.docx")).stripped().unwrap();
+        mailbox::leave(
+            &link,
+            &alex,
+            &to_sam,
+            Content::Source(&source),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        let got = mailbox::collect(
+            &link,
+            &sam,
+            &from_alex,
+            &temp("strip-mailbox-sam"),
+            &mut |_| Ok(Choice::Memory(1 << 20)),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(got[0].header.offer.name, "offer.docx", "the name as chosen");
+        let data = got[0].data.as_deref().unwrap();
+        let again = cloak_send::strip::strip("offer.docx", data).unwrap();
+        assert!(again.report.removed.is_empty(), "{:?}", again.report);
+        assert!(!find(&tap.lock().unwrap(), MARK.as_bytes()));
+        assert_eq!(std::fs::read(dir.join("offer.docx")).unwrap(), docx());
+    }
+}
+
+/// `cloak identity rotate`: a new key, learned by contacts and group
+/// members from the old one, who keep the person as verified.
+mod rotation {
+    use super::*;
+    use cloak_send::contacts::{Contact, Contacts, Identity, PublicKey, safety_number};
+    use cloak_send::group::{self, Groups};
+    use cloak_send::mailbox::{self, Choice, Content};
+    use cloak_send::rotate;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    struct Person {
+        name: &'static str,
+        dir: PathBuf,
+    }
+
+    impl Person {
+        fn new(name: &'static str) -> Person {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = temp(&format!("rotate-{name}-{n}"));
+            Identity::load_or_create(&dir).unwrap();
+            Person { name, dir }
+        }
+
+        fn me(&self) -> Identity {
+            Identity::load_or_create(&self.dir).unwrap()
+        }
+
+        fn key(&self) -> PublicKey {
+            *self.me().public()
+        }
+
+        fn knows(&self, other: &Person) {
+            let mut list = Contacts::load(&self.dir).unwrap();
+            list.add(Contact {
+                name: other.name.into(),
+                key: other.key(),
+            });
+            list.save().unwrap();
+        }
+
+        fn contact(&self, name: &str) -> Contact {
+            Contacts::load(&self.dir)
+                .unwrap()
+                .get(name)
+                .unwrap()
+                .clone()
+        }
+
+        /// Everything waiting from everyone, as `cloak receive` collects
+        /// it (a second round for keys learned in the first).
+        async fn collect(&self, link: &Link) -> Vec<(String, mailbox::Collected)> {
+            let mut out = Vec::new();
+            let mut done: Vec<(PublicKey, PublicKey)> = Vec::new();
+            for _ in 0..2 {
+                let me = self.me();
+                for p in group::people(&self.dir, &me).unwrap() {
+                    if done.contains(&(*me.public(), p.key)) {
+                        continue;
+                    }
+                    done.push((*me.public(), p.key));
+                    let got = mailbox::collect(
+                        link,
+                        &me,
+                        &p,
+                        &self.dir,
+                        &mut |_| Ok(Choice::Memory(1 << 20)),
+                        &mut |_, _| {},
+                    )
+                    .await
+                    .unwrap();
+                    let (_, rest) = group::take(link, &self.dir, &me, &p.key, got).await;
+                    out.extend(rest.into_iter().map(|c| (p.name.clone(), c)));
+                }
+            }
+            out
+        }
+
+        async fn say(&self, link: &Link, to: &str, text: &str) {
+            let d = mailbox::leave_checked(
+                link,
+                &self.me(),
+                &self.contact(to),
+                Content::Message(text),
+                None,
+                false,
+                &mut |_, _| {},
+            )
+            .await
+            .unwrap();
+            assert!(d.warning(to).is_none(), "{:?}", d.warning(to));
+        }
+    }
+
+    fn texts(got: &[(String, mailbox::Collected)]) -> Vec<(String, String, bool)> {
+        got.iter()
+            .filter(|(_, c)| c.header.offer.what == What::Message)
+            .map(|(from, c)| {
+                (
+                    from.clone(),
+                    String::from_utf8_lossy(c.data.as_deref().unwrap()).into_owned(),
+                    c.sender_verified,
+                )
+            })
+            .collect()
+    }
+
+    fn notices(got: &[(String, mailbox::Collected)]) -> Vec<String> {
+        got.iter()
+            .filter(|(_, c)| c.header.offer.what == What::Rotate)
+            .map(|(_, c)| String::from_utf8_lossy(c.data.as_deref().unwrap()).into_owned())
+            .collect()
+    }
+
+    /// alex, sam and jo: alex has paired with both, they each with alex
+    /// only; prekeys all round; a group of the three, made by alex.
+    async fn three(link: &Link) -> (Person, Person, Person) {
+        let (alex, sam, jo) = (Person::new("alex"), Person::new("sam"), Person::new("jo"));
+        alex.knows(&sam);
+        alex.knows(&jo);
+        sam.knows(&alex);
+        jo.knows(&alex);
+        let contacts = Contacts::load(&alex.dir).unwrap().list;
+        group::create(link, &alex.dir, &alex.me(), "team", &contacts)
+            .await
+            .unwrap();
+        for p in [&sam, &jo, &alex] {
+            group::sync(link, &p.dir, &p.me()).await.unwrap();
+        }
+        for p in [&alex, &sam, &jo] {
+            for c in group::people(&p.dir, &p.me()).unwrap() {
+                mailbox::publish_prekeys(link, &p.me(), &c, &p.dir)
+                    .await
+                    .unwrap();
+            }
+        }
+        (alex, sam, jo)
+    }
+
+    #[tokio::test]
+    async fn contacts_and_members_keep_trusting_the_new_key() {
+        let (link, tap) = relay().await;
+        let (alex, sam, jo) = three(&link).await;
+        let old = alex.key();
+        let old_safety = safety_number(&sam.key(), &old);
+        // Left before the change, collected after it.
+        alex.say(&link, "sam", "before, from alex").await;
+        sam.say(&link, "alex", "before, from sam").await;
+
+        let r = rotate::rotate(&link, &alex.dir).await.unwrap();
+        assert_eq!(r.old, old);
+        assert_ne!(r.new, old);
+        assert_eq!(alex.key(), r.new);
+        let mut told = r.told.clone();
+        told.sort();
+        assert_eq!(told, ["jo", "sam"]);
+        assert!(r.untold.is_empty(), "{:?}", r.untold);
+        // Kept for the grace period, then deleted (see the unit tests).
+        assert_eq!(alex.me().previous().unwrap().public(), &old);
+        assert!(r.until > unix_now() + 7 * 86_400 - 60);
+        // Once only, while the old key is kept.
+        assert!(rotate::rotate(&link, &alex.dir).await.is_err());
+
+        // sam: what alex left before, and the change, taken.
+        let got = sam.collect(&link).await;
+        assert_eq!(
+            texts(&got),
+            [("alex".to_string(), "before, from alex".to_string(), true)]
+        );
+        let n = notices(&got);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].contains("still your verified contact"), "{}", n[0]);
+        // Still a contact, under the same name: the new key, verified.
+        let a = sam.contact("alex");
+        assert_eq!(a.key, r.new);
+        assert_ne!(safety_number(&sam.key(), &a.key), old_safety);
+        assert!(n[0].contains(&safety_number(&sam.key(), &r.new)));
+        assert_eq!(Contacts::load(&sam.dir).unwrap().list.len(), 1);
+        assert!(rotate::recent(&sam.dir, &r.new).is_some());
+        // And in the group, a member you paired with.
+        let g = Groups::load(&sam.dir)
+            .unwrap()
+            .get("team")
+            .cloned()
+            .unwrap();
+        let m = g.members().iter().find(|m| m.key == r.new).unwrap();
+        let sam_contacts = Contacts::load(&sam.dir).unwrap();
+        assert!(group::verified(m, &sam_contacts, &sam.me()));
+        assert!(!g.members().iter().any(|m| m.key == old));
+
+        // Both ways on the new key, through prekeys.
+        sam.say(&link, "alex", "after, from sam").await;
+        let got = alex.collect(&link).await;
+        let mut t = texts(&got);
+        t.sort();
+        assert_eq!(
+            t,
+            [
+                ("sam".to_string(), "after, from sam".to_string(), true),
+                // Left for the old key: still read, in the grace period.
+                ("sam".to_string(), "before, from sam".to_string(), true),
+            ]
+        );
+        alex.say(&link, "sam", "after, from alex").await;
+        assert_eq!(
+            texts(&sam.collect(&link).await),
+            [("alex".to_string(), "after, from alex".to_string(), true)]
+        );
+
+        // jo (in the group, paired with alex): takes it too; then a post
+        // from alex's new key reads as alex's, in both.
+        let n = notices(&jo.collect(&link).await);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(jo.contact("alex").key, r.new);
+        for p in [&sam, &jo] {
+            group::sync(&link, &p.dir, &p.me()).await.unwrap();
+        }
+        let g = Groups::load(&alex.dir)
+            .unwrap()
+            .get("team")
+            .cloned()
+            .unwrap();
+        assert!(g.members().iter().any(|m| m.key == r.new));
+        group::post(
+            &link,
+            &alex.dir,
+            &g,
+            What::Message,
+            "",
+            b"new key, same alex",
+        )
+        .await
+        .unwrap();
+        for p in [&sam, &jo] {
+            group::sync(&link, &p.dir, &p.me()).await.unwrap();
+            let posts = group::collect(&link, &p.dir, &p.me(), None, false)
+                .await
+                .unwrap();
+            let post = posts
+                .iter()
+                .find(|i| i.content == b"new key, same alex")
+                .unwrap_or_else(|| panic!("{} didn't get the post", p.name));
+            assert_eq!((post.from.as_str(), post.from_key), ("alex", r.new));
+        }
+        // The relay saw neither key.
+        let seen = tap.lock().unwrap();
+        for k in [old, r.new] {
+            assert!(!seen.windows(32).any(|w| w == k));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_linked_device_gets_the_new_key() {
+        let (link, _) = relay().await;
+        let (laptop, sam) = (Person::new("laptop"), Person::new("sam"));
+        // The same identity on a second device.
+        let linked = laptop.me().as_linked();
+        linked.save(&laptop.dir).unwrap();
+        let phone = Person::new("phone");
+        linked.save(&phone.dir).unwrap();
+        assert_eq!(phone.key(), laptop.key());
+        for p in [&laptop, &phone] {
+            p.knows(&sam);
+        }
+        sam.knows(&laptop);
+        for p in [&laptop, &phone, &sam] {
+            for c in group::people(&p.dir, &p.me()).unwrap() {
+                mailbox::publish_prekeys(&link, &p.me(), &c, &p.dir)
+                    .await
+                    .unwrap();
+            }
+        }
+        let old = laptop.key();
+        let r = rotate::rotate(&link, &laptop.dir).await.unwrap();
+        assert!(r.untold.is_empty(), "{:?}", r.untold);
+        assert!(
+            r.told.iter().any(|t| t == "your other devices"),
+            "{:?}",
+            r.told
+        );
+
+        let n = notices(&phone.collect(&link).await);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].contains("another of your devices"), "{}", n[0]);
+        // The same new key, and the old one kept for the grace period.
+        assert_eq!(phone.key(), r.new);
+        assert_eq!(phone.me().previous().unwrap().public(), &old);
+        assert!(phone.me().linked());
+        // sam's message to the new key reads on the phone too.
+        sam.collect(&link).await;
+        assert_eq!(sam.contact("laptop").key, r.new);
+        sam.say(&link, "laptop", "to both").await;
+        assert_eq!(
+            texts(&phone.collect(&link).await),
+            [("sam".to_string(), "to both".to_string(), true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forged_change_is_refused() {
+        let (link, _) = relay().await;
+        let (alex, sam, _jo) = three(&link).await;
+        let mallory = Identity::generate();
+        // alex's old key, handing over to a key whose holder never took
+        // part (the proof for the new key is someone else's): refused.
+        let other = Identity::generate();
+        let mut forged: serde_json::Value =
+            serde_json::from_slice(&rotate::notice_for_tests(&alex.me(), &other, &sam.key()))
+                .unwrap();
+        forged["new"] = serde_json::Value::String(hex(mallory.public()));
+        let forged = serde_json::to_vec(&forged).unwrap();
+        mailbox::leave(
+            &link,
+            &alex.me(),
+            &alex.contact("sam"),
+            Content::Rotate(&forged),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        let n = notices(&sam.collect(&link).await);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].contains("not taken"), "{}", n[0]);
+        assert_eq!(sam.contact("alex").key, alex.key());
+
+        // Someone else (a contact of sam's) passing off a change of alex's
+        // key, with proofs of their own: not from alex, not taken.
+        let m = Person::new("mallory");
+        sam.knows(&m);
+        m.knows(&sam);
+        mailbox::publish_prekeys(&link, &sam.me(), &sam.contact("mallory"), &sam.dir)
+            .await
+            .unwrap();
+        let claim = rotate::notice_for_tests(&m.me(), &mallory, &sam.key());
+        let mut v: serde_json::Value = serde_json::from_slice(&claim).unwrap();
+        v["old"] = serde_json::Value::String(hex(&alex.key()));
+        m.say(&link, "sam", "hi").await;
+        mailbox::leave(
+            &link,
+            &m.me(),
+            &m.contact("sam"),
+            Content::Rotate(&serde_json::to_vec(&v).unwrap()),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        let n = notices(&sam.collect(&link).await);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].contains("not taken"), "{}", n[0]);
+        assert_eq!(sam.contact("alex").key, alex.key());
+        assert_eq!(sam.contact("mallory").key, m.key());
+        assert!(rotate::changes(&sam.dir).is_empty());
     }
 }

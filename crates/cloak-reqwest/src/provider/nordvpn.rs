@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::Deserialize;
 
-use super::{BoxFuture, Provider, country_matches, get_json, iso_country, parse_addresses};
+use super::{BoxFuture, Fetch, Provider, country_matches, iso_country, parse_addresses};
 use crate::{Endpoint, Error, Key, Result, WireGuard};
 
 /// NordVPN's public server API, limited to WireGuard ("NordLynx") servers and
@@ -39,6 +39,19 @@ const DNS: &str = "103.86.96.100";
 ///   credentials API.
 ///
 /// The server list comes from NordVPN's public API.
+///
+/// # Examples
+///
+/// ```
+/// # fn run() -> cloak_reqwest::Result<()> {
+/// use cloak_reqwest::provider::NordVpn;
+///
+/// // With an access token: the key is fetched from NordVPN at build time.
+/// let nord = NordVpn::with_token("<access token>").country("CH");
+/// // Or with the key itself.
+/// let nord = NordVpn::new("yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=")?.p2p();
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug)]
 pub struct NordVpn {
     secret: Secret,
@@ -144,6 +157,7 @@ impl NordVpn {
                     mtu: 1420,
                     keepalive: Some(25),
                     obfuscation: Default::default(),
+                    quantum: Default::default(),
                 },
             });
         }
@@ -152,12 +166,17 @@ impl NordVpn {
 }
 
 impl Provider for NordVpn {
-    fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+    fn name(&self) -> Option<&str> {
+        Some("nordvpn")
+    }
+
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
         Box::pin(async move {
             let private_key = match &self.secret {
                 Secret::Key(key) => key.clone(),
                 Secret::Token(token) => {
-                    let creds: Credentials = http
+                    let creds: Credentials = fetch
+                        .http()
                         .get(CREDENTIALS_URL)
                         .basic_auth("token", Some(token))
                         .send()
@@ -169,7 +188,7 @@ impl Provider for NordVpn {
                     creds.nordlynx_private_key.parse()?
                 }
             };
-            Ok(self.endpoints_from(&private_key, get_json(http, SERVERS_URL).await?))
+            Ok(self.endpoints_from(&private_key, fetch.json("nordvpn", SERVERS_URL).await?))
         })
     }
 }
@@ -312,7 +331,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn fetches_live_server_list() {
-        let list: Vec<Server> = get_json(&reqwest::Client::new(), SERVERS_URL)
+        let list: Vec<Server> = Fetch::direct(None)
+            .unwrap()
+            .json("nordvpn", SERVERS_URL)
             .await
             .unwrap();
         let nord = NordVpn::new(KEY).unwrap();

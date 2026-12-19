@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use super::{BoxFuture, Provider, WgQuick, country_matches};
+use super::{BoxFuture, Fetch, Provider, WgQuick, country_matches};
 use crate::{Endpoint, Error, Key, Result, WireGuard};
 
 /// Proton VPN's server list as published by the gluetun project, which
@@ -23,11 +23,25 @@ pub const DEFAULT_SERVER_LIST: &str =
 ///   files themselves, one server each.
 ///
 /// Proton's own server API needs a logged-in session, so the list comes from
-/// [`DEFAULT_SERVER_LIST`], maintained by the gluetun project. Each server's
+/// the [gluetun project](https://github.com/qdm12/gluetun-servers)'s
+/// `protonvpn.json`, which it refreshes from that API. Each server's
 /// public key comes from that list, and the tunnel only works with a server
 /// holding the matching private key, so the list decides *which* machines you
 /// connect to. Use [`server_list_url`](Self::server_list_url) or
 /// [`server_list_json`](Self::server_list_json) to supply your own.
+///
+/// # Examples
+///
+/// ```no_run
+/// # fn run() -> cloak_reqwest::Result<()> {
+/// use cloak_reqwest::provider::Proton;
+///
+/// let key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+/// let proton = Proton::new().key(key, "10.2.0.2")?.secure_core().country("SE");
+/// // Or only the configs you downloaded.
+/// let proton = Proton::new().config_dir("/home/me/vpn/proton")?;
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct Proton {
     configs: WgQuick,
@@ -47,6 +61,7 @@ enum ListSource {
 }
 
 impl Proton {
+    /// An empty provider: add a key (and choose servers), or config files.
     pub fn new() -> Self {
         Self::default()
     }
@@ -104,12 +119,14 @@ impl Proton {
         Ok(self)
     }
 
+    /// Adds one config file.
     pub fn config_file(mut self, path: impl AsRef<Path>) -> Result<Self> {
         self.configs = self.configs.file("proton", path)?;
         self.label();
         Ok(self)
     }
 
+    /// Adds one config given as text; `name` labels the endpoint.
     pub fn config(mut self, name: &str, text: &str) -> Result<Self> {
         self.configs = self.configs.config("proton", name, text)?;
         self.label();
@@ -168,6 +185,7 @@ impl Proton {
                     mtu: 1420,
                     keepalive: Some(25),
                     obfuscation: Default::default(),
+                    quantum: Default::default(),
                 },
             });
         }
@@ -191,11 +209,15 @@ fn exit_country(server_name: &str, secure_core: bool) -> Option<String> {
 }
 
 impl Provider for Proton {
-    fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+    fn name(&self) -> Option<&str> {
+        Some("proton")
+    }
+
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
         Box::pin(async move {
             let mut endpoints: Vec<Endpoint> = self
                 .configs
-                .endpoints(http)
+                .endpoints(fetch)
                 .await?
                 .into_iter()
                 .filter(|e| country_matches(&self.countries, e.country.as_deref()))
@@ -209,12 +231,12 @@ impl Provider for Proton {
                             ListSource::Url(url) => url.as_str(),
                             _ => DEFAULT_SERVER_LIST,
                         };
-                        http.get(url)
-                            .send()
-                            .await?
-                            .error_for_status()?
-                            .json()
-                            .await?
+                        let name = if url == DEFAULT_SERVER_LIST {
+                            "proton".to_string()
+                        } else {
+                            super::fetch::named_after("proton", url)
+                        };
+                        fetch.json(&name, url).await?
                     }
                 };
                 endpoints.extend(self.endpoints_from(list));
@@ -316,11 +338,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn fetches_live_server_list() {
-        let endpoints = proton().endpoints(&reqwest::Client::new()).await.unwrap();
+        let endpoints = proton()
+            .endpoints(&Fetch::direct(None).unwrap())
+            .await
+            .unwrap();
         assert!(endpoints.len() > 500, "{}", endpoints.len());
         let sc = proton()
             .secure_core()
-            .endpoints(&reqwest::Client::new())
+            .endpoints(&Fetch::direct(None).unwrap())
             .await
             .unwrap();
         assert!(!sc.is_empty());

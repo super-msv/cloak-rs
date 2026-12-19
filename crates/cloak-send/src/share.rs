@@ -33,6 +33,97 @@ const CHUNK: usize = FRAME_MAX - 5;
 /// Most connections open at once.
 pub const STREAMS_MAX: usize = 256;
 
+/// Names that stay on your network: they're looked up without anything
+/// leaving it (mDNS, your router).
+const LOCAL_SUFFIXES: &[&str] = &[".local", ".lan", ".home.arpa", ".internal", ".localhost"];
+
+/// Whether `ip` is this machine or your own network: loopback, private
+/// (RFC 1918, IPv6 unique local), link-local, or carrier-grade NAT.
+pub fn on_your_network(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            v.is_loopback()
+                || v.is_private()
+                || v.is_link_local()
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+        }
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return on_your_network(IpAddr::V4(v4));
+            }
+            let s = v.segments();
+            v.is_loopback() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// What `cloak share` connects to for `arg` (`8080`, `HOST:PORT`): the
+/// address to dial (resolved once, here) and the label the visitor sees.
+///
+/// Only this machine and your own network unless `direct`: a public host
+/// would be looked up and reached from your own address, in the clear, so
+/// it needs `--direct`, and the error says so. A name is looked up only if
+/// it's a local one (`localhost`, `.local`, `.lan`, `.home.arpa`) or with
+/// `direct`, and every address it has must be on your network.
+///
+/// ```
+/// use cloak_send::share::target;
+/// assert_eq!(target("8080", false).unwrap().0, "127.0.0.1:8080");
+/// assert!(target("192.168.1.5:22", false).is_ok());
+/// let e = target("93.184.215.14:443", false).unwrap_err();
+/// assert!(e.contains("--direct-target"));
+/// assert!(target("example.com:443", false).unwrap_err().contains("--direct-target"));
+/// assert!(target("93.184.215.14:443", true).is_ok());
+/// ```
+pub fn target(arg: &str, direct: bool) -> Result<(String, String), String> {
+    use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+    if let Ok(p) = arg.parse::<u16>() {
+        return Ok((format!("127.0.0.1:{p}"), p.to_string()));
+    }
+    let Some((host, port)) = arg
+        .rsplit_once(':')
+        .filter(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
+    else {
+        return Err(format!("{arg}: give a port, like 8080, or HOST:PORT"));
+    };
+    let port: u16 = port.parse().unwrap_or_default();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let how = |what: &str| {
+        format!(
+            "{arg}: {what}, so the share would reach it from your own address, outside \
+             the VPN. Add --direct-target to share it anyway, or share something on this \
+             machine or your own network"
+        )
+    };
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = bare.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let lower = bare.to_ascii_lowercase();
+        let local = lower == "localhost"
+            || LOCAL_SUFFIXES
+                .iter()
+                .any(|s| lower.trim_end_matches('.').ends_with(s));
+        if !local && !direct {
+            return Err(how(
+                "that's not a name on your network (it would be looked up in the clear)",
+            ));
+        }
+        (bare, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("{arg}: can't look it up: {e}"))?
+            .collect()
+    };
+    let Some(first) = addrs.first().copied() else {
+        return Err(format!("{arg}: it has no address"));
+    };
+    if !direct && let Some(a) = addrs.iter().find(|a| !on_your_network(a.ip())) {
+        return Err(how(&format!("{} is on the internet", a.ip())));
+    }
+    Ok((first.to_string(), arg.to_string()))
+}
+
 /// What happened, for showing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {

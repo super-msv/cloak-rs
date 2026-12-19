@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The desktop app · cloak</title>
+<meta name="description" content="cloak&#x27;s desktop app for Linux, macOS and Windows: conversations, files and groups, end to end encrypted, and the system-wide VPN with its kill switch, rules, blocklists and leak check.">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="canonical" href="https://cloak-rs.com/desktop.html">
+<meta property="og:site_name" content="cloak">
+<meta property="og:title" content="The desktop app">
+<meta property="og:description" content="cloak&#x27;s desktop app for Linux, macOS and Windows: conversations, files and groups, end to end encrypted, and the system-wide VPN with its kill switch, rules, blocklists and leak check.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://cloak-rs.com/desktop.html">
+<meta property="og:image" content="https://cloak-rs.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="cloak: every site through a different VPN server. Windows, macOS, Linux.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="The desktop app">
+<meta name="twitter:description" content="cloak&#x27;s desktop app for Linux, macOS and Windows: conversations, files and groups, end to end encrypted, and the system-wide VPN with its kill switch, rules, blocklists and leak check.">
+<meta name="twitter:image" content="https://cloak-rs.com/og.png">
+<meta name="theme-color" content="#05040c">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<script src="boot.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<div class="progress" aria-hidden="true"></div>
+<div class="fx" aria-hidden="true"></div>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="./" aria-label="cloak home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><path d="M16 2C8.8 2 4 8.4 4 16.2V30h5.2c.4-4.6 3-8.2 6.8-8.2s6.4 3.6 6.8 8.2H28V16.2C28 8.4 23.2 2 16 2Z" fill="url(#lg)"/><path d="M16 9.5c-3.6 0-6 3-6 6.6 0 1.3.3 2.4.9 3.4 1.4-1.2 3.1-1.9 5.1-1.9s3.7.7 5.1 1.9c.6-1 .9-2.1.9-3.4 0-3.6-2.4-6.6-6-6.6Z" fill="#000"/></svg>
+      cloak
+    </a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    <nav class="nav" id="nav" aria-label="Main">
+      <a href="network.html">Network</a>
+      <a href="messaging.html">Messaging</a>
+      <a href="agents.html">Agent tools</a>
+      <a href="code.html">cloak code</a>
+      <a href="system-vpn.html">System VPN</a>
+      <a href="desktop.html" aria-current="page">Desktop</a>
+      <a href="security.html">Security</a>
+      <a href="libraries.html">Libraries</a>
+      <a href="install.html">Install</a>
+      <a class="btn btn-quiet btn-sm" href="https://github.com/super-msv/cloak-rs">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<section class="page-hero">
+  <canvas class="scene" aria-hidden="true"></canvas>
+  <div class="wrap">
+    <span class="kicker">The desktop app</span>
+    <h1 data-decode><span class="neon-c">All of it</span> <span class="neon-v">in a window.</span></h1>
+    <p class="lede">Conversations with contacts and groups, pictures and files, end to end encrypted. And the system-wide VPN, with its rules, blocklists, kill switch and leak check, a click away. With a passphrase, it locks itself when you step away. For Linux, macOS and Windows.</p>
+    <div class="cta" style="margin-top:2rem"><a class="btn btn-primary" href="install.html#desktop">Download the app</a></div>
+  </div>
+</section>
+
+<nav class="toc" aria-label="On this page"><div class="wrap"><b>On this page</b>
+  <a href="#messages">Messages</a><a href="#vpn">The VPN</a><a href="#blocked">When it blocks</a><a href="#settings">Settings</a><a href="#keeps">What it keeps</a>
+</div></nav>
+
+<section class="band" id="messages">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">Messages and files</span>
+      <h2 data-decode>The same identity <em>as the command line.</em></h2>
+      <p class="lede">It uses the same contacts, groups and settings folder as <code>cloak</code>, so everything on the <a href="messaging.html">messaging page</a> works here too.</p>
+    </div>
+    <div class="bento">
+      <div class="panel c2"><span class="tag">conversations</span><h3>Talk</h3><p>Contacts and groups, threads, reactions and search. Pictures and videos shown in place. Drag and drop to send.</p></div>
+      <div class="panel c2"><span class="tag">codes</span><h3>Meet</h3><p>Codes for files, chats and pairing, for people who aren't contacts yet. Sharing a port, sealing files, linking devices.</p></div>
+      <div class="panel c2"><span class="tag">marks</span><h3>Know</h3><p>An open lock on items that weren't forward secret, "sender unverified" where it applies, and "some messages may be missing" when a numbered item never arrived.</p></div>
+      <div class="panel c3"><span class="tag">notifications</span><h3>Who, never what</h3><p>Notifications name the sender, never the content. It keeps running in the tray after the window closes, so it keeps receiving, and can start at login.</p></div>
+      <div class="panel c3"><span class="tag">links and files</span><h3>Nothing leaves around the VPN</h3><p>It never opens links in your browser, where they'd go out without the VPN, and its window can't navigate away. Received files are marked as downloaded; it opens only pictures, sound, video, text, PDFs and office documents, and shows anything else in its folder.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="vpn">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">The system VPN</span>
+      <h2 data-decode><code style="font-size:inherit">cloak up</code>, <em>without a terminal.</em></h2>
+    </div>
+    <div class="prose">
+      <p>The app carries the same daemon as <a href="system-vpn.html"><code>cloak up</code></a>, so nothing else needs installing. Your system asks for an administrator's password to start it, and the app hands it the key to your encrypted settings through a pipe, never on disk.</p>
+      <ul>
+        <li>Set up your provider, choose countries, where unmatched connections go, blocklists and rules.</li>
+        <li>The kill switch, IPv6 and UDP settings.</li>
+        <li>Multihop across providers, and getting past networks that block VPNs (offering only what your providers support).</li>
+        <li><strong>Check for leaks</strong>: the same checks as <code>cloak doctor</code>, including which way your messages go.</li>
+        <li>Every connection, live, as <code>cloak monitor</code> shows it.</li>
+        <li>Settings work while the VPN is off too, and are passed on when it starts. Changing them while it's off needs membership of the VPN's <code>control_group</code>.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="blocked">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">New in 0.8</span>
+      <h2 data-decode>When the kill switch blocks, <em>it says so.</em></h2>
+    </div>
+    <div class="prose">
+      <p>While the kill switch holds and the VPN isn't working, a banner sits over every screen and can't be closed:</p>
+      <div class="note" style="--acc:var(--rose)"><b>Your internet is blocked by the cloak kill switch</b><br>The VPN isn't running, and its kill switch stops everything else from reaching the internet: websites, mail and updates won't work until you start the VPN or turn the kill switch off.<br><br><b>Start the VPN</b> · <b>Turn the kill switch off</b> · Or do it in a terminal</div>
+      <ul>
+        <li>The tray icon warns too, and a notification says it once.</li>
+        <li>Everything needed is in the app, since there may be no internet to look anything up. The terminal commands are on the <a href="system-vpn.html#stuck">system VPN page</a>.</li>
+        <li><strong>Removing the app lifts the kill switch</strong>: the Linux packages and the Windows uninstaller do it on the way out. On a Mac, dragging the app to the Trash runs nothing, so turn the kill switch off first.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="settings">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">Settings</span>
+      <h2 data-decode>How it reaches the relay, <em>and when it locks.</em></h2>
+    </div>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th scope="col">Setting</th><th scope="col">Default</th><th scope="col">What it does</th></tr></thead>
+      <tbody>
+        <tr><td>Connect through your VPN</td><td>on</td><td>Messages reach the relay through your VPN, when one is set up</td></tr>
+        <tr><td>Connect to the relay directly when no VPN is set up</td><td>off</td><td>Faster than Tor, but the relay sees your address (never your messages). Off: without your VPN, messages go over Tor</td></tr>
+        <tr><td>Never connect without your VPN</td><td>off</td><td>Without your VPN, stay offline: not over Tor, not directly</td></tr>
+        <tr><td>Notifications</td><td>on</td><td>Say who sent something, never what</td></tr>
+        <tr><td>Keep history on this device</td><td>on</td><td>Encrypted on disk. Off: conversations are forgotten when you quit</td></tr>
+        <tr><td>Keep running in the tray</td><td>on</td><td>Closing the window keeps cloak receiving</td></tr>
+        <tr><td>Theme</td><td>Night</td><td>Twelve of them, from Cyberwave to Contrast</td></tr>
+        <tr><td>Back up, Restore</td><td></td><td>Your identity, contacts and groups in one passphrase-encrypted file</td></tr>
+        <tr><td>Cover traffic in live chats</td><td>off</td><td>Dummy frames at random moments, so when you type doesn't show; about 1 MB an hour</td></tr>
+        <tr><td>Lock with a passphrase</td><td>off</td><td>As <code>cloak vault lock</code>: asked for on an unlock screen. A duress passphrase can be set too, which destroys everything when typed instead</td></tr>
+        <tr><td>Lock when idle</td><td>15 minutes</td><td>With a passphrase: lock after this long without input, and when the computer sleeps or its screen locks. Locked, the app forgets the vault's key and shows no conversation, name or file</td></tr>
+        <tr><td>Hide cloak from screen capture</td><td>on with a passphrase</td><td>Screenshots, recordings and screen sharing show an empty window (Windows and macOS; Linux has no such control)</td></tr>
+        <tr><td>Wipe everything now</td><td></td><td>As <code>cloak wipe --now</code> (Ctrl+Shift+Delete, on the unlock screen too)</td></tr>
+        <tr><td>What's encrypted</td><td></td><td>As <code>cloak vault status</code>: what's left unencrypted on purpose, and why</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+
+<section class="band" id="keeps">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">What it keeps</span>
+      <h2 data-decode>Your history, <em>encrypted, or nothing.</em></h2>
+    </div>
+    <div class="prose">
+      <p>Message history is kept on the device in cloak's encrypted vault, under a key of its own derived from the vault's key in your system's keychain. If it can't be opened, the app keeps nothing and says why, instead of quietly starting over. Disappearing messages are deleted from it when they're due. Turn history off and nothing is kept.</p>
+      <p>Installers for Linux (.deb, AppImage), macOS (.dmg) and Windows are on <a href="install.html#desktop">the install page</a>. They aren't signed by Apple or Microsoft yet, so your system may warn about an unknown publisher; every file has a signed build attestation and a Sigstore-signed checksum, so you can <a href="install.html#verify">check it</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise">
+  <div class="wrap pager">
+    <a href="system-vpn.html"><small>Back</small><b>The system VPN</b></a>
+    <a class="next" href="security.html"><small>Next</small><b>Security</b></a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div><b>Use it</b><a href="network.html">Browse privately</a><a href="agents.html#web">Fetch and search</a><a href="messaging.html">Messages and files</a><a href="code.html">cloak code</a><a href="agents.html">Agent tools</a><a href="system-vpn.html">System VPN and kill switch</a><a href="system-vpn.html#stuck">Internet blocked?</a><a href="desktop.html">The desktop app</a></div>
+      <div><b>Build with it</b><a href="libraries.html">Rust and Python</a><a href="install.html">Install</a><a href="https://github.com/super-msv/cloak-rs/blob/main/CHANGELOG.md">Changelog</a></div>
+      <div><b>Trust it</b><a href="security.html">Security and threat model</a><a href="canary.txt">Warrant canary</a><a href="pubkey.txt">Signing key</a><a href="install.html#verify">Check a download</a><a href="https://github.com/super-msv/cloak-rs">Source code</a></div>
+      <div><b>Read more</b><a href="https://github.com/super-msv/cloak-rs/blob/main/docs/README.md">Documentation</a><a href="https://crates.io/crates/cloak-cli">crates.io</a><a href="https://pypi.org/project/cloak-requests/">PyPI</a><a href="llms.txt">llms.txt</a><a href="llms-full.txt">llms-full.txt</a></div>
+    </div>
+    <span>cloak · open source under the MIT license · no analytics, no cookies, nothing loaded from anyone else</span>
+  </div>
+</footer>
+
+<script src="main.js" defer></script>
+<script src="scenes/desktop.js" defer></script>
+</body>
+</html>

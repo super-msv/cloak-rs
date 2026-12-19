@@ -15,7 +15,7 @@ bindings = [
   { name = "CHANNELS", class_name = "Channel" },
   { name = "MAILBOXES", class_name = "Mailbox" },
   { name = "QUOTA", class_name = "Quota" },
-  { name = "LIMITER", class_name = "Limiter" },
+  { name = "LOAD", class_name = "Load" },
 ]
 
 # SQLite-backed, so it runs on the Workers free plan. Channels store nothing.
@@ -34,12 +34,24 @@ new_sqlite_classes = ["Mailbox"]
 tag = "v3"
 new_sqlite_classes = ["Quota"]
 
-# One object per client (named by a hash of its address), counting its
-# connections a minute and its mailbox bytes a day. Done here rather than
-# with a Rate Limiting binding, which can't count bytes.
+# Was one object per client (named by a hash of its address), counting
+# its connections and mailbox bytes. Removed in v5: the relay keeps
+# nothing about callers any more.
 [[migrations]]
 tag = "v4"
 new_sqlite_classes = ["Limiter"]
+
+# The per-client limits go, with everything they stored.
+[[migrations]]
+tag = "v5"
+deleted_classes = ["Limiter"]
+
+# One object ("global") tracking the relay's load: requests and bytes a
+# second, storage, live channels. It sets the proof-of-work difficulty,
+# spends solved challenges once each, and leases live channels.
+[[migrations]]
+tag = "v6"
+new_sqlite_classes = ["Load"]
 
 [observability]
 enabled = false

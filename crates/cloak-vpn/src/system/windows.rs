@@ -3,15 +3,13 @@
 //! with the lowest metric, and the kill switch in the Windows Filtering
 //! Platform (see `wfp`).
 //!
-//! Nothing here outlives cloak: the adapter, its routes and DNS go when it
-//! exits, and the firewall rules belong to a session that ends with it. So
-//! a crash can't leave the network broken.
+//! The adapter, its routes and DNS go when cloak exits. The kill switch's
+//! firewall filters don't: if cloak crashes they keep blocking (as on Linux
+//! and macOS) until it starts again or `cloak down` removes them.
 
 use std::io;
-use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -31,9 +29,6 @@ pub struct State {
     pub interface: String,
     pub index: u32,
 }
-
-/// The kill switch, while cloak runs.
-static FIREWALL: Mutex<Option<super::wfp::Firewall>> = Mutex::new(None);
 
 pub fn check(config: &Config) -> Result<(), String> {
     if config.udp == Udp::Direct {
@@ -136,8 +131,8 @@ fn netsh(args: &[&str]) -> io::Result<()> {
 }
 
 /// Routes the system's traffic into the adapter. On failure, whatever was
-/// done is undone.
-pub fn up(config: &Config, tun: &cloak_netstack::Tun) -> io::Result<State> {
+/// done is undone, but with `hold` the kill switch stays.
+pub fn up(config: &Config, tun: &cloak_netstack::Tun, hold: bool) -> io::Result<State> {
     let net = &config.network;
     let index = tun.index()?;
     let state = State {
@@ -213,27 +208,48 @@ pub fn up(config: &Config, tun: &cloak_netstack::Tun) -> io::Result<State> {
             ])?;
         }
         if config.kill_switch || config.block_ipv6 {
-            let fw = super::wfp::start(tun.luid(), config.kill_switch, config.block_ipv6)?;
-            *FIREWALL.lock().unwrap() = Some(fw);
+            super::wfp::start(tun.luid(), config.kill_switch, config.block_ipv6)?;
+        } else {
+            super::wfp::remove()?;
         }
         let _ = run("ipconfig.exe", &["/flushdns"]);
+        // Routes the network pushed around cloak (TunnelVision).
+        let table = output("route.exe", &["print", "-4"]).unwrap_or_default();
+        for warning in crate::doctor::windows_route_leaks(&table, &gateway) {
+            tracing::warn!("{warning}");
+        }
         Ok(())
     })();
     if let Err(e) = result {
-        down(&state, &net.runtime_dir);
+        undo(&state, &net.runtime_dir, hold && config.kill_switch);
         return Err(e);
     }
     Ok(state)
 }
 
 /// The firewall lets cloak's own program through, whatever the address.
-pub fn allow(_addrs: &[IpAddr]) {}
+pub fn allow(_entries: &[super::Allowed]) {}
+
+pub fn allow_exactly(_entries: &[super::Allowed]) {}
 
 /// Undoes `up`. Every step is attempted, whatever fails; problems are
 /// returned as warnings.
 pub fn down(state: &State, runtime_dir: &Path) -> Vec<String> {
-    // Closing the session removes the firewall rules.
-    FIREWALL.lock().unwrap().take();
+    undo(state, runtime_dir, false)
+}
+
+/// Undoes `up` but for the kill switch, whose filters stay (and its
+/// record, so `down` still lifts it).
+pub fn down_keeping_kill_switch(state: &State, runtime_dir: &Path) -> Vec<String> {
+    undo(state, runtime_dir, true)
+}
+
+fn undo(state: &State, runtime_dir: &Path, keep_kill_switch: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    // They'd outlive cloak.
+    if !keep_kill_switch && let Err(e) = super::wfp::remove() {
+        warnings.push(e.to_string());
+    }
     // The adapter takes its routes and DNS server with it when cloak exits;
     // these are for when it's still there.
     let idx = state.index.to_string();
@@ -241,6 +257,26 @@ pub fn down(state: &State, runtime_dir: &Path) -> Vec<String> {
         let _ = netsh(&["interface", "ipv4", "delete", "route", dest, &idx]);
     }
     let _ = run("ipconfig.exe", &["/flushdns"]);
-    let _ = std::fs::remove_file(super::state_path(runtime_dir));
-    Vec::new()
+    if !keep_kill_switch {
+        let _ = std::fs::remove_file(super::state_path(runtime_dir));
+    }
+    warnings
+}
+
+/// Puts the kill switch up with no adapter (only cloak itself and the
+/// local network get out), recorded so `down` lifts it: while cloak
+/// starts after a run that had it on, and when it can't. The filters are
+/// replaced in one transaction, so the old ones hold until then.
+pub fn hold_kill_switch(config: &Config) -> io::Result<()> {
+    let state = State {
+        interface: String::new(),
+        index: 0,
+    };
+    super::save(&config.network.runtime_dir, &state)?;
+    super::wfp::start(0, true, config.block_ipv6).map(drop)
+}
+
+/// Removes the kill switch whatever is recorded (`service uninstall`).
+pub fn remove_kill_switch() -> io::Result<()> {
+    super::wfp::remove()
 }

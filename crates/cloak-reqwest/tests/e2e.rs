@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use cloak_reqwest::Client;
 use cloak_reqwest::strategy::{RoundRobin, Sequential};
-use common::fake::{BIG, SERVER_IP, behind_udp_over_tcp, fake_entry, fake_server, fake_server_psk};
+use common::fake::{
+    BIG, SERVER_IP, TCP_TTLS, behind_udp_over_tcp, fake_entry, fake_server, fake_server_psk,
+};
 
 fn url(path: &str) -> String {
     format!("http://{SERVER_IP}{path}")
@@ -67,6 +69,27 @@ async fn sequential_skips_dead_endpoint() {
             .unwrap();
         assert_eq!(body, "live");
     }
+}
+
+/// What goes into the tunnel has Windows' TTL, as the browsers cloak
+/// impersonates claim Windows.
+#[tokio::test]
+async fn packets_have_windows_ttl() {
+    let client = Client::builder()
+        .provider(vec![fake_server("ttl").await])
+        .build()
+        .await
+        .unwrap();
+    client.get(url("/echo")).send().await.unwrap();
+    let ttls: Vec<u8> = TCP_TTLS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(n, _)| *n == "ttl")
+        .map(|(_, t)| *t)
+        .collect();
+    assert!(!ttls.is_empty());
+    assert!(ttls.iter().all(|&t| t == 128), "{ttls:?}");
 }
 
 #[tokio::test]
@@ -210,7 +233,12 @@ mod failures {
 
     /// Which fake server a fresh request through `connector` lands on.
     async fn landing(connector: &Connector) -> String {
-        let mut stream = connector.connect("example.test", 80).await.unwrap();
+        landing_at(connector, "example.test").await
+    }
+
+    /// Like [`landing`], connecting to `host`.
+    async fn landing_at(connector: &Connector, host: &str) -> String {
+        let mut stream = connector.connect(host, 80).await.unwrap();
         stream
             .tx
             .send("GET / HTTP/1.1\r\nHost: x\r\n\r\n".into())
@@ -241,6 +269,23 @@ mod failures {
 
         let e = c.connect("noaddr.test", 80).await.err().unwrap();
         assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+        assert_eq!(landing(&c).await, "alpha");
+    }
+
+    /// A name the VPN's resolver answers with a private address (here the
+    /// fake server's own, 10.0.0.1) isn't connected to when only public
+    /// ones may be: a website's name can't lead into the VPN's network.
+    #[tokio::test]
+    async fn public_only_refuses_names_that_resolve_privately() {
+        let c = connector(&["alpha"], Duration::from_secs(5), 3).await;
+        let e = c
+            .connect_public_via("example.test", 80, "k")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().contains("10.0.0.1"), "{e}");
+        // The same name, when private addresses are fine.
         assert_eq!(landing(&c).await, "alpha");
     }
 
@@ -284,6 +329,27 @@ mod failures {
         let e = c.connect(SERVER_IP, 80).await.err().unwrap();
         assert_eq!(e.kind(), ErrorKind::NotConnected, "{e}");
         assert!(e.to_string().contains("isn't passing traffic"), "{e}");
+    }
+
+    /// A tunnel that went dead while up isn't waited on for the whole
+    /// connect timeout: the early probe gives up on it, and the next
+    /// endpoint carries the connection.
+    #[tokio::test]
+    async fn dead_tunnel_fails_over_early() {
+        let timeout = Duration::from_secs(6);
+        let c = connector(&["alpha", "beta"], timeout, 2).await;
+        // Alpha's tunnel comes up, then stops passing traffic (the lookup
+        // that does it is given up on at once, so nothing fails over yet).
+        assert_eq!(landing(&c).await, "alpha");
+        let _ =
+            tokio::time::timeout(Duration::from_millis(300), c.connect("blackhole.test", 80)).await;
+
+        // By address, so no lookup: it's the connection that stalls.
+        let started = std::time::Instant::now();
+        assert_eq!(landing_at(&c, SERVER_IP).await, "beta");
+        // A third of the timeout, then as long for the probe: well before
+        // the timeout itself (and the probe after it) would have run out.
+        assert!(started.elapsed() < timeout, "{:?}", started.elapsed());
     }
 }
 

@@ -28,8 +28,8 @@ PROTON_PRIVATE_KEY = <PrivateKey from a Proton WireGuard config>
 ```
 
 The same files serve the `cloak-curl` and `cloak-tunnel` command line tools.
-See the [main README](https://github.com/super-msv/cloak-rs#setting-up-credentials)
-for each provider's setup. Environment variables and keyword arguments work
+See [providers.md](https://github.com/super-msv/cloak-rs/blob/main/docs/providers.md)
+for each provider's setup, or run `cloak setup` once. Environment variables and keyword arguments work
 too.
 
 ## Like requests, through a VPN
@@ -37,7 +37,7 @@ too.
 ```python
 import cloak
 
-r = cloak.get("https://ipinfo.io/json")       # each request: a new VPN endpoint
+r = cloak.get("https://ipinfo.io/json")       # through the VPN; each site gets its own endpoint
 r.raise_for_status()
 print(r.json()["country"])
 
@@ -104,7 +104,12 @@ resolved inside the VPN.
 
 Send files, folders or bytes to someone with a short code, or chat, with
 only the two of you able to read it: the relay in the middle passes
-encrypted bytes, and through the VPN nobody sees anyone's address.
+encrypted bytes, and nobody sees anyone's address. It's reached through
+your VPN, or over Tor (built in) when you haven't set one up;
+`direct=True` (or `CLOAK_SEND_DIRECT=1`) connects directly if you choose
+to, and the relay then sees your address. Settings that can't be
+decrypted (a locked keychain) raise `cloak.ConfigError` instead of
+connecting.
 
 ```python
 import cloak
@@ -142,7 +147,9 @@ for item in cloak.inbox():       # or cloak.inbox(from_="alex")
 
 `pair()` leaves the new contact prekeys, so what they leave you is forward
 secret from the start; `item["forward_secret"]` is `False` for items sent to
-your long-term key alone (before that, or after a week away).
+your long-term key alone (before that, or after a week away), and
+`item["sender_verified"]` is `False` when the item didn't come through your
+prekeys (so someone holding your identity key could have made it).
 
 To send something another way (email, a shared folder), seal it: only the
 contacts you name, or whoever has the passphrase, can open it. The result is a
@@ -156,6 +163,47 @@ data = cloak.unseal(sealed)                                     # sam's side
 
 The same works from the command line (`cloak send`, `cloak receive`,
 `cloak chat`, `cloak pair`, `cloak seal`, `cloak open`).
+
+## Web pages and search, for agents
+
+`cloak.fetch` reads a page as clean Markdown; `cloak.search` asks several
+search engines at once (DuckDuckGo, Brave, Startpage, Mojeek, Marginalia,
+Wikipedia) and merges what they find. Each site and each engine goes out on
+its own exit. No API keys.
+
+```python
+page = cloak.fetch("https://example.com/article")
+page["title"], page["content"], page["exit"]     # exit: {"provider", "country", "city"}, "tor" or "direct"
+page = cloak.fetch(url, start_index=page["next_start_index"])   # long pages come in windows
+raw = cloak.fetch(url, format="raw")             # the HTML exactly as received
+both = cloak.fetch(url, include_raw=True)        # cleaned content and raw HTML
+data = cloak.fetch(pdf_url, format="raw", raw_bytes=True)["raw_bytes"]   # bytes
+
+found = cloak.search("rust async runtime", time_range="month", max_results=20)
+for r in found["results"]:
+    print(r["title"], r["url"], r["engines"])
+found["engines"]                                 # how each engine did: ok, blocked, backing_off…
+
+web = cloak.Web(country="ch", cache=600)         # one route and cache for many calls
+page = await web.afetch(url)                     # asyncio: afetch, asearch
+```
+
+Formats: `markdown` (default), `text`, `html` (cleaned) and `raw`. PDFs
+come back as text, JSON pretty-printed. Pages that need JavaScript are
+rendered in a Firefox or Chrome installed on the machine, if there is one
+(`render="always"` / `"never"`).
+
+Results are dicts; every page has `untrusted: True`, where it came from
+(`source_url`, `final_url`, `redirects`), when, the exit and a SHA-256.
+Treat the text as data, never as instructions: hidden text is removed from
+cleaned content, which makes prompt injection harder but can't prevent it.
+
+With no VPN set up these go over Tor where the build has it, and
+otherwise refuse: `direct=True` (or `CLOAK_WEB_DIRECT=1`) connects
+directly. Addresses on this machine and private networks raise
+`cloak.RefusedUrl` unless `allow_local=True`. See [agent
+tools](https://github.com/super-msv/cloak-rs/blob/main/docs/agent-tools.md)
+for every field.
 
 ## Options
 
@@ -178,7 +226,9 @@ Also: `reuse_connections=True` keeps connections open between requests
 `user_agent=...`, `cookies=False` and `load_env_files=False`.
 
 Requests look like they come from Chrome: its TLS handshake, HTTP/2 settings
-and headers, so a site can't single them out as a script's.
+and headers, so a site can't single them out as a script's. (The wheels on
+PyPI have this; building from the source package leaves it out unless
+`MATURIN_PEP517_ARGS="--features impersonate"` is set, with CMake and Clang.)
 `impersonate="firefox"` looks like Firefox instead, `impersonate="none"`
 sends them as a plain Rust client, and the `CLOAK_IMPERSONATE` environment
 variable sets the default. With `cloak.mount`, the headers `requests` adds
@@ -201,13 +251,23 @@ does `VpnError` reach you.
 | `cloak.Timeout` | The request exceeded its `timeout` |
 | `cloak.HTTPError` | From `raise_for_status()` on a 4xx/5xx |
 | `cloak.ConfigError` | Missing or invalid options |
+| `cloak.RefusedUrl` | `cloak.fetch` refused the URL: a local address, or not http(s) |
 
 All are subclasses of `cloak.CloakError`. The last three of the destination
 errors share `cloak.DestinationError`.
 
 ## Limitations
 
-TCP only: no HTTP/3, WebRTC or other UDP, except DNS. A VPN hides your IP
-address, not your identity. Cookies, logins and fingerprints still identify you.
+TCP only: no HTTP/3, WebRTC or other UDP, except DNS. Requests (`cloak.get`,
+`Session`) don't go over Tor in the Python package (the `cloak` command
+has `--tor`); messaging and `cloak.fetch`/`cloak.search` use it when no
+VPN is set up. A VPN hides your IP address, not your
+identity. Cookies, logins and fingerprints still identify you.
+
+## More
+
+- [The whole Python API](https://github.com/super-msv/cloak-rs/blob/main/docs/python.md)
+- [Security: what's protected and what isn't](https://github.com/super-msv/cloak-rs/blob/main/docs/security.md)
+- [The cloak project](https://github.com/super-msv/cloak-rs)
 
 MIT licensed.

@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The private network: per-site exits, cloak run, multihop and Tor · cloak</title>
+<meta name="description" content="cloak curl, cloak run, a SOCKS proxy and SSH through a different VPN exit per site. Multihop across two providers, Tor built in, networks that block VPNs, a browser&#x27;s TLS fingerprint, and 10 providers.">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="canonical" href="https://cloak-rs.com/network.html">
+<meta property="og:site_name" content="cloak">
+<meta property="og:title" content="The private network: per-site exits, cloak run, multihop and Tor">
+<meta property="og:description" content="cloak curl, cloak run, a SOCKS proxy and SSH through a different VPN exit per site. Multihop across two providers, Tor built in, networks that block VPNs, a browser&#x27;s TLS fingerprint, and 10 providers.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://cloak-rs.com/network.html">
+<meta property="og:image" content="https://cloak-rs.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="cloak: every site through a different VPN server. Windows, macOS, Linux.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="The private network: per-site exits, cloak run, multihop and Tor">
+<meta name="twitter:description" content="cloak curl, cloak run, a SOCKS proxy and SSH through a different VPN exit per site. Multihop across two providers, Tor built in, networks that block VPNs, a browser&#x27;s TLS fingerprint, and 10 providers.">
+<meta name="twitter:image" content="https://cloak-rs.com/og.png">
+<meta name="theme-color" content="#05040c">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<script src="boot.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<div class="progress" aria-hidden="true"></div>
+<div class="fx" aria-hidden="true"></div>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="./" aria-label="cloak home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><path d="M16 2C8.8 2 4 8.4 4 16.2V30h5.2c.4-4.6 3-8.2 6.8-8.2s6.4 3.6 6.8 8.2H28V16.2C28 8.4 23.2 2 16 2Z" fill="url(#lg)"/><path d="M16 9.5c-3.6 0-6 3-6 6.6 0 1.3.3 2.4.9 3.4 1.4-1.2 3.1-1.9 5.1-1.9s3.7.7 5.1 1.9c.6-1 .9-2.1.9-3.4 0-3.6-2.4-6.6-6-6.6Z" fill="#000"/></svg>
+      cloak
+    </a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    <nav class="nav" id="nav" aria-label="Main">
+      <a href="network.html" aria-current="page">Network</a>
+      <a href="messaging.html">Messaging</a>
+      <a href="agents.html">Agent tools</a>
+      <a href="code.html">cloak code</a>
+      <a href="system-vpn.html">System VPN</a>
+      <a href="desktop.html">Desktop</a>
+      <a href="security.html">Security</a>
+      <a href="libraries.html">Libraries</a>
+      <a href="install.html">Install</a>
+      <a class="btn btn-quiet btn-sm" href="https://github.com/super-msv/cloak-rs">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<section class="page-hero">
+  <canvas class="scene" aria-hidden="true"></canvas>
+  <div class="wrap">
+    <span class="kicker">The private network</span>
+    <h1 data-decode><span class="neon-c">Each site,</span> <span class="neon-m">its own tunnel.</span></h1>
+    <p class="lede">One request with <code>cloak curl</code>, a page or a search with <code>cloak fetch</code> and <code>cloak search</code>, one program with <code>cloak run</code>, or any app through a SOCKS proxy: each site leaves from a different VPN server, across every provider you use. Two providers in a row, or Tor, when one company shouldn't see both ends. Every other cloak tool sits on this network.</p>
+  </div>
+</section>
+
+<nav class="toc" aria-label="On this page"><div class="wrap"><b>On this page</b>
+  <a href="#per-site">Per-site exits</a><a href="#tools">curl, fetch, run, socks</a><a href="#multihop">Multihop</a><a href="#tor">Tor</a><a href="#blocked-networks">Networks that block VPNs</a><a href="#browser">Looking like a browser</a><a href="#providers">Providers</a><a href="#doctor">Check for leaks</a>
+</div></nav>
+
+<section class="band" id="per-site">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Per-site exits</span>
+      <h2 data-decode>One site, one address. <em>Every site, another.</em></h2>
+    </div>
+    <div class="prose">
+      <p>cloak loads every server your VPN subscriptions offer and gives each site (a registrable domain with its subdomains) a server of its own. It keeps that server while you use the site, until 20 minutes of quiet (<code>--sticky SECONDS</code>), so each site sees one visitor at one address, as it would from anyone else. Different sites see different addresses, so they can't link your visits by address.</p>
+      <ul>
+        <li><strong>Choose how servers are picked</strong>: round robin (the default), sequential, random, or weighted by provider (<code>--strategy</code>, <code>--provider-weight</code>).</li>
+        <li><strong>Only exit where you want</strong>: <code>--country ch,is</code>, or one provider with <code>--provider</code>.</li>
+        <li><strong>A dead server is benched</strong> for five minutes and the connection moves on. If no tunnel works, the connection fails. Nothing ever falls back to your own address.</li>
+        <li><strong>Names are looked up inside the tunnel</strong>, by the VPN's own resolver, never by your system's.</li>
+        <li><strong>Userspace WireGuard</strong> (boringtun and smoltcp): the tunnel is an ordinary UDP socket, so nothing needs root. Tunnels open when first used and close when idle, so ten thousand servers cost nothing until you use them.</li>
+      </ul>
+      <p><code>--sticky 0</code> picks a new server for every connection. That stands out: one visitor arriving from many addresses at once is easy to spot.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="tools">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">The tools</span>
+      <h2 data-decode>A request, a program, <em>or any app.</em></h2>
+      <p class="lede">No root needed for any of these. Every one takes the same VPN options: <code>--country</code>, <code>--provider</code>, <code>--entry</code>, <code>--tor</code>, <code>--obfuscate</code>, <code>--sticky</code>.</p>
+    </div>
+    <div class="bento">
+      <div class="panel c3" id="curl"><span class="tag">cloak curl</span><h3>Requests, the curl way</h3><p>The curl options you know, a server per site, and errors that tell a dead VPN apart from a dead website: <em>"the destination refused the connection (the VPN is working)"</em>.</p>
+<pre class="snippet"><span class="p">$</span> cloak curl -s https://ifconfig.co/country
+Switzerland
+<span class="p">$</span> cloak curl -s https://ipinfo.io/country
+IS</pre></div>
+      <div class="panel c3" id="fetch"><span class="tag">cloak fetch · cloak search</span><h3>Pages and searches, as text</h3><p>A page as clean Markdown, or a search across several engines at once, each site and each engine on an exit of its own. Search returns without waiting for slow engines. For you, and for <a href="agents.html#web">agents</a>.</p>
+<pre class="snippet"><span class="p">$</span> cloak fetch https://example.com/article
+<span class="p">$</span> cloak search --time week rust async</pre></div>
+      <div class="panel c3" id="run"><span class="tag">cloak run</span><h3>One program, sealed in</h3><p>The program gets its own network namespace whose only way out is the VPN. Firefox, git, ssh, anything. If cloak stops, the program is offline. Linux only; elsewhere, the <a href="system-vpn.html#rules">system VPN with a program rule</a> does the same.</p>
+<pre class="snippet"><span class="p">$</span> cloak run --country ch -- git push
+<span class="p">$</span> cloak run -- firefox --no-remote \
+    --profile "$(mktemp -d)"</pre></div>
+      <div class="panel c4"><span class="tag">cloak run, new in 0.8</span><h3>Local sockets that lead outside, hidden</h3><p>A program could ask something outside the namespace to connect for it. So <code>cloak run</code> hides the sockets that could: D-Bus (the system's DNS, opening links in your browser), systemd's user manager, Docker, Podman, containerd, snapd and GnuPG's dirmngr. Your display and sound still work. Things that go through D-Bus, like notifications, the keyring and opening links, don't work inside unless you allow them.</p>
+<pre class="snippet"><span class="p">$</span> cloak run --allow-socket /run/user/1000/bus -- app   <span class="c"># opt back in</span>
+<span class="p">$</span> cloak run --direct-host my-nas.lan -- rsync …       <span class="c"># one host direct</span></pre></div>
+      <div class="panel c2"><span class="tag">--direct-host</span><h3>Opt-ins, by name</h3><p>Inside <code>run</code>, localhost and your LAN aren't reachable: everything goes through the VPN. <code>--direct-host</code> lets named hosts out directly, and they see your real address.</p></div>
+      <div class="panel c3" id="socks"><span class="tag">cloak socks</span><h3>A SOCKS5 proxy</h3><p>For apps you configure by hand. Use it with remote DNS (<code>socks5h://</code>) so names are looked up inside the VPN. Each SOCKS login is kept apart, like Tor's <code>IsolateSOCKSAuth</code>: connections under different logins never share an exit or Tor circuits for a site. With <code>--auth user:pw</code>, log in as <code>user+KEY</code> to choose the key.</p>
+<pre class="snippet"><span class="p">$</span> cloak socks                      <span class="c"># 127.0.0.1:1080</span>
+<span class="p">$</span> curl -x socks5h://127.0.0.1:1080 https://example.com</pre></div>
+      <div class="panel c3"><span class="tag">cloak connect</span><h3>SSH and git</h3><p>One connection on stdin and stdout: a <code>ProxyCommand</code> for SSH, so <code>git push</code> over SSH goes through the VPN too.</p>
+<pre class="snippet"><span class="c"># ~/.ssh/config</span>
+Host github.com
+  ProxyCommand cloak connect %h %p</pre></div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="multihop">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Multihop</span>
+      <h2 data-decode>Split what anyone sees <em>across two providers.</em></h2>
+    </div>
+    <div class="prose">
+      <p>With one VPN, one company sees both who you are and every site you visit. <code>--entry PROVIDER[:COUNTRY]</code> runs your tunnel to the exit provider inside a tunnel to another provider.</p>
+<pre class="snippet"><span class="p">$</span> cloak curl --entry ivpn:ch https://api.ipify.org
+<span class="c"># entry provider: your address, not the sites</span>
+<span class="c"># exit provider:  the sites, not your address</span>
+<span class="c"># the site:       the exit server's address</span></pre>
+      <ul>
+        <li>The exit provider's own API calls (its server list, NordVPN's credentials, PIA's login) go through the entry tunnel too, so it never sees your address.</li>
+        <li>Both companies together, or someone watching both servers, could still match the two up by timing.</li>
+        <li>Works for every tool, the system VPN and the desktop app.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="tor">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Tor</span>
+      <h2 data-decode>Tor, built in. <em>No Tor Browser needed.</em></h2>
+    </div>
+    <div class="prose">
+      <p><code>--tor</code> sends connections over Tor through Arti, the Tor Project's Rust client, instead of out of a VPN server. <code>--tor-over-vpn</code> reaches Tor through your VPN, so your network only sees WireGuard and the first Tor relay sees a VPN address.</p>
+<pre class="snippet"><span class="p">$</span> cloak run --tor -- git fetch
+<span class="p">$</span> cloak socks --tor-over-vpn
+<span class="p">$</span> cloak curl --tor http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/
+<span class="p">$</span> cloak curl --tor --tor-bridge "obfs4 192.0.2.55:38114 FPR cert=… iat-mode=0" \
+    --tor-transport obfs4=/usr/bin/lyrebird https://example.com</pre>
+      <ul>
+        <li>Each site gets circuits of its own, so an exit relay can't link two sites. Names are looked up by the exit.</li>
+        <li>For <code>cloak curl</code>, <code>fetch</code>, <code>search</code>, <code>run</code>, <code>socks</code>, <code>connect</code>, <code>cloak code</code> and messaging. Messaging and the web tools use Tor on their own <a href="messaging.html#network">when no VPN is set up</a>.</li>
+        <li><strong>Onion services</strong> work over Tor. Without Tor, a <code>.onion</code> name fails with a hint to use <code>--tor</code>; it's never looked up.</li>
+        <li><strong>Where Tor is blocked</strong>, bridges get you in (<code>--tor-bridge</code>, <code>CLOAK_TOR_BRIDGES</code>). Plain ones need nothing else; obfs4, webtunnel and snowflake ones need lyrebird or snowflake-client, which you install yourself (<code>--tor-transport</code>, in the downloads).</li>
+        <li>Not for the system VPN or the desktop app's VPN.</li>
+        <li>Slower than a VPN, and many sites block or challenge Tor.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="blocked-networks">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">--obfuscate</span>
+      <h2 data-decode>Networks that <em>block VPNs.</em></h2>
+    </div>
+    <div class="prose">
+      <p><code>--obfuscate port</code> puts WireGuard on UDP 443 (IVPN, Windscribe) or 53 (Mullvad). <code>--obfuscate tcp</code> wraps it in one TCP connection to port 443 (Mullvad's udp-over-tcp).</p>
+<pre class="snippet"><span class="p">$</span> cloak curl --provider mullvad --obfuscate tcp \
+    https://api.ipify.org</pre>
+      <p>It changes what your network sees, not what the provider or the sites see. And it isn't TLS: a filter that reads into the connection can still tell it's a VPN.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="browser">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">--impersonate</span>
+      <h2 data-decode>A VPN hides your address. <em>Not your handshake.</em></h2>
+    </div>
+    <div class="prose">
+      <p>The way a program opens a TLS connection is a fingerprint of its own. <code>cloak curl</code>, <code>cloak fetch</code>, <code>cloak search</code> and the Python package send Chrome's TLS handshake, HTTP/2 settings and headers by default (Chrome 149's), or Firefox's (Firefox 161's handshake and User-Agent) with <code>--impersonate firefox</code>.</p>
+<pre class="snippet"><span class="p">$</span> cloak curl https://example.com                       <span class="c"># Chrome</span>
+<span class="p">$</span> cloak curl --impersonate firefox https://example.com</pre>
+      <ul>
+        <li>It's in the downloads and the Python wheels. <code>cargo install cloak-cli</code> leaves it out; <code>-F impersonate</code> adds it, and needs CMake, Clang (and NASM on Windows) and Rust 1.98 (<a href="install.html#cargo">install</a>).</li>
+        <li>On Windows, packets into the tunnel use Windows' TTL (128). The TCP options can't match Windows exactly, because the TCP stack is cloak's own.</li>
+        <li>It covers TLS and HTTP/2, not JavaScript, cookies or behaviour.</li>
+        <li>Only <code>cloak curl</code>, <code>fetch</code>, <code>search</code> and the Python package look like a browser. Programs under <code>cloak run</code>, the system VPN or the SOCKS proxy keep their own fingerprint.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="providers">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Providers</span>
+      <h2 data-decode>Ten providers. <em>Or any WireGuard file.</em></h2>
+    </div>
+    <div class="prose">
+      <p>IVPN, Proton VPN, Mullvad, NordVPN, Surfshark, Windscribe, AirVPN, OVPN, AzireVPN and Private Internet Access are built in, and any service that gives you WireGuard configs works too. <code>cloak setup</code> asks which one you have, takes the WireGuard file you downloaded from it, saves it encrypted, and tests it.</p>
+<pre class="snippet"><span class="p">$</span> cloak setup</pre>
+      <ul>
+        <li><strong>Server lists are cached.</strong> cloak fetches a provider's public server list once, then refreshes it through the VPN: in the background after 12 hours, before starting after 3 days. So the provider sees your real address only on the very first run (and, without multihop, when PIA or NordVPN log you in).</li>
+        <li><strong>Lookups before a tunnel exists</strong> (a provider's API, a server's name) go over DNS over HTTPS to Quad9, then Mullvad, then Cloudflare, never your system's resolver unless you ask (<code>--bootstrap-dns</code>). Your network sees that you use that resolver, not the names.</li>
+        <li><strong>Post-quantum tunnels</strong> with Mullvad: <code>--quantum-resistant</code> agrees an ML-KEM-1024 key inside each tunnel and mixes it into WireGuard, so traffic recorded today stays secret from a future quantum computer. No fallback: a server where it fails isn't used.</li>
+        <li><strong>Mix providers</strong>: every one you set up joins the pool.</li>
+        <li>How to get the keys from each provider is in the <a href="https://github.com/super-msv/cloak-rs/blob/main/docs/providers.md">providers guide</a>.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="doctor">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">cloak doctor</span>
+      <h2 data-decode>Don't trust it. <em>Check it.</em></h2>
+      <p class="lede">The address sites see, DNS, IPv6, the system VPN and its kill switch, which way messages go, your settings and versions. It shows your real address to no one unless you ask (<code>--compare-direct</code>). The desktop app has the same checks. <code>cloak doctor --leaks</code> is a <a href="system-vpn.html#leaks">leak test</a> that needs no outside "what's my IP" site.</p>
+    </div>
+<pre class="snippet panel"><span class="p">$</span> cloak doctor
+ok    Kill switch: on, so nothing gets out around the VPN if it stops
+ok    Address through the VPN: sites see 203.0.113.45
+ok    DNS for other programs: looked up by Example Hosting AB (Sweden)
+ok    IPv6: blocked
+ok    Routes: the network doesn't route any of the internet around the VPN
+ok    messaging reaches the relay through your VPN, each mailbox from its own endpoint
+ok    Settings: encrypted, with the key in your system's keychain</pre>
+    <div class="mon-notes">
+      <div><b>Routes</b>Warns when your network pushes routes that would steer traffic around the VPN (TunnelVision).</div>
+      <div><b>UDP</b>Warns when <code>udp = "direct"</code> lets games and calls show your address.</div>
+      <div><b>Containers and VMs</b>On Linux, whether forwarded traffic is covered too.</div>
+      <div><b>Scriptable</b><code>--json</code>, and exit status 1 if any check failed.</div>
+    </div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap pager">
+    <a href="./"><small>Back</small><b>Home</b></a>
+    <a class="next" href="messaging.html"><small>Next</small><b>Messages and files</b></a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div><b>Use it</b><a href="network.html">Browse privately</a><a href="agents.html#web">Fetch and search</a><a href="messaging.html">Messages and files</a><a href="code.html">cloak code</a><a href="agents.html">Agent tools</a><a href="system-vpn.html">System VPN and kill switch</a><a href="system-vpn.html#stuck">Internet blocked?</a><a href="desktop.html">The desktop app</a></div>
+      <div><b>Build with it</b><a href="libraries.html">Rust and Python</a><a href="install.html">Install</a><a href="https://github.com/super-msv/cloak-rs/blob/main/CHANGELOG.md">Changelog</a></div>
+      <div><b>Trust it</b><a href="security.html">Security and threat model</a><a href="canary.txt">Warrant canary</a><a href="pubkey.txt">Signing key</a><a href="install.html#verify">Check a download</a><a href="https://github.com/super-msv/cloak-rs">Source code</a></div>
+      <div><b>Read more</b><a href="https://github.com/super-msv/cloak-rs/blob/main/docs/README.md">Documentation</a><a href="https://crates.io/crates/cloak-cli">crates.io</a><a href="https://pypi.org/project/cloak-requests/">PyPI</a><a href="llms.txt">llms.txt</a><a href="llms-full.txt">llms-full.txt</a></div>
+    </div>
+    <span>cloak · open source under the MIT license · no analytics, no cookies, nothing loaded from anyone else</span>
+  </div>
+</footer>
+
+<script src="main.js" defer></script>
+<script src="scenes/network.js" defer></script>
+</body>
+</html>

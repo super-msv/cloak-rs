@@ -41,6 +41,10 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Format
         run: cargo fmt --all --check
+      - name: Documentation links
+        # Crate READMEs (shown on crates.io and docs.rs) need absolute links;
+        # every relative link and anchor in the docs must lead somewhere.
+        run: python3 contrib/check-links.py
       - name: Lint
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test
@@ -48,8 +52,7 @@ jobs:
           set -o pipefail
           if ! cargo test --workspace 2>&1 | tee test.log; then
             # Failures as an annotation, readable without signing in.
-            msg=$(grep -E -A25 "panicked|^failures:|FAILED|error(\[|:)" test.log | head -150 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=cargo test::${msg}"
+            sh contrib/ci-failures.sh "cargo test" test.log
             exit 1
           fi
 
@@ -103,7 +106,7 @@ jobs:
       matrix:
         os: [windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 80
     defaults:
       run:
         shell: bash
@@ -119,13 +122,22 @@ jobs:
           rustup component add clippy
           cargo clippy --workspace --exclude cloak-py --all-targets --all-features -- -D warnings
       - name: Test
+        id: test
+        timeout-minutes: 55
         run: |
           set -o pipefail
           if ! cargo test --workspace --exclude cloak-py --no-fail-fast 2>&1 | tee test.log; then
-            msg=$(grep -E -A25 "panicked|^failures:|FAILED|error(\[|:)" test.log | head -150 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=cargo test (${{ matrix.os }})::${msg}"
+            sh contrib/ci-failures.sh "cargo test (${{ matrix.os }})" test.log
             exit 1
           fi
+      - name: Tests that ran long
+        # A test that hangs is named here: the step above stops at its
+        # time limit without a summary of its own.
+        if: always() && steps.test.outcome != 'success'
+        run: |
+          [ -f test.log ] || exit 0
+          msg=$( (grep -a -E "Running |running for over" test.log; echo "last lines:"; tail -40 test.log) | tail -120 | LC_ALL=C sed 's/%/%25/g' | LC_ALL=C awk '{printf "%s%%0A", $0}') || true
+          echo "::warning title=tests that ran long (${{ matrix.os }})::${msg}"
 
   # cloak-vpn for real on throwaway Windows and macOS runners: the adapter,
   # routes, DNS and kill switch of the runner itself, with a fake VPN server.

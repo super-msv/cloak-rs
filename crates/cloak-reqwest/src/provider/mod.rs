@@ -8,12 +8,11 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 
-use serde::de::DeserializeOwned;
-
 use crate::{Endpoint, Error, Result};
 
 mod airvpn;
 mod azirevpn;
+mod fetch;
 mod ivpn;
 mod mullvad;
 mod nordvpn;
@@ -27,6 +26,8 @@ mod windscribe;
 
 pub use airvpn::AirVpn;
 pub use azirevpn::AzireVpn;
+pub use fetch::{FRESH, Fetch, STALE, cache_dir};
+pub(crate) use fetch::{Stale, refresh_through};
 pub use ivpn::Ivpn;
 pub use mullvad::Mullvad;
 pub use nordvpn::NordVpn;
@@ -38,18 +39,31 @@ pub use surfshark::Surfshark;
 pub use wg_quick::WgQuick;
 pub use windscribe::Windscribe;
 
+/// A boxed, sendable future, as [`Provider::endpoints`] returns.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// A VPN provider: turns credentials into the list of servers that can be used.
 ///
-/// `http` is a plain client (no VPN) for fetching server lists.
+/// `fetch` reaches the provider's API (directly, or through a tunnel) and
+/// caches public server lists ([`Fetch::json`]).
 pub trait Provider: Send + Sync + 'static {
-    fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>>;
+    /// Fetches the servers (if needed) and returns one endpoint per server.
+    /// `fetch` reaches the provider's API: directly, or through a tunnel
+    /// (with multihop, the entry's).
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>>;
+
+    /// The name its endpoints carry ([`Endpoint::provider`]), if it's
+    /// known before they're fetched. With multihop, a provider that isn't
+    /// the entry and says so here reaches its API through the entry
+    /// tunnel; others (offline ones, like config files) are asked first.
+    fn name(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Endpoints listed up front are a provider too.
 impl Provider for Vec<Endpoint> {
-    fn endpoints<'a>(&'a self, _: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+    fn endpoints<'a>(&'a self, _: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
         Box::pin(async move { Ok(self.clone()) })
     }
 }
@@ -80,17 +94,6 @@ pub(crate) fn parse_addresses(provider: &str, text: &str) -> Result<Vec<IpAddr>>
     Ok(addresses)
 }
 
-/// GETs `url` and decodes the JSON body.
-pub(crate) async fn get_json<T: DeserializeOwned>(http: &reqwest::Client, url: &str) -> Result<T> {
-    Ok(http
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
-}
-
 /// ISO 3166 codes as providers spell them: uppercase, and `UK` is `GB`.
 pub(crate) fn iso_country(code: &str) -> String {
     match code.to_ascii_uppercase().as_str() {
@@ -99,22 +102,35 @@ pub(crate) fn iso_country(code: &str) -> String {
     }
 }
 
-/// Resolves server hostnames (outside any tunnel, like `wg-quick` does),
-/// concurrently. Prefers an IPv4 address. Names that do not resolve are left
-/// out, with a warning.
-pub(crate) async fn resolve_hosts(
+/// How servers' names are looked up before a tunnel exists.
+#[derive(Clone)]
+pub(crate) enum Lookup {
+    /// Around a kill switch.
+    Bootstrap(crate::Bootstrap),
+    /// From this machine: over DNS over HTTPS, or the system's resolver.
+    Names(crate::doh::Names),
+}
+
+/// Resolves server hostnames concurrently; see [`Fetch::resolve_hosts`].
+pub(crate) async fn resolve_hosts_with(
     hosts: impl IntoIterator<Item = String>,
+    lookup: Lookup,
 ) -> HashMap<String, IpAddr> {
     let mut tasks = tokio::task::JoinSet::new();
     for host in hosts {
+        let lookup = lookup.clone();
         tasks.spawn(async move {
-            let addrs: Vec<IpAddr> = match tokio::net::lookup_host((host.as_str(), 0)).await {
-                Ok(addrs) => addrs.map(|a| a.ip()).collect(),
-                Err(e) => {
-                    tracing::warn!("cannot resolve VPN server {host}: {e}");
-                    Vec::new()
-                }
+            let found: std::io::Result<Vec<IpAddr>> = match &lookup {
+                Lookup::Bootstrap(b) => b
+                    .resolve(&host)
+                    .await
+                    .map(|v| v.into_iter().map(IpAddr::V4).collect()),
+                Lookup::Names(names) => names.lookup(&host).await,
             };
+            let addrs = found.unwrap_or_else(|e| {
+                tracing::warn!("cannot resolve VPN server {host}: {e}");
+                Vec::new()
+            });
             let ip = addrs
                 .iter()
                 .find(|ip| ip.is_ipv4())

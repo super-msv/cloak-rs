@@ -3,12 +3,17 @@ name = "cloak-policy"
 description = "Connection rules and DNS blocklists (ads, trackers, GAFAM, …) shared by the cloak tools"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-readme.workspace = true
+readme = "README.md"
 keywords.workspace = true
 categories = ["network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 cli = ["dep:clap"]
@@ -21,6 +26,7 @@ tokio = { workspace = true, features = ["fs"] }
 tracing.workspace = true
 
 [dev-dependencies]
+serde_json = "1"
 tokio = { workspace = true, features = ["macros", "rt"] }
 toml = "1.2.3"
 

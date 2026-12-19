@@ -1,6 +1,6 @@
 use rand::seq::SliceRandom;
 
-use super::{BoxFuture, Provider};
+use super::{BoxFuture, Fetch, Provider};
 use crate::{Endpoint, Result};
 
 /// A provider whose servers come in random order. See [`ProviderExt::shuffled`].
@@ -8,9 +8,13 @@ use crate::{Endpoint, Result};
 pub struct Shuffled<P>(pub P);
 
 impl<P: Provider> Provider for Shuffled<P> {
-    fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+    fn name(&self) -> Option<&str> {
+        self.0.name()
+    }
+
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
         Box::pin(async move {
-            let mut endpoints = self.0.endpoints(http).await?;
+            let mut endpoints = self.0.endpoints(fetch).await?;
             endpoints.shuffle(&mut rand::rng());
             Ok(endpoints)
         })

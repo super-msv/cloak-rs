@@ -33,7 +33,11 @@ enum Command {
         encrypted bytes, and through the VPN, neither side sees the other's address.\n\n\
         With --to, it goes straight to them if they're waiting (`cloak receive`), and \
         otherwise into their mailbox on the relay (encrypted, up to 32 MB, kept 7 days) \
-        for `cloak receive` to collect."
+        for `cloak receive` to collect.\n\n\
+        Metadata is removed from a copy first (your file stays as it is): GPS position, \
+        camera and times from photos, author and software from PDFs and office files; a \
+        folder goes without its files' times, owners and permissions. It says what was \
+        removed; --keep-metadata sends everything as it is."
     )]
     Send {
         /// What to send: a file, a folder, or `-` for stdin.
@@ -45,6 +49,19 @@ enum Command {
         /// in their mailbox.
         #[arg(long, requires = "to")]
         wait: bool,
+        /// With --to: don't leave it in their mailbox unless it's forward
+        /// secret (only their prekeys can open it).
+        #[arg(long, requires = "to")]
+        require_fs: bool,
+        /// Send it as it is: don't remove metadata (GPS position, camera,
+        /// author...), file times or permissions.
+        #[arg(long)]
+        keep_metadata: bool,
+        /// Pad what's sent live to one of a few sizes (Padmé: at most 12%
+        /// more), so its size on the wire says less about what it is. Items
+        /// left in a mailbox always are.
+        #[arg(long)]
+        pad: bool,
         #[command(flatten)]
         link: LinkArgs,
     },
@@ -90,6 +107,19 @@ enum Command {
     Chat {
         /// The code of a chat to join, or a contact's name.
         code: Vec<String>,
+        /// Cover traffic: send at random moments, SECONDS apart on average
+        /// (default 1), dummy messages when you aren't typing, so nobody
+        /// watching can tell when you write. Costs about 1 MB an hour each
+        /// way at the default, and a message waits for its moment. It
+        /// doesn't hide that you're in a chat.
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            num_args = 0..=1,
+            default_missing_value = "1",
+            env = "CLOAK_COVER"
+        )]
+        cover: Option<f64>,
         #[command(flatten)]
         link: LinkArgs,
     },
@@ -99,11 +129,16 @@ enum Command {
         your contact runs `cloak receive --from` with your name, and can come back \
         while this keeps running. Only this one port is reachable, nothing else.")]
     Share {
-        /// The port to share, like 8080 (or HOST:PORT, like 192.168.1.5:22).
+        /// The port to share, like 8080 (or HOST:PORT on your network, like
+        /// 192.168.1.5:22).
         port: String,
         /// Share with this contact (see `cloak pair`) instead of with a code.
         #[arg(long, value_name = "NAME")]
         to: Option<String>,
+        /// Allow a HOST:PORT outside your network: it's looked up and
+        /// reached from your own address, not through the VPN.
+        #[arg(long)]
+        direct_target: bool,
         #[command(flatten)]
         link: LinkArgs,
     },
@@ -134,7 +169,9 @@ enum Command {
         `cloak open` opens it, and so does the age tool. `--to me` seals it for \
         yourself. Your age keys, for people who use age, are in `cloak contacts`. \
         It's sealed with post-quantum keys (age1pq1...) when everyone's is known: a \
-        contact's comes with their prekeys, once you've sent them something."
+        contact's comes with their prekeys, once you've sent them something.\n\n\
+        Metadata (GPS position, camera, author...) is removed from what's sealed, not \
+        from your file; --keep-metadata seals it as it is."
     )]
     Seal {
         /// The file to seal (`-` for stdin).
@@ -149,6 +186,10 @@ enum Command {
         /// Where to write it (`-` for stdout). Default: FILE.age.
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Seal it as it is: don't remove metadata (GPS position, camera,
+        /// author...).
+        #[arg(long)]
+        keep_metadata: bool,
     },
     /// Open a file sealed for you (or with a passphrase)
     Open {
@@ -169,6 +210,10 @@ enum Command {
         name: String,
         /// The message.
         text: Vec<String>,
+        /// Don't leave it unless it's forward secret (only their prekeys
+        /// can open it).
+        #[arg(long)]
+        require_fs: bool,
         #[command(flatten)]
         link: LinkArgs,
     },
@@ -191,6 +236,11 @@ enum Command {
     Contacts {
         #[command(subcommand)]
         action: Option<ContactsAction>,
+    },
+    /// Your identity key: show it, or change it (`cloak identity rotate`)
+    Identity {
+        #[command(subcommand)]
+        action: Option<IdentityAction>,
     },
     /// Back up your identity, contacts and groups to a file, encrypted with a passphrase
     #[command(after_help = "The passphrase is asked for (or $CLOAK_PASSPHRASE). \
@@ -283,6 +333,35 @@ enum DevicesAction {
         #[command(flatten)]
         link: LinkArgs,
     },
+    /// This identity's devices, as this one knows them
+    List,
+    /// Unlink one of your other devices: your contacts stop sending to it
+    #[command(
+        after_help = "It still has your identity key, so it could still read what's \
+        sent to your long-term key, and pose as you: if it's lost or stolen, start a new \
+        identity (and pair again) rather than rely on this."
+    )]
+    Remove {
+        /// The device's ID, or the start of it (see `cloak devices list`).
+        id: String,
+        #[command(flatten)]
+        link: LinkArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum IdentityAction {
+    /// Change your identity key, keeping your contacts and groups
+    #[command(after_help = "Each contact (and group member) gets the new key in a \
+        message from the old one, and keeps you as the contact they verified, with a new \
+        safety number; your linked devices get it too. The old key reads what was sent \
+        to it for 7 days more, then it's deleted. Run it again to reach anyone it \
+        couldn't. Do it when you fear your key leaked: whoever has the old key can no \
+        longer read what's sent to you once your contacts have the new one.")]
+    Rotate {
+        #[command(flatten)]
+        link: LinkArgs,
+    },
 }
 
 #[derive(Subcommand)]
@@ -311,8 +390,15 @@ struct LinkArgs {
     /// The relay to use.
     #[arg(long, env = "CLOAK_RELAY", default_value = net::DEFAULT_RELAY)]
     relay: String,
-    /// Reach the relay directly, not through the VPN.
-    #[arg(long)]
+    /// Reach the relay directly, not through the VPN or Tor: the relay
+    /// then sees your address (never your content). Without it and with no
+    /// VPN set up, messaging goes over Tor.
+    #[arg(
+        long,
+        env = "CLOAK_SEND_DIRECT",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new()
+    )]
     direct: bool,
     /// Show what's going on.
     #[arg(short, long)]
@@ -338,32 +424,100 @@ impl LinkArgs {
         if self.direct && self.tor.enabled() {
             return Err("--direct and --tor don't go together: pick one".into());
         }
-        if self.direct {
-            return Ok(Link::new(relay, Route::Direct));
+        let builder = self.tor.builder(&self.vpn);
+        // Asked for Tor over the VPN, without one: an error, not Tor alone.
+        if let Err(e) = &builder
+            && self.tor.enabled()
+            && !self.direct
+        {
+            return Err(e.clone());
         }
-        let builder = match self.tor.builder(&self.vpn) {
-            Ok(b) => b,
-            // Asked for Tor over the VPN: never fall back to a direct link.
-            Err(e) if self.tor.enabled() => return Err(e),
-            Err(e) if e.starts_with("no VPN configured") && cloak_reqwest::envfile::locked() => {
-                return Err(
-                    "your VPN settings couldn't be decrypted (see the warnings above), \
-                     so not connecting directly"
-                        .into(),
-                );
+        let route = match net::plan(self.direct, builder, cloak_reqwest::envfile::locked())? {
+            net::Plan::Direct => Route::Direct,
+            net::Plan::Configured(builder) => {
+                let connector = builder.build_connector().await.map_err(|e| e.to_string())?;
+                Route::Vpn(Arc::new(connector))
             }
-            Err(e) if e.starts_with("no VPN configured") => {
-                eprintln!(
-                    "note: no VPN set up (`cloak setup`), so the relay sees your address. \
-                     The content is end to end encrypted either way."
-                );
-                return Ok(Link::new(relay, Route::Direct));
+            net::Plan::Tor => {
+                if self.verbose {
+                    eprintln!(
+                        "note: no VPN set up (`cloak setup`), so reaching the relay over Tor \
+                         (--direct connects directly)"
+                    );
+                }
+                Route::tor().await?
             }
-            Err(e) => return Err(e),
         };
-        let connector = builder.build_connector().await.map_err(|e| e.to_string())?;
-        Ok(Link::new(relay, Route::Vpn(Arc::new(connector))))
+        Ok(Link::new(relay, route))
     }
+}
+
+/// Which way messaging (send, receive, chat) would reach the relay with
+/// these VPN settings and the environment (`CLOAK_TOR`,
+/// `CLOAK_SEND_DIRECT`), for `cloak doctor`: a description, and whether it
+/// hides your address from the relay. Err: it wouldn't connect.
+pub fn messaging_path(vpn: &VpnArgs) -> Result<(String, bool), String> {
+    #[derive(Parser)]
+    struct Env {
+        #[arg(
+            long,
+            env = "CLOAK_SEND_DIRECT",
+            action = clap::ArgAction::SetTrue,
+            value_parser = clap::builder::FalseyValueParser::new()
+        )]
+        direct: bool,
+        #[command(flatten)]
+        tor: TorArgs,
+    }
+    let env = Env::try_parse_from(["cloak"]).map_err(|e| e.to_string())?;
+    let builder = env.tor.builder(vpn);
+    if let Err(e) = &builder
+        && env.tor.enabled()
+        && !env.direct
+    {
+        return Err(format!("messaging won't connect: {e}"));
+    }
+    match net::plan(env.direct, builder, cloak_reqwest::envfile::locked()) {
+        Ok(net::Plan::Direct) => Ok((
+            "messaging connects to the relay directly (CLOAK_SEND_DIRECT is set): the relay \
+             sees your address, never your content"
+                .into(),
+            false,
+        )),
+        Ok(net::Plan::Configured(_)) if env.tor.enabled() => Ok((
+            "messaging reaches the relay over Tor (CLOAK_TOR or CLOAK_TOR_OVER_VPN is set)".into(),
+            true,
+        )),
+        Ok(net::Plan::Configured(_)) => Ok((
+            "messaging reaches the relay through your VPN, each mailbox from its own endpoint"
+                .into(),
+            true,
+        )),
+        Ok(net::Plan::Tor) if cfg!(feature = "tor") => Ok((
+            "no VPN set up: messaging reaches the relay over Tor, each mailbox on its own \
+             circuits (--direct or CLOAK_SEND_DIRECT=1 connects directly)"
+                .into(),
+            true,
+        )),
+        Ok(net::Plan::Tor) => Err(format!(
+            "no VPN set up and no Tor in this build: messaging won't connect; {}",
+            net::DIRECT_HINT
+        )),
+        Err(e) => Err(format!("messaging won't connect: {e}")),
+    }
+}
+
+/// The names (and aliases) of the commands [`main_from`] takes, so a
+/// command line that hands them on can check it hands on all of them.
+#[doc(hidden)]
+pub fn command_names() -> Vec<String> {
+    use clap::CommandFactory;
+    Cli::command()
+        .get_subcommands()
+        .flat_map(|c| {
+            std::iter::once(c.get_name().to_string()).chain(c.get_all_aliases().map(String::from))
+        })
+        .collect()
 }
 
 /// Runs the command line: `args` is `cloak <send|receive|chat|relay> …`.
@@ -400,8 +554,22 @@ async fn run(command: Command) -> Result<(), String> {
             path,
             to,
             wait,
+            require_fs,
+            keep_metadata,
+            pad,
             link,
-        } => send(&path, to.as_deref(), wait, &link).await,
+        } => {
+            send(
+                &path,
+                to.as_deref(),
+                wait,
+                require_fs,
+                keep_metadata,
+                pad,
+                &link,
+            )
+            .await
+        }
         Command::Receive {
             watch: true,
             from,
@@ -446,7 +614,7 @@ async fn run(command: Command) -> Result<(), String> {
                         return receive_offer(session, offer, output, yes, port).await;
                     }
                     // Left in the mailbox (they found nobody waiting).
-                    open = mailbox::changed(&mut watcher, mailbox::recheck()) => {
+                    open = mailbox::changed(&mut watcher, mailbox::recheck(), mailbox::Pace::Background) => {
                         if !open {
                             watcher = mailbox::Watcher::open(&link, &me, &them).await.ok();
                         }
@@ -502,7 +670,12 @@ async fn run(command: Command) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Message { name, text, link } => {
+        Command::Message {
+            name,
+            text,
+            require_fs,
+            link,
+        } => {
             let text = if text.is_empty() {
                 if io::stdin().is_terminal() {
                     return Err("type the message after the name, or pipe it in".into());
@@ -529,7 +702,17 @@ async fn run(command: Command) -> Result<(), String> {
             }
             let (me, them) = (me()?, contact(&name)?);
             let link = link.link().await?;
-            mailbox::leave(&link, &me, &them, Content::Message(&text), &mut |_, _| {}).await?;
+            let d = mailbox::leave_checked(
+                &link,
+                &me,
+                &them,
+                Content::Message(&text),
+                None,
+                require_fs,
+                &mut |_, _| {},
+            )
+            .await?;
+            warn_delivery(&d, &them.name);
             eprintln!("Left for {}, end to end encrypted.", them.name);
             eprintln!("{MAILBOX_NOTE}");
             Ok(())
@@ -542,9 +725,21 @@ async fn run(command: Command) -> Result<(), String> {
             link,
             ..
         } => receive(&code.join("-"), output, yes, port, &link).await,
-        Command::Share { port, to, link } => share(&port, to.as_deref(), &link).await,
-        Command::Chat { code, link } if code.is_empty() => host_chat(&link).await,
-        Command::Chat { code, link } => {
+        Command::Share {
+            port,
+            to,
+            direct_target,
+            link,
+        } => share(&port, to.as_deref(), direct_target, &link).await,
+        Command::Chat { cover, .. } if cover.is_some_and(|s| !(s.is_finite() && s > 0.0)) => {
+            Err("--cover takes a number of seconds, like 1 or 0.5".into())
+        }
+        Command::Chat { code, link, cover } if code.is_empty() => {
+            crate::cover::configure(cover.map(std::time::Duration::from_secs_f64));
+            host_chat(&link).await
+        }
+        Command::Chat { code, link, cover } => {
+            crate::cover::configure(cover.map(std::time::Duration::from_secs_f64));
             let arg = code.join("-");
             match Code::parse(&arg) {
                 Ok(_) => receive(&arg, None, true, None, &link).await,
@@ -559,7 +754,8 @@ async fn run(command: Command) -> Result<(), String> {
             to,
             passphrase,
             output,
-        } => seal(&file, &to, passphrase, output),
+            keep_metadata,
+        } => seal(&file, &to, passphrase, output, keep_metadata),
         Command::Open { file, output } => open_sealed(&file, output),
         Command::Group { action } => group_command(action).await,
         Command::Devices { action: None } => {
@@ -585,6 +781,38 @@ async fn run(command: Command) -> Result<(), String> {
                     link,
                 }),
         } => link_device(&code.join("-"), replace, &link).await,
+        Command::Devices {
+            action: Some(DevicesAction::List),
+        } => {
+            for d in crate::prekey::devices(&store()?)? {
+                if d.this {
+                    println!("{}  this device", d.id);
+                } else {
+                    println!("{}  last seen {}", d.id, ago(d.seen));
+                }
+            }
+            Ok(())
+        }
+        Command::Devices {
+            action: Some(DevicesAction::Remove { id, link }),
+        } => {
+            let dir = store()?;
+            let id = crate::prekey::remove_device(&dir, &id)?;
+            // New prekeys that say so, now.
+            let me = me()?;
+            let link = link.link().await?;
+            for p in crate::group::people(&dir, &me)? {
+                if let Err(e) = mailbox::publish_prekeys(&link, &me, &p, &dir).await {
+                    eprintln!("cloak: warning: telling {}: {e}", p.name);
+                }
+            }
+            eprintln!(
+                "Unlinked {id}: your contacts stop sending to it once they next send you \
+                 something. It still has your identity key: if it's lost or stolen, start a \
+                 new identity rather than rely on this."
+            );
+            Ok(())
+        }
         Command::Contacts { action: None } => list_contacts(),
         Command::Contacts {
             action: Some(ContactsAction::Remove { name }),
@@ -607,6 +835,25 @@ async fn run(command: Command) -> Result<(), String> {
             Some(g) => group_timer(g, time.as_deref(), &link).await,
             None => contact_timer(&name, time.as_deref(), &link).await,
         },
+        Command::Identity { action: None } => {
+            let me = me()?;
+            println!("{}", mailbox::hex(me.public()));
+            eprintln!(
+                "(your identity key; for sealing with the age tool: {})",
+                crate::seal::recipient(me.public())
+            );
+            if let Some(until) = me.previous_until() {
+                eprintln!(
+                    "Your key changed: the old one reads what was sent to it until {}, then \
+                     it's deleted.",
+                    crate::rotate::date(until)
+                );
+            }
+            Ok(())
+        }
+        Command::Identity {
+            action: Some(IdentityAction::Rotate { link }),
+        } => rotate_identity(&link).await,
         Command::Backup { file } => backup(&file),
         Command::Restore { file, force } => restore(&file, force),
         Command::Relay { listen, storage } => {
@@ -671,8 +918,53 @@ fn end_progress() {
     }
 }
 
-async fn send(path: &str, to: Option<&str>, wait: bool, args: &LinkArgs) -> Result<(), String> {
+/// Warns when something left for `name` isn't forward secret though it
+/// should have been (their prekeys expired).
+fn warn_delivery(d: &mailbox::Delivery, name: &str) {
+    if let Some(w) = d.warning(name) {
+        eprintln!(
+            "cloak: warning: {w}. (--require-fs refuses to send in that case: wait until \
+             they've been online.)"
+        );
+    }
+}
+
+/// How an item that was left for you came, when it's worth saying: not
+/// forward secret, or from a sender it can't be sure of.
+fn how_it_came(c: &mailbox::Collected) -> &'static str {
+    match (c.forward_secret, c.sender_verified) {
+        (true, _) => "",
+        (false, true) => ", not forward secret",
+        (false, false) => ", not forward secret, sender unverified",
+    }
+}
+
+/// `source` with its metadata removed (unless `keep`), saying what was.
+fn without_metadata(source: Source, keep: bool) -> Result<Source, String> {
+    if keep {
+        return Ok(source);
+    }
+    let (out, reports) = source.stripped()?;
+    for line in crate::strip::lines(&reports) {
+        eprintln!("{line}");
+    }
+    if reports.iter().any(|r| !r.removed.is_empty()) {
+        eprintln!("(from a copy: your file is unchanged. --keep-metadata sends it as it is.)");
+    }
+    Ok(out)
+}
+
+async fn send(
+    path: &str,
+    to: Option<&str>,
+    wait: bool,
+    require_fs: bool,
+    keep_metadata: bool,
+    pad: bool,
+    args: &LinkArgs,
+) -> Result<(), String> {
     let source = Source::from_arg(path).map_err(|e| e.to_string())?;
+    let source = without_metadata(source, keep_metadata)?;
     let offer = source.offer().map_err(|e| e.to_string())?;
     if let Some(g) = to.and_then(|t| t.strip_prefix('@')) {
         let group = group_named(g)?;
@@ -684,7 +976,7 @@ async fn send(path: &str, to: Option<&str>, wait: bool, args: &LinkArgs) -> Resu
                 d
             }
             Source::Bytes { data, .. } => data.to_vec(),
-            Source::Folder(_) => {
+            Source::Folder(_) | Source::StrippedFolder(_) => {
                 return Err("a folder can't go to a group yet: zip it, or send it to each".into());
             }
         };
@@ -714,11 +1006,19 @@ async fn send(path: &str, to: Option<&str>, wait: bool, args: &LinkArgs) -> Resu
                         ));
                     }
                     let mut progress = progress();
-                    let result =
-                        mailbox::leave(&link, &me, &them, Content::Source(&source), &mut progress)
-                            .await;
+                    let content = Content::Source(&source);
+                    let result = mailbox::leave_checked(
+                        &link,
+                        &me,
+                        &them,
+                        content,
+                        None,
+                        require_fs,
+                        &mut progress,
+                    )
+                    .await;
                     end_progress();
-                    result?;
+                    warn_delivery(&result?, &them.name);
                     eprintln!(
                         "{} isn't online, so it's waiting in their mailbox (end to end encrypted) \
                          until they run `cloak receive`.",
@@ -750,6 +1050,10 @@ async fn send(path: &str, to: Option<&str>, wait: bool, args: &LinkArgs) -> Resu
         }
     };
     eprintln!("Connected, end to end encrypted.");
+    session.pad_total(pad);
+    if pad && !session.pads_total() {
+        eprintln!("(not padded: the other side's cloak is older than 0.8)");
+    }
     let mut progress = progress();
     let result = transfer::send(&mut session, &source, &mut progress).await;
     end_progress();
@@ -795,18 +1099,15 @@ async fn receive(
 
 /// `cloak share`: offers a port, to a contact (again each time they come)
 /// or with a code (once).
-async fn share(port: &str, to: Option<&str>, args: &LinkArgs) -> Result<(), String> {
-    let (target, label) = match port.parse::<u16>() {
-        Ok(p) => (format!("127.0.0.1:{p}"), p.to_string()),
-        Err(_)
-            if port
-                .rsplit_once(':')
-                .is_some_and(|(_, p)| p.parse::<u16>().is_ok()) =>
-        {
-            (port.to_string(), port.to_string())
-        }
-        Err(_) => return Err(format!("{port}: give a port, like 8080, or HOST:PORT")),
-    };
+async fn share(
+    port: &str,
+    to: Option<&str>,
+    direct_target: bool,
+    args: &LinkArgs,
+) -> Result<(), String> {
+    // Only this machine and your network, unless --direct-target: a host on the
+    // internet would be reached from your own address.
+    let (target, label) = crate::share::target(port, direct_target)?;
     if tokio::net::TcpStream::connect(&target).await.is_err() {
         eprintln!("(nothing answers on {target} yet: start it, the share is ready when you do)");
     }
@@ -997,6 +1298,7 @@ async fn talk(session: crate::Session, peer: &str, note: &str) -> Result<(), Str
     chat::run(session, rx, |event| match event {
         Event::Message(text) => println!("them: {text}"),
         Event::Left => eprintln!("The other side left."),
+        Event::Note(note) => eprintln!("({note})"),
     })
     .await
 }
@@ -1049,13 +1351,60 @@ fn list_contacts() -> Result<(), String> {
             0 => String::new(),
             t => format!("  (messages disappear after {})", crate::timer::describe(t)),
         };
+        let rotated = match crate::rotate::recent(&dir, &c.key) {
+            Some(r) => format!(
+                "  (new key since {}: they changed it, confirmed by their old key)",
+                crate::rotate::date(r.at)
+            ),
+            None => String::new(),
+        };
         println!(
-            "{:width$}  {}{timer}",
+            "{:width$}  {}{timer}{rotated}",
             c.name,
             safety_number(me.public(), &c.key)
         );
     }
     Ok(())
+}
+
+/// `cloak identity rotate`.
+async fn rotate_identity(args: &LinkArgs) -> Result<(), String> {
+    let dir = store()?;
+    let link = args.link().await?;
+    let r = crate::rotate::rotate(&link, &dir).await?;
+    if !r.again {
+        eprintln!(
+            "Your new identity key: {}\nThe old one reads what was sent to it until {}, then \
+             it's deleted.",
+            mailbox::hex(&r.new),
+            crate::rotate::date(r.until)
+        );
+    }
+    if !r.told.is_empty() {
+        eprintln!(
+            "Told, from your old key: {}. They keep you as the contact they verified, with \
+             a new safety number (`cloak contacts`).",
+            r.told
+                .iter()
+                .map(|n| transfer::clean(n))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if r.untold.is_empty() {
+        if r.told.is_empty() && !r.again {
+            eprintln!("(No contacts to tell.)");
+        }
+        return Ok(());
+    }
+    for u in &r.untold {
+        eprintln!("cloak: not told yet: {}", transfer::clean(u));
+    }
+    Err(format!(
+        "run `cloak identity rotate` again to tell them, before {} (after that they'd have \
+         to pair with you again)",
+        crate::rotate::date(r.until)
+    ))
 }
 
 /// For a chat's header line: the conversation's timer, if set.
@@ -1122,7 +1471,7 @@ fn backup(file: &std::path::Path) -> Result<(), String> {
     if file.as_os_str() == "-" && io::stdout().is_terminal() {
         return Err("not writing a backup to the terminal: give a file name".into());
     }
-    let pass = ask_passphrase(true)?;
+    let pass = ask_passphrase_checked(true, crate::backup::check_passphrase)?;
     let mut made = None;
     write_output(file, |w| {
         made = Some(crate::backup::write(&dir, &pass, w)?);
@@ -1174,6 +1523,7 @@ fn seal(
     to: &[String],
     passphrase: bool,
     output: Option<PathBuf>,
+    keep_metadata: bool,
 ) -> Result<(), String> {
     // Age keys as given; contacts (and you) by their post-quantum keys
     // when they're all known, and when no classical key was given.
@@ -1218,6 +1568,20 @@ fn seal(
         return Err("not writing a sealed file to the terminal: give -o FILE".into());
     }
     let mut input = open_input(file)?;
+    if !keep_metadata && file != "-" {
+        let name = std::path::Path::new(file)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (data, report) = crate::strip::file(std::path::Path::new(file), &name)?;
+        if let Some(line) = report.line() {
+            eprintln!("{line}");
+        }
+        if let Some(data) = data {
+            eprintln!("(from a copy: your file is unchanged. --keep-metadata seals it as it is.)");
+            input = Box::new(io::Cursor::new(data));
+        }
+    }
     write_output(&output, |w| match &pass {
         Some(p) => crate::seal::seal_with_passphrase(p, &mut input, w),
         None => crate::seal::seal_for(&recipients, &mut input, w),
@@ -1265,6 +1629,7 @@ fn open_sealed(file: &str, output: Option<PathBuf>) -> Result<(), String> {
         Ok(())
     })?;
     if output.as_os_str() != "-" {
+        crate::transfer::mark_received(&output);
         eprintln!("Opened: {}.", output.display());
     }
     Ok(())
@@ -1313,20 +1678,41 @@ fn write_output(
 /// A passphrase from $CLOAK_PASSPHRASE or the terminal (twice, when
 /// choosing one).
 fn ask_passphrase(choosing: bool) -> Result<String, String> {
+    ask_passphrase_checked(choosing, |_| Ok(()))
+}
+
+/// [`ask_passphrase`], with a check a chosen one must pass (a backup's
+/// strength): asked again, up to three times, when it doesn't.
+fn ask_passphrase_checked(
+    choosing: bool,
+    check: impl Fn(&str) -> Result<(), String>,
+) -> Result<String, String> {
     if let Ok(p) = std::env::var("CLOAK_PASSPHRASE") {
         if p.is_empty() {
             return Err("CLOAK_PASSPHRASE is empty".into());
         }
+        check(&p).map_err(|e| format!("CLOAK_PASSPHRASE: {e}"))?;
         return Ok(p);
     }
     let ask = |q: &str| {
         rpassword::prompt_password(q)
             .map_err(|e| format!("couldn't ask for the passphrase ({e}): set CLOAK_PASSPHRASE"))
     };
-    let p = ask("Passphrase: ")?;
-    if p.is_empty() {
-        return Err("an empty passphrase".into());
-    }
+    let mut tries = 0;
+    let p = loop {
+        let p = ask("Passphrase: ")?;
+        if p.is_empty() {
+            return Err("an empty passphrase".into());
+        }
+        match check(&p) {
+            Ok(()) => break p,
+            Err(e) if tries < 2 => {
+                eprintln!("{e}.");
+                tries += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
     if choosing {
         if p.chars().count() < 8 {
             eprintln!(
@@ -1553,7 +1939,9 @@ async fn collect(
             }
             asked.insert(h.id.clone());
             if notify {
-                desktop_notification(&format!("{} sent you {}", them.name, describe(offer)));
+                // The sender only: a file's name and size would show on
+                // a lock screen.
+                desktop_notification(&format!("{} sent you a file", them.name));
             }
             if !yes && !io::stdin().is_terminal() {
                 eprintln!(
@@ -1587,8 +1975,8 @@ async fn collect(
     let (changes, collected) = crate::group::take(link, &store()?, me, &them.key, collected).await;
     for c in &changes {
         eprintln!("{}.", crate::chat_ui::change_text(c));
-        if notify {
-            desktop_notification(&crate::chat_ui::change_text(c));
+        if notify && let Some(t) = change_notification(c) {
+            desktop_notification(&t);
         }
     }
     for c in &collected {
@@ -1598,7 +1986,17 @@ async fn collect(
         match (&c.data, &c.saved) {
             (Some(data), _) if c.header.offer.what == What::Reaction => {
                 if let Some(r) = crate::reaction::Reaction::parse(data) {
-                    println!("{} {} ({})", them.name, r.describe(), ago(c.header.at));
+                    println!(
+                        "{} {} ({})",
+                        them.name,
+                        transfer::clean(&r.describe()),
+                        ago(c.header.at)
+                    );
+                }
+            }
+            (Some(data), _) if c.header.offer.what == What::Rotate => {
+                if !data.is_empty() {
+                    eprintln!("{}.", transfer::clean(&String::from_utf8_lossy(data)));
                 }
             }
             (Some(data), _) if c.header.offer.what == What::Timer => {
@@ -1616,18 +2014,27 @@ async fn collect(
                 }
             }
             (Some(data), _) => println!(
-                "{} ({}): {}",
+                "{} ({}{}): {}",
                 them.name,
                 ago(c.header.at),
+                how_it_came(c),
                 transfer::clean(&String::from_utf8_lossy(data))
             ),
             (_, Some(Target::File(p) | Target::Folder(p))) => eprintln!(
-                "Saved {} from {}, checksum verified.",
+                "Saved {} from {}, checksum verified{}.",
                 p.display(),
-                them.name
+                them.name,
+                how_it_came(c)
             ),
             _ => {}
         }
+    }
+    if collected.iter().any(|c| !c.sender_verified) {
+        eprintln!(
+            "(\"Sender unverified\": it didn't come through your prekeys, so whoever has your \
+             identity key could have made it. Expected only right after pairing or linking, or \
+             after a week offline.)"
+        );
     }
     let lost = mailbox::missing(&store()?, &them.key);
     if lost > 0 {
@@ -1658,45 +2065,42 @@ async fn collect_groups(
     let posts = crate::group::collect(link, &store()?, me, only, false).await?;
     for p in &posts {
         let when = ago(p.header.at);
+        // Names others chose: nothing in them may reach the terminal.
+        let (from, group) = (transfer::clean(&p.from), transfer::clean(&p.group));
         if p.header.offer.what == What::Reaction {
             if let Some(r) = crate::reaction::Reaction::parse(&p.content) {
-                println!("{} {} in @{} ({when})", p.from, r.describe(), p.group);
+                let r = transfer::clean(&r.describe());
+                println!("{from} {r} in @{group} ({when})");
             }
             continue;
         }
         if p.header.offer.what == What::Timer {
             if let Some(s) = crate::timer::Setting::parse(&p.content) {
-                let notice = crate::timer::notice(&p.from, s.secs);
-                eprintln!("In @{}: {notice} ({when}).", p.group);
+                let notice = crate::timer::notice(&from, s.secs);
+                eprintln!("In @{group}: {notice} ({when}).");
             }
             continue;
         }
         if p.header.offer.what == What::Message {
             println!(
-                "{} in @{} ({when}): {}",
-                p.from,
-                p.group,
+                "{from} in @{group} ({when}): {}",
                 transfer::clean(&String::from_utf8_lossy(&p.content))
             );
             if notify {
-                desktop_notification(&format!("A message in @{} from {}", p.group, p.from));
+                desktop_notification(&format!("A group message from {from}"));
             }
             continue;
         }
         if notify {
-            desktop_notification(&format!("{} sent a file to @{}", p.from, p.group));
+            desktop_notification(&format!("{from} sent a file to a group"));
         }
         let what = describe(&p.header.offer);
         let save = yes
             || (io::stdin().is_terminal()
-                && confirm(&format!(
-                    "{} sent {what} to @{} {when}. Save it?",
-                    p.from, p.group
-                ))?);
+                && confirm(&format!("{from} sent {what} to @{group} {when}. Save it?"))?);
         if !save {
             eprintln!(
-                "{} sent {what} to @{} {when}: not saved (--yes saves group files as they come).",
-                p.from, p.group
+                "{from} sent {what} to @{group} {when}: not saved (--yes saves group files as they come)."
             );
             continue;
         }
@@ -1711,7 +2115,8 @@ async fn collect_groups(
             Target::Folder(_) => continue,
         };
         std::fs::write(&path, &p.content).map_err(|e| format!("{}: {e}", path.display()))?;
-        eprintln!("Saved {} from {} in @{}.", path.display(), p.from, p.group);
+        crate::transfer::mark_received(&path);
+        eprintln!("Saved {} from {from} in @{group}.", path.display());
     }
     let dir = store()?;
     let groups = crate::group::Groups::load(&dir)?;
@@ -1950,7 +2355,11 @@ async fn receive_watch(
             .chain(
                 groups
                     .iter()
-                    .map(|g| (format!("group:{}", g.id), Watched::Group(g))),
+                    // A new epoch (members changed): new mailboxes, a new watcher.
+                    .map(|g| {
+                        let key = format!("group:{}:{}", g.id, g.epoch_number());
+                        (key, Watched::Group(g))
+                    }),
             )
             .collect();
         mailbox::shuffle(&mut all);
@@ -1965,7 +2374,7 @@ async fn receive_watch(
             }
             let opened = match what {
                 Watched::Contact(them) => mailbox::Watcher::open(&link, &me, them).await,
-                Watched::Group(g) => mailbox::Watcher::open_id(&link, &g.mailbox_id()).await,
+                Watched::Group(g) => mailbox::Watcher::open_group(&link, g).await,
             };
             match opened {
                 Ok(w) => {
@@ -2016,7 +2425,13 @@ async fn receive_watch(
         let open: Vec<_> = watchers
             .iter_mut()
             .map(|(key, w)| {
-                Box::pin(async move { (key.clone(), w.changed(2 * mailbox::RECHECK).await) })
+                Box::pin(async move {
+                    (
+                        key.clone(),
+                        w.changed(2 * mailbox::RECHECK, mailbox::Pace::Background)
+                            .await,
+                    )
+                })
             })
             .collect();
         let woke = tokio::time::timeout(mailbox::recheck(), futures_util::future::select_all(open));
@@ -2026,8 +2441,34 @@ async fn receive_watch(
     }
 }
 
-/// A desktop notification, if the system has a way (best effort).
+/// What a desktop notification says about a group change: who, never
+/// the group's name (someone else chose it, and it would show on a lock
+/// screen). None: nothing to say.
+fn change_notification(c: &crate::group::Change) -> Option<String> {
+    use crate::group::Change;
+    Some(match c {
+        Change::Joined(_, by) => format!("{by} added you to a group"),
+        Change::Members(_) => "A group's members changed".into(),
+        Change::Removed(_) => "You were removed from a group".into(),
+        Change::Left(_, who) => format!("{who} left a group"),
+        Change::Unverified(who) => format!("A group change said to be from {who} wasn't taken"),
+        Change::Quiet | Change::Ignored => return None,
+    })
+}
+
+/// A desktop notification, if the system has a way (best effort). It
+/// names the sender, never the content (no file name or size, no
+/// message, no group name); escape and control characters are removed.
 fn desktop_notification(text: &str) {
+    let mut cmd = notification_command(&cloak_reqwest::safe::line(text));
+    std::thread::spawn(move || {
+        let _ = cmd.status();
+    });
+}
+
+/// The program that shows a desktop notification: without the credentials
+/// loaded from your settings, like every program cloak starts.
+fn notification_command(text: &str) -> std::process::Command {
     let mut cmd;
     #[cfg(target_os = "macos")]
     {
@@ -2060,12 +2501,11 @@ fn desktop_notification(text: &str) {
         cmd = std::process::Command::new("notify-send");
         cmd.args(["--app-name=cloak", "cloak", text]);
     }
-    cmd.stdin(std::process::Stdio::null())
+    cloak_reqwest::envfile::scrub(&mut cmd)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    std::thread::spawn(move || {
-        let _ = cmd.status();
-    });
+    cmd
 }
 
 async fn contact_chat(name: &str, args: &LinkArgs) -> Result<(), String> {
@@ -2119,4 +2559,43 @@ async fn contact_chat(name: &str, args: &LinkArgs) -> Result<(), String> {
         crate::accept_chat(&mut session).await?;
     }
     talk(session, &them.name, &note).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A group change's notification names who, never the group (its
+    /// name was chosen by someone else and would show on a lock screen).
+    #[test]
+    fn notifications_name_the_sender_only() {
+        use crate::group::Change;
+        let g = "taxes-2026-secret".to_string();
+        for c in [
+            Change::Joined(g.clone(), "sam".into()),
+            Change::Members(g.clone()),
+            Change::Removed(g.clone()),
+            Change::Left(g.clone(), "sam".into()),
+            Change::Unverified("sam".into()),
+        ] {
+            let t = change_notification(&c).unwrap();
+            assert!(!t.contains("taxes"), "{t}");
+        }
+        assert!(change_notification(&Change::Quiet).is_none());
+    }
+
+    /// The notification program doesn't get the credentials loaded from
+    /// the settings folder.
+    #[test]
+    fn notifications_go_without_credentials() {
+        let cmd = notification_command("hi");
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for key in cloak_reqwest::envfile::loaded() {
+            assert!(removed.contains(&key), "{key} reaches it");
+        }
+    }
 }

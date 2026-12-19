@@ -7,7 +7,7 @@
 //!   secret, like the others, new every week). In it they leave prekeys
 //!   for that contact: an X25519 key and an ML-KEM-768 key each, made at
 //!   random, sealed with a key from the pair's shared secret (so the relay
-//!   can't put in its own). Up to [`ONE_TIME`] **one-time** ones, and one
+//!   can't put in its own). Up to 10 **one-time** ones, and one
 //!   **weekly** one, made again every week.
 //! - **Devices.** Each device has its own ID and its own prekeys, all in
 //!   the same box. A prekey says which device it's from, and lists the
@@ -21,6 +21,16 @@
 //!   over a week), or a device just linked, gets a slot for the long-term
 //!   key; with no prekeys at all, the long-term key alone, as before: no
 //!   forward secrecy.
+//! - **Not stripped by the relay.** A sender remembers, for each device,
+//!   that it leaves prekeys, and its newest weekly prekey until that
+//!   expires, whatever the box holds later: deleting prekeys from the box
+//!   doesn't make the sender fall back to the long-term key. When a
+//!   device's prekeys have all expired, it does, and says why ([`Why`]),
+//!   so the sender can be warned (or refuse).
+//! - **Unlinking.** A device can be unlinked (`cloak devices remove`):
+//!   the other devices' prekeys list it as removed from then on, and
+//!   senders stop sending to it and drop its prekeys. It's a courtesy
+//!   among your own devices: the unlinked one still has the identity key.
 //! - A slot for a prekey carries the prekey's ID, a fresh X25519 key `E`
 //!   and an ML-KEM ciphertext, then a Noise `Kpsk0` message (sender's key
 //!   to the recipient's long-term key). Its PSK is HKDF-SHA256 over
@@ -28,7 +38,10 @@
 //!   it takes the prekey's secrets as well as the long-term key; posing as
 //!   the sender takes the sender's key or the prekey's secret, not just
 //!   the recipient's (no key-compromise impersonation); and breaking
-//!   X25519 alone isn't enough.
+//!   X25519 alone isn't enough. A long-term slot has none of that: a
+//!   device that has had prekeys out for a sender for longer than the
+//!   relay keeps items refuses items it can only open that way
+//!   (`long_term_suspect`).
 //! - The recipient deletes a one-time prekey's secrets once the item that
 //!   used it is gone from the relay (or, on linked devices, read), and
 //!   weekly ones' (and unused ones') once whatever was made with them
@@ -70,13 +83,15 @@ const ONE_TIME_LIFE: u64 = 14 * EPOCH;
 /// How long after it's made a sender may use a weekly prekey.
 const WEEKLY_LIFE: u64 = 8 * EPOCH;
 /// The names of prekey boxes change every week.
-const WEEK: u64 = 7 * EPOCH;
+pub(crate) const WEEK: u64 = 7 * EPOCH;
 /// How often to check one's boxes, unless a prekey was used meanwhile.
 const REFRESH: u64 = 12 * 3600;
 /// How often a sender reads a contact's box again for their devices.
 const RECHECK: u64 = 3600;
 /// A device not seen leaving prekeys for this long is no longer sent to.
 pub(crate) const DEVICE_KEEP: u64 = 30 * EPOCH;
+/// How long an unlinked device is remembered as such.
+const REMOVED_KEEP: u64 = 400 * EPOCH;
 /// Most devices an item has a prekey slot for.
 pub(crate) const DEVICES_MAX: usize = 8;
 /// What a slot to a prekey starts with: the prekey's ID, the sender's
@@ -111,6 +126,10 @@ pub(crate) struct Prekey {
     /// The owner's post-quantum age key (weekly prekeys).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     age: String,
+    /// The owner's devices that were unlinked (`cloak devices remove`):
+    /// senders stop sending to them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed: Vec<String>,
 }
 
 impl Prekey {
@@ -141,13 +160,13 @@ impl Secret {
     fn new(one: bool, t: u64) -> Secret {
         let (seed, _) = pq::generate();
         Secret {
-            id: hex(&rand::random::<[u8; 16]>()),
+            id: hex(&crate::sim::random::<[u8; 16]>()),
             one,
-            x: rand::random(),
+            x: crate::sim::random(),
             kem: hex(&seed),
             made: t,
             until: t + if one { ONE_TIME_LIFE } else { WEEKLY_LIFE },
-            item: hex(&rand::random::<[u8; 16]>()),
+            item: hex(&crate::sim::random::<[u8; 16]>()),
         }
     }
 
@@ -166,6 +185,7 @@ impl Secret {
             devices: BTreeMap::new(),
             open: false,
             age: String::new(),
+            removed: Vec::new(),
         })
     }
 
@@ -197,10 +217,18 @@ struct Store {
     /// Contacts' devices, as last read from their boxes.
     #[serde(default)]
     rosters: BTreeMap<String, Roster>,
+    /// This identity's devices that were unlinked, by ID: when.
+    #[serde(default)]
+    removed: BTreeMap<String, u64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct Mine {
+    /// Since when this device has had prekeys in the box without a break
+    /// (0: not yet). Once that's longer than the relay keeps items, an
+    /// item to it that only the long-term key opens can't be genuine.
+    #[serde(default)]
+    since: u64,
     #[serde(default)]
     keys: Vec<Secret>,
     /// When the box was last checked.
@@ -215,6 +243,14 @@ struct Mine {
     /// What the newest prekey left says about linking a device.
     #[serde(default)]
     open: bool,
+    /// Until when senders are sure to find a weekly prekey of this
+    /// device's, as of the last check: past it with no check, a sender may
+    /// have had none ([`since`](Mine::since) starts again).
+    #[serde(default)]
+    covered: u64,
+    /// The list of devices changed: leave a new weekly prekey that says so.
+    #[serde(default)]
+    stale: bool,
 }
 
 /// A contact's devices, as a sender knows them.
@@ -224,13 +260,23 @@ struct Roster {
     checked: u64,
     /// Device IDs, and when each was last seen.
     devices: BTreeMap<String, u64>,
-    /// Their newest weekly prekey per device.
+    /// Their newest weekly prekey per device, kept until it expires even
+    /// when the box no longer has it (the relay can't make a sender drop
+    /// it by deleting it).
     weekly: Vec<Prekey>,
     /// One of their devices was linked and not seen yet.
     open: bool,
     /// Their post-quantum age key.
     #[serde(default)]
     age: String,
+    /// Devices known to leave prekeys: until when the newest one seen can
+    /// be used. Past it, the long-term key is used for that device, with a
+    /// warning.
+    #[serde(default)]
+    known: BTreeMap<String, u64>,
+    /// Their devices that were unlinked: not sent to.
+    #[serde(default)]
+    removed: BTreeMap<String, u64>,
 }
 
 impl Roster {
@@ -244,15 +290,34 @@ impl Roster {
 
     /// Takes in what a prekey says about its owner's devices.
     fn learn(&mut self, p: &Prekey, t: u64) {
+        for d in &p.removed {
+            if valid_device(d) {
+                self.removed.entry(d.clone()).or_insert(t);
+            }
+        }
+        if self.removed.contains_key(&p.device) {
+            return;
+        }
         let made = p.made().min(t);
         let e = self.devices.entry(p.device.clone()).or_insert(made);
         *e = (*e).max(made);
+        let k = self.known.entry(p.device.clone()).or_insert(p.until);
+        *k = (*k).max(p.until);
         for (d, seen) in &p.devices {
             if valid_device(d) {
                 let e = self.devices.entry(d.clone()).or_insert(*seen);
                 *e = (*e).max((*seen).min(t));
             }
         }
+        self.forget_removed();
+    }
+
+    /// Drops what's known of unlinked devices.
+    fn forget_removed(&mut self) {
+        let removed = &self.removed;
+        self.devices.retain(|d, _| !removed.contains_key(d));
+        self.known.retain(|d, _| !removed.contains_key(d));
+        self.weekly.retain(|p| !removed.contains_key(&p.device));
     }
 }
 
@@ -276,7 +341,7 @@ fn update<R>(dir: &Path, f: impl FnOnce(&mut Store) -> R) -> Result<R, String> {
     };
     let mut store: Store = serde_json::from_str(&text).unwrap_or_default();
     if store.device.is_empty() {
-        store.device = hex(&rand::random::<[u8; 8]>());
+        store.device = hex(&crate::sim::random::<[u8; 8]>());
     }
     let t = now();
     for m in store.mine.values_mut() {
@@ -289,9 +354,13 @@ fn update<R>(dir: &Path, f: impl FnOnce(&mut Store) -> R) -> Result<R, String> {
     for r in store.rosters.values_mut() {
         r.devices.retain(|_, seen| *seen + DEVICE_KEEP > t);
         r.weekly.retain(|p| p.until > t);
+        let devices = &r.devices;
+        r.known.retain(|d, _| devices.contains_key(d));
+        r.removed.retain(|_, at| *at + REMOVED_KEEP > t);
     }
     store.rosters.retain(|_, r| r.checked + DEVICE_KEEP > t);
     store.devices.retain(|_, seen| *seen + DEVICE_KEEP > t);
+    store.removed.retain(|_, at| *at + REMOVED_KEEP > t);
     if store.linking.is_some_and(|l| l + DEVICE_KEEP < t) {
         store.linking = None;
     }
@@ -316,7 +385,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 
 /// The box where `owner` leaves prekeys for `reader` in week `week`; `me`
 /// is one of the two, `other` the other.
-fn box_id(
+pub(crate) fn box_id(
     me: &Identity,
     other: &PublicKey,
     owner: &PublicKey,
@@ -340,7 +409,7 @@ fn box_key(me: &Identity, other: &PublicKey, owner: &PublicKey, reader: &PublicK
 }
 
 fn seal(key: &[u8; 32], prekey: &Prekey) -> Vec<u8> {
-    let nonce: [u8; 24] = rand::random();
+    let nonce: [u8; 24] = crate::sim::random();
     let plain = serde_json::to_vec(prekey).expect("json");
     let sealed = XChaCha20Poly1305::new(key.into())
         .encrypt(
@@ -372,6 +441,47 @@ fn unseal(key: &[u8; 32], data: &[u8]) -> Option<Prekey> {
     valid_device(&p.device).then_some(p)
 }
 
+/// Moves what's kept for `old` (a contact's key, or this identity's own
+/// for its other devices) to `new`, after a change of key (see
+/// [`crate::rotate`]): the prekeys taken from them and what's known of
+/// their devices stay usable; this device's prekeys for them (whose
+/// secrets stay, to read what was sent with them) go into the new pair's
+/// box at the next refresh, and forward secrecy is counted afresh.
+pub(crate) fn rekey(dir: &Path, old: &PublicKey, new: &PublicKey) -> Result<(), String> {
+    let (o, n) = (hex(old), hex(new));
+    update(dir, |s| {
+        if let Some(mut m) = s.mine.remove(&o) {
+            m.checked = 0;
+            m.since = 0;
+            m.covered = 0;
+            m.stale = true;
+            m.read.clear();
+            s.mine.insert(n.clone(), m);
+        }
+        if let Some(t) = s.theirs.remove(&o) {
+            s.theirs.entry(n.clone()).or_default().extend(t);
+        }
+        if let Some(r) = s.rosters.remove(&o) {
+            s.rosters.entry(n).or_insert(r);
+        }
+    })
+}
+
+/// This identity's key changed (see [`crate::rotate`]): every prekey box
+/// is new, so each gets prekeys at the next refresh, and forward secrecy
+/// is counted afresh.
+pub(crate) fn rotated(dir: &Path) -> Result<(), String> {
+    update(dir, |s| {
+        for m in s.mine.values_mut() {
+            m.checked = 0;
+            m.since = 0;
+            m.covered = 0;
+            m.stale = true;
+            m.read.clear();
+        }
+    })
+}
+
 /// This device's ID (made the first time).
 pub(crate) fn device(dir: &Path) -> Result<String, String> {
     update(dir, |s| s.device.clone())
@@ -390,6 +500,83 @@ pub(crate) fn linking(dir: &Path) -> Result<(), String> {
     })
 }
 
+/// A device of this identity, as this one knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    /// Its ID: random, made once on each device.
+    pub id: String,
+    /// This device.
+    pub this: bool,
+    /// When it was last seen leaving prekeys (Unix seconds; now for this
+    /// one).
+    pub seen: u64,
+}
+
+/// This identity's devices, as this one (in `dir`) knows them: itself,
+/// then the others it has seen leave prekeys in the last
+/// 30 days, most recently seen first.
+pub fn devices(dir: &Path) -> Result<Vec<Device>, String> {
+    update(dir, |s| {
+        let mut others: Vec<Device> = s
+            .devices
+            .iter()
+            .filter(|(d, _)| **d != s.device)
+            .map(|(d, seen)| Device {
+                id: d.clone(),
+                this: false,
+                seen: *seen,
+            })
+            .collect();
+        others.sort_by_key(|d| std::cmp::Reverse(d.seen));
+        let mut out = vec![Device {
+            id: s.device.clone(),
+            this: true,
+            seen: now(),
+        }];
+        out.extend(others);
+        out
+    })
+}
+
+/// Unlinks one of this identity's other devices, by its ID (or the start
+/// of it): this device's prekeys say so from now on (the next check of
+/// each box leaves a new one), so contacts' devices stop sending to it
+/// and drop its prekeys, and so do this identity's other devices. Its ID.
+///
+/// It asks: the unlinked device still has the identity's key, and could
+/// still read what's sent with a slot for the long-term key.
+pub fn remove_device(dir: &Path, id: &str) -> Result<String, String> {
+    update(dir, |s| {
+        if id.is_empty() {
+            return Err("give the device's ID (see `cloak devices list`)".to_string());
+        }
+        if s.device.starts_with(id) {
+            return Err("that's this device".to_string());
+        }
+        let found: Vec<String> = s
+            .devices
+            .keys()
+            .filter(|d| d.starts_with(id))
+            .cloned()
+            .collect();
+        let d = match found.as_slice() {
+            [d] => d.clone(),
+            [] => return Err(format!("no device {id} (see `cloak devices list`)")),
+            _ => {
+                return Err(format!(
+                    "{id} could be more than one device: give more of it"
+                ));
+            }
+        };
+        s.devices.remove(&d);
+        s.removed.insert(d.clone(), now());
+        for m in s.mine.values_mut() {
+            m.stale = true;
+        }
+        Ok(d)
+    })?
+}
+
 /// Keeps the prekeys this device leaves for `them` topped up, in the box
 /// in `dir`'s keeping: a new weekly one when the last is a week old (or
 /// gone from the box), and one-time ones up to [`ONE_TIME`]. Learns about
@@ -405,20 +592,23 @@ pub(crate) async fn refresh(
     let t = now();
     let week = t / WEEK;
     let who = hex(&them.key);
-    let (device, keys, checked, used, read, linking, known, said_open) = update(dir, |s| {
-        let m = s.mine.entry(who.clone()).or_default();
-        (
-            s.device.clone(),
-            m.keys.clone(),
-            m.checked,
-            m.used,
-            m.read.clone(),
-            s.linking,
-            s.devices.keys().cloned().collect::<HashSet<String>>(),
-            m.open,
-        )
-    })?;
-    if linking.is_none() && !used && checked / WEEK == week && t < checked + REFRESH {
+    let (device, keys, checked, used, read, linking, known, said_open, removed, stale) =
+        update(dir, |s| {
+            let m = s.mine.entry(who.clone()).or_default();
+            (
+                s.device.clone(),
+                m.keys.clone(),
+                m.checked,
+                m.used,
+                m.read.clone(),
+                s.linking,
+                s.devices.keys().cloned().collect::<HashSet<String>>(),
+                m.open,
+                s.removed.clone(),
+                m.stale,
+            )
+        })?;
+    if linking.is_none() && !used && !stale && checked / WEEK == week && t < checked + REFRESH {
         return Ok(());
     }
     let key = box_key(me, &them.key, me.public(), &them.key);
@@ -426,7 +616,10 @@ pub(crate) async fn refresh(
     let listed: Vec<String> = b.list().await?;
     let mine_items: HashSet<&str> = keys.iter().map(|k| k.item.as_str()).collect();
     // What this identity's other devices left: who they are.
-    let mut others = Roster::default();
+    let mut others = Roster {
+        removed: removed.clone(),
+        ..Roster::default()
+    };
     let mut now_read = Vec::new();
     for item in &listed {
         if mine_items.contains(item.as_str()) {
@@ -451,6 +644,7 @@ pub(crate) async fn refresh(
     let there = |k: &&Secret| listed.contains(&k.item);
     let mut new = Vec::new();
     if open != said_open
+        || stale
         || !keys
             .iter()
             .filter(there)
@@ -464,27 +658,43 @@ pub(crate) async fn refresh(
         .saturating_sub(left)
         .min(ONE_TIME_MAX.saturating_sub(kept));
     new.extend((0..more).map(|_| Secret::new(true, t)));
+    // The weekly prekey senders find from now on, and until when (its box
+    // is read until the end of the next week).
+    let weekly_until = new
+        .iter()
+        .chain(keys.iter().filter(there))
+        .filter(|k| !k.one)
+        .map(|k| k.until)
+        .max()
+        .unwrap_or(0)
+        .min((week + 2) * WEEK);
     // Kept before they're left, so a sender never gets one without its
     // secret here. And the devices learned about.
-    let (devices, open) = update(dir, |s| {
+    let (devices, open, removed) = update(dir, |s| {
         s.mine
             .entry(who.clone())
             .or_default()
             .keys
             .extend(new.iter().cloned());
+        for (d, at) in others.removed {
+            s.removed.entry(d).or_insert(at);
+        }
         for (d, seen) in others.devices {
-            if d == s.device {
+            if d == s.device || s.removed.contains_key(&d) {
                 continue;
             }
             let e = s.devices.entry(d).or_insert(seen);
             *e = (*e).max(seen);
         }
+        let removed = &s.removed;
+        s.devices.retain(|d, _| !removed.contains_key(d));
         if linked_now {
             s.linking = None;
         }
         let mut devices = s.devices.clone();
         devices.insert(s.device.clone(), t);
-        (devices, s.linking.is_some())
+        let removed: Vec<String> = s.removed.keys().cloned().collect();
+        (devices, s.linking.is_some(), removed)
     })?;
     let age = crate::seal::pq_recipient(me);
     for k in &new {
@@ -494,6 +704,7 @@ pub(crate) async fn refresh(
         let mut public = k.public(&device).expect("a valid seed");
         public.devices = devices.clone();
         public.open = open;
+        public.removed = removed.clone();
         if !k.one {
             public.age = age.clone();
         }
@@ -502,8 +713,15 @@ pub(crate) async fn refresh(
     b.close().await;
     update(dir, |s| {
         let m = s.mine.entry(who).or_default();
+        // A sender may have found no weekly prekey of this device's since
+        // the last check: forward secrecy starts again from now.
+        if m.since == 0 || m.covered < t {
+            m.since = t;
+        }
+        m.covered = weekly_until;
         m.checked = t;
         m.used = false;
+        m.stale = false;
         m.read = now_read;
         if !new.is_empty() {
             m.open = open;
@@ -511,12 +729,85 @@ pub(crate) async fn refresh(
     })
 }
 
+/// How long after this device's prekeys for a contact appeared any item
+/// still on the relay was surely sent with them: a sender reads a box at
+/// least every [`RECHECK`] while sending, and the relay keeps items for
+/// [`relay::KEEP`].
+const SURE: u64 = RECHECK + SLACK + 86_400;
+
+/// Whether an item from `from` that this device can only open with its
+/// long-term key is suspect: it has had prekeys out for them without a
+/// break for longer than the relay keeps items, so a genuine sender would
+/// have used them. Such an item could have been made by whoever has this
+/// identity's key alone (key-compromise impersonation): it's refused.
+pub(crate) fn long_term_suspect(dir: &Path, from: &PublicKey) -> Result<bool, String> {
+    prekeys_out_for(dir, from, relay::KEEP.as_secs() + SURE)
+}
+
+/// Whether this device has had prekeys out for `from` without a break for
+/// long enough that they'd use them for whatever they send now: a group
+/// change from them that only the long-term key opens isn't taken (see
+/// [`crate::group::take`]).
+pub(crate) fn established(dir: &Path, from: &PublicKey) -> bool {
+    prekeys_out_for(dir, from, SURE).unwrap_or(false)
+}
+
+/// Whether this device has had prekeys out for `from`, without a break,
+/// for over `secs`.
+fn prekeys_out_for(dir: &Path, from: &PublicKey, secs: u64) -> Result<bool, String> {
+    let t = now();
+    update(dir, |s| {
+        s.mine
+            .get(&hex(from))
+            .is_some_and(|m| m.since != 0 && m.covered >= t && m.since + secs < t)
+    })
+}
+
 /// Who an item goes to: a prekey for each of the recipient's devices that
 /// has one, and whether it needs a slot for their long-term key too (for
-/// devices without one, or when no prekeys are known).
+/// devices without one, or when no prekeys are known), and why.
 pub(crate) struct Targets {
     pub(crate) prekeys: Vec<Prekey>,
-    pub(crate) long_term: bool,
+    pub(crate) why: Option<Why>,
+}
+
+/// Why an item can be read with the recipient's long-term key alone (not
+/// forward secret, not post-quantum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// No prekeys of theirs seen yet (they haven't collected since
+    /// pairing).
+    NoPrekeys,
+    /// A device of theirs known to leave prekeys has none left that can be
+    /// used: it hasn't been online for over a week.
+    Expired,
+    /// A device of theirs was just linked, or never left prekeys.
+    NewDevice,
+    /// A device of theirs is being linked.
+    Linking,
+    /// More devices than an item has slots for.
+    TooMany,
+}
+
+impl Why {
+    /// Whether to warn about it: prekeys were expected and none could be
+    /// used.
+    pub fn warn(self) -> bool {
+        self == Why::Expired
+    }
+
+    /// In plain words, about `name`.
+    pub fn describe(self, name: &str) -> String {
+        match self {
+            Why::NoPrekeys => format!("{name} hasn't left prekeys yet"),
+            Why::Expired => format!(
+                "a device of {name}'s hasn't been online for over a week, so its prekeys expired"
+            ),
+            Why::NewDevice => format!("a device of {name}'s hasn't left prekeys yet"),
+            Why::Linking => format!("{name} is linking a new device"),
+            Why::TooMany => format!("{name} has more devices than an item has room for"),
+        }
+    }
 }
 
 /// The prekeys of `to`'s devices for the next item: for each device, a
@@ -583,6 +874,10 @@ pub(crate) async fn take(link: &Link, me: &Identity, to: &Contact) -> Result<Tar
                 continue;
             }
             roster.learn(&p, t);
+            // An unlinked device's: not sent to.
+            if roster.removed.contains_key(&p.device) {
+                continue;
+            }
             let o = open.entry(p.device.clone()).or_default();
             if p.made() >= o.0 {
                 *o = (p.made(), p.open);
@@ -613,19 +908,18 @@ pub(crate) async fn take(link: &Link, me: &Identity, to: &Contact) -> Result<Tar
         }
         b.close().await;
     }
-    roster.open = open.values().any(|(_, o)| *o);
+    roster.forget_removed();
+    ones.retain(|p| !roster.removed.contains_key(&p.device));
+    roster.open = open
+        .iter()
+        .any(|(d, (_, o))| *o && !roster.removed.contains_key(d));
     match me.dir() {
         Some(dir) => update(dir, |s| {
             s.theirs.entry(who.clone()).or_default().extend(ones);
             let old = s.rosters.remove(&who).unwrap_or_default();
-            // Devices seen before, not in the box now (offline a while),
-            // are still sent to, by the long-term key.
-            for (d, seen) in old.devices {
-                let e = roster.devices.entry(d).or_insert(seen);
-                *e = (*e).max(seen);
-            }
-            if roster.age.is_empty() {
-                roster.age = old.age;
+            merge(&mut roster, old, t);
+            if let Some(list) = s.theirs.get_mut(&who) {
+                list.retain(|p| !roster.removed.contains_key(&p.device));
             }
             s.rosters.insert(who.clone(), roster);
             pick(s, &who, own.as_deref(), t)
@@ -641,17 +935,50 @@ pub(crate) async fn take(link: &Link, me: &Identity, to: &Contact) -> Result<Tar
     }
 }
 
+/// Adds what was known of a contact's devices before (`old`) to what their
+/// box holds now (`roster`): devices not in it now (offline a while) are
+/// still sent to, and a weekly prekey not in it any more is still used
+/// until it expires, so the relay can't take forward secrecy away by
+/// deleting prekeys.
+fn merge(roster: &mut Roster, old: Roster, t: u64) {
+    for (d, at) in old.removed {
+        roster.removed.entry(d).or_insert(at);
+    }
+    for (d, seen) in old.devices {
+        let e = roster.devices.entry(d).or_insert(seen);
+        *e = (*e).max(seen);
+    }
+    for (d, until) in old.known {
+        let e = roster.known.entry(d).or_insert(until);
+        *e = (*e).max(until);
+    }
+    for p in old.weekly {
+        if p.until <= t {
+            continue;
+        }
+        match roster.weekly.iter_mut().find(|w| w.device == p.device) {
+            Some(w) if w.until >= p.until => {}
+            Some(w) => *w = p,
+            None => roster.weekly.push(p),
+        }
+    }
+    if roster.age.is_empty() {
+        roster.age = old.age;
+    }
+    roster.forget_removed();
+}
+
 /// Takes a prekey for each of `who`'s live devices (but `own`) from what's
 /// kept.
 fn pick(s: &mut Store, who: &str, own: Option<&str>, t: u64) -> Targets {
     let Some(r) = s.rosters.get(who) else {
         return Targets {
             prekeys: Vec::new(),
-            long_term: true,
+            why: Some(Why::NoPrekeys),
         };
     };
     let mut prekeys = Vec::new();
-    let mut long_term = r.open;
+    let mut why = r.open.then_some(Why::Linking);
     let devices: Vec<String> = r
         .live(t)
         .filter(|d| Some(d.as_str()) != own)
@@ -659,7 +986,7 @@ fn pick(s: &mut Store, who: &str, own: Option<&str>, t: u64) -> Targets {
         .collect();
     for d in &devices {
         if prekeys.len() >= DEVICES_MAX {
-            long_term = true;
+            why = Some(Why::TooMany);
             break;
         }
         let kept = s.theirs.get_mut(who).and_then(|l| {
@@ -674,14 +1001,23 @@ fn pick(s: &mut Store, who: &str, own: Option<&str>, t: u64) -> Targets {
         };
         match kept.or_else(weekly) {
             Some(p) => prekeys.push(p),
-            None => long_term = true,
+            // Known to have had prekeys: they all expired (the device
+            // hasn't been online for over a week).
+            None if r.known.contains_key(d) => why = Some(Why::Expired),
+            None => {
+                why.get_or_insert(Why::NewDevice);
+            }
         }
     }
     // No prekeys: their long-term key alone.
-    if prekeys.is_empty() {
-        long_term = true;
+    if prekeys.is_empty() && why.is_none() {
+        why = Some(if r.known.is_empty() {
+            Why::NoPrekeys
+        } else {
+            Why::Expired
+        });
     }
-    Targets { prekeys, long_term }
+    Targets { prekeys, why }
 }
 
 /// A contact's post-quantum age key, as their prekeys gave it (see
@@ -705,7 +1041,7 @@ pub(crate) fn to_prekey(
     let id = unhex(&prekey.id).filter(|i| i.len() == 16)?;
     let kem = unhex(&prekey.kem)?;
     let (ct, kem_secret) = pq::encapsulate(&kem)?;
-    let e = StaticSecret::from(rand::random::<[u8; 32]>());
+    let e = StaticSecret::from(crate::sim::random::<[u8; 32]>());
     let e_public = XPublic::from(&e).to_bytes();
     let p = XPublic::from(prekey.x);
     let dh1 = e.diffie_hellman(&p);
@@ -785,6 +1121,61 @@ pub(crate) fn used(dir: &Path, from: &PublicKey, id: &str) -> Result<(), String>
             m.used = true;
         }
     })
+}
+
+/// After a restore: the contacts' one-time prekeys kept here may have
+/// been used since the backup was made (and their secrets deleted on the
+/// other side, so what's sent to them couldn't be read), so they go, and
+/// contacts' boxes are read afresh before the next item.
+pub(crate) fn after_restore(dir: &Path) -> Result<(), String> {
+    update(dir, |s| s.theirs.clear())
+}
+
+/// How many one-time prekeys of contacts' are kept in `dir`.
+#[cfg(test)]
+pub(crate) fn theirs_kept(dir: &Path) -> usize {
+    update(dir, |s| s.theirs.values().map(Vec::len).sum()).unwrap()
+}
+
+/// Moves when this device's prekeys for `from` started back by `secs`.
+#[cfg(test)]
+pub(crate) fn backdate(dir: &Path, from: &PublicKey, secs: u64) {
+    update(dir, |s| {
+        let m = s.mine.get_mut(&hex(from)).expect("prekeys for them");
+        m.since -= secs;
+    })
+    .unwrap();
+}
+
+/// Deletes everything in the boxes where `to` leaves prekeys for `me`, as
+/// a relay could.
+#[cfg(test)]
+pub(crate) async fn strip(link: &Link, me: &Identity, to: &PublicKey) {
+    let week = now() / WEEK;
+    for w in [week, week - 1] {
+        let mut b = RawBox::open(link, &box_id(me, to, to, me.public(), w))
+            .await
+            .unwrap();
+        for item in b.list().await.unwrap() {
+            b.delete(&item).await.unwrap();
+        }
+        b.close().await;
+    }
+}
+
+/// Makes every prekey of `who`'s kept in `dir` (a sender's) expire.
+#[cfg(test)]
+pub(crate) fn expire_theirs(dir: &Path, who: &PublicKey) {
+    update(dir, |s| {
+        s.theirs.remove(&hex(who));
+        let r = s.rosters.get_mut(&hex(who)).expect("a roster");
+        r.weekly.clear();
+        r.checked = now();
+        for until in r.known.values_mut() {
+            *until = now() - 1;
+        }
+    })
+    .unwrap();
 }
 
 #[cfg(test)]

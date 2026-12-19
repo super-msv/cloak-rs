@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cloak_send::contacts::{Contact, Identity};
+use cloak_send::contacts::{Contact, Contacts, Identity};
 use cloak_send::group::{self, Change, Groups};
 use cloak_send::mailbox::{self, Choice, Collected, Header, Watcher};
 use cloak_send::reaction::Reaction;
@@ -23,11 +23,19 @@ enum Watched<'a> {
 }
 
 pub async fn run(core: Arc<Core>) {
-    // By what they watch: `c:KEY` or `g:ID`.
+    // By what they watch: `c:KEY` or `g:ID:EPOCH`.
     let mut watchers: HashMap<String, Watcher> = HashMap::new();
     // What to check: everything (None), or what the relay said changed.
     let mut due: Option<HashSet<String>> = None;
     loop {
+        // Locked after idling: the vault's key is gone, so nothing is
+        // collected; what's left in the mailboxes waits there, encrypted,
+        // until it's unlocked.
+        while core.is_locked() {
+            core.kick.notified().await;
+        }
+        // While collecting: the idle lock waits for this (a while).
+        let pass = core.pass.lock().await;
         // A new identity (a restored backup, a linked device): its own
         // mailboxes.
         if core.fresh.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -38,6 +46,7 @@ pub async fn run(core: Arc<Core>) {
             Ok(l) => l,
             Err(e) => {
                 core.set_status("offline", &e);
+                drop(pass);
                 wait(&core, jittered(20)).await;
                 continue;
             }
@@ -53,7 +62,12 @@ pub async fn run(core: Arc<Core>) {
             .chain(
                 groups
                     .iter()
-                    .map(|g| (format!("g:{}", g.id), Watched::Group(g))),
+                    // A new epoch (members changed): new mailboxes, a new
+                    // watcher.
+                    .map(|g| {
+                        let key = format!("g:{}:{}", g.id, g.epoch_number());
+                        (key, Watched::Group(g))
+                    }),
             )
             .collect();
         mailbox::shuffle(&mut all);
@@ -68,7 +82,7 @@ pub async fn run(core: Arc<Core>) {
             }
             let opened = match what {
                 Watched::Contact(p) => Watcher::open(&link, &me, p).await,
-                Watched::Group(g) => Watcher::open_id(&link, &g.mailbox_id()).await,
+                Watched::Group(g) => Watcher::open_group(&link, g).await,
             };
             match opened {
                 Ok(w) => {
@@ -110,21 +124,27 @@ pub async fn run(core: Arc<Core>) {
                 core.set_status("offline", e);
                 core.drop_link().await;
                 watchers.clear();
+                drop(pass);
                 wait(&core, jittered(15)).await;
                 continue;
             }
             None => core.set_status(Core::route_name(&link), ""),
         }
+        drop(pass);
         if watchers.is_empty() {
             wait(&core, mailbox::recheck()).await;
             continue;
         }
         // Until the relay says something arrived for one of them (then
         // that one), or a while passes, or the app asks (then all).
+        // The conversation on screen is fetched within seconds; the rest
+        // after a longer random wait (see `mailbox::Pace`).
+        let viewing = core.viewing();
         let open: Vec<_> = watchers
             .iter_mut()
             .map(|(key, w)| {
-                Box::pin(async move { (key.clone(), w.changed(2 * mailbox::RECHECK).await) })
+                let pace = pace_of(key, viewing.as_deref());
+                Box::pin(async move { (key.clone(), w.changed(2 * mailbox::RECHECK, pace).await) })
             })
             .collect();
         let woke = tokio::time::timeout(mailbox::recheck(), futures_util::future::select_all(open));
@@ -136,6 +156,21 @@ pub async fn run(core: Arc<Core>) {
             }
             _ = core.kick.notified() => {}
         }
+    }
+}
+
+/// How soon news on the watcher with this key is fetched: in seconds for
+/// the conversation `viewing` (`c:KEY` or `g:ID`), else in the background.
+fn pace_of(key: &str, viewing: Option<&str>) -> mailbox::Pace {
+    let shown = viewing.is_some_and(|conv| {
+        key == conv
+            || (conv.starts_with("g:")
+                && key.strip_prefix(conv).is_some_and(|e| e.starts_with(':')))
+    });
+    if shown {
+        mailbox::Pace::Chat
+    } else {
+        mailbox::Pace::Background
     }
 }
 
@@ -194,6 +229,29 @@ async fn collect(core: &Core, link: &Link, me: &Identity, from: &Contact) -> Res
             if let Some(r) = r {
                 reacted(core, &conv, &r, &hex(&from.key), &name);
             }
+            continue;
+        }
+        if item.header.offer.what == What::Rotate {
+            // Taken (or not) already; its data says what became of it.
+            let text = String::from_utf8_lossy(item.data.as_deref().unwrap_or_default());
+            if text.is_empty() {
+                continue;
+            }
+            // A contact's new key: the conversation follows it.
+            let moved = Contacts::load(&core.dir)
+                .ok()
+                .and_then(|l| l.get(&from.name).map(|c| c.key))
+                .filter(|k| k != &from.key && &from.key != me.public());
+            let there = match moved {
+                Some(k) => {
+                    let new = conv_of(&k);
+                    core.rename(&conv, &new);
+                    new
+                }
+                None => conv.clone(),
+            };
+            core.post(&there, Msg::system(&text), true);
+            let _ = core.app.emit("convs", ());
             continue;
         }
         if item.header.offer.what == What::Timer {
@@ -256,6 +314,7 @@ fn to_msg(item: &Collected, from: &str) -> Msg {
     msg.reply_to = offer.reply_to.clone().filter(|r| mailbox::valid_id(r));
     msg.at = item.header.at;
     msg.forward_secret = Some(item.forward_secret);
+    msg.sender_verified = Some(item.sender_verified);
     msg.expires_at = item.expires_at();
     msg
 }
@@ -265,7 +324,8 @@ fn reacted(core: &Core, conv: &str, r: &Reaction, key: &str, name: &str) {
         && m.mine
         && !r.emoji.is_empty()
     {
-        core.notify(&format!("{name} reacted {}", r.emoji));
+        // Who, never what: the emoji is content.
+        core.notify(&format!("{name} reacted to your message"));
     }
 }
 
@@ -279,7 +339,17 @@ pub fn group_change(core: &Core, c: &Change) {
             let _ = core
                 .app
                 .emit("toast", format!("You were removed from @{g}."));
-            core.notify(&format!("You were removed from @{g}"));
+            core.notify("You were removed from a group");
+            return;
+        }
+        Change::Unverified(who) => {
+            let _ = core.app.emit(
+                "toast",
+                format!(
+                    "A group change said to be from {who} wasn't taken: it didn't come through \
+                     your prekeys, so whoever has your identity key could have made it."
+                ),
+            );
             return;
         }
         Change::Quiet | Change::Ignored => return,
@@ -293,7 +363,8 @@ pub fn group_change(core: &Core, c: &Change) {
             matches!(c, Change::Joined(..)),
         );
         if matches!(c, Change::Joined(..)) {
-            core.notify(&format!("You were added to @{name}"));
+            // Not the group's name: someone else chose it.
+            core.notify("You were added to a group");
         }
     }
 }
@@ -342,7 +413,7 @@ async fn collect_groups(
         if p.header.offer.what == What::Message {
             msg = Msg::new("text", false, &p.from);
             msg.text = String::from_utf8_lossy(&p.content).into_owned();
-            core.notify(&format!("A message in @{} from {}", p.group, p.from));
+            core.notify(&format!("A group message from {}", p.from));
         } else {
             msg = Msg::new("file", false, &p.from);
             let path = match target_in(&downloads, &p.header.offer) {
@@ -350,6 +421,7 @@ async fn collect_groups(
                     let _ = std::fs::create_dir_all(&downloads);
                     std::fs::write(&path, &p.content)
                         .map_err(|e| format!("{}: {e}", path.display()))?;
+                    cloak_send::transfer::mark_received(&path);
                     Some(path)
                 }
                 _ => None,
@@ -364,7 +436,7 @@ async fn collect_groups(
                 path: path.map(|p| p.display().to_string()),
                 folder: false,
             });
-            core.notify(&format!("{} sent a file to @{}", p.from, p.group));
+            core.notify(&format!("{} sent a file to a group", p.from));
         }
         msg.id = p.header.id.clone();
         msg.reply_to = p
@@ -378,4 +450,19 @@ async fn collect_groups(
         core.post(&conv, msg, true);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_conversation_on_screen_is_fetched_quickly() {
+        use mailbox::Pace::{Background, Chat};
+        assert_eq!(pace_of("c:ab", Some("c:ab")), Chat);
+        assert_eq!(pace_of("c:ab", Some("c:abc")), Background);
+        assert_eq!(pace_of("g:12:3", Some("g:12")), Chat);
+        assert_eq!(pace_of("g:123:3", Some("g:12")), Background);
+        assert_eq!(pace_of("c:ab", None), Background);
+    }
 }

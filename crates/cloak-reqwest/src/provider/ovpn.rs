@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::Deserialize;
 
-use super::{BoxFuture, Provider, country_matches, get_json, iso_country, parse_addresses};
+use super::{BoxFuture, Fetch, Provider, country_matches, iso_country, parse_addresses};
 use crate::{Endpoint, Key, Result, WireGuard};
 
 /// OVPN's public server list, as used by its apps.
@@ -21,6 +21,16 @@ const DNS: &str = "192.165.9.158";
 ///
 /// Servers come from OVPN's public API: each server's `public_key` and
 /// `wireguard_ports` (9929).
+///
+/// # Examples
+///
+/// ```
+/// # fn run() -> cloak_reqwest::Result<()> {
+/// use cloak_reqwest::provider::Ovpn;
+///
+/// let ovpn = Ovpn::new("yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=", "10.128.1.2")?.country("SE");
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Ovpn {
     private_key: Key,
@@ -75,6 +85,7 @@ impl Ovpn {
                         mtu: 1320,
                         keepalive: Some(25),
                         obfuscation: Default::default(),
+                        quantum: Default::default(),
                     },
                 });
             }
@@ -84,8 +95,12 @@ impl Ovpn {
 }
 
 impl Provider for Ovpn {
-    fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
-        Box::pin(async move { Ok(self.endpoints_from(get_json(http, SERVERS_URL).await?)) })
+    fn name(&self) -> Option<&str> {
+        Some("ovpn")
+    }
+
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+        Box::pin(async move { Ok(self.endpoints_from(fetch.json("ovpn", SERVERS_URL).await?)) })
     }
 }
 
@@ -161,7 +176,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn fetches_live_server_list() {
-        let endpoints = ovpn().endpoints(&reqwest::Client::new()).await.unwrap();
+        let endpoints = ovpn()
+            .endpoints(&Fetch::direct(None).unwrap())
+            .await
+            .unwrap();
         assert!(endpoints.len() > 30, "{}", endpoints.len());
     }
 }

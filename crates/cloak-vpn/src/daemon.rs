@@ -3,9 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -15,13 +14,14 @@ use cloak_policy::{Filter, Owner, Route, Rule, Subject};
 use cloak_reqwest::Connector;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{Notify, broadcast};
 
 use crate::config::Config;
 use crate::control::{Event, Request, Response, What, human_duration, now_ms};
 use crate::procinfo;
 use crate::profiles::{self, Options};
+use crate::system::Allowed;
 
 const HISTORY: usize = 1000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -42,6 +42,9 @@ pub struct Runtime {
     pub deny: Vec<String>,
     /// Rules added here (the desktop app), tried before the config's.
     pub rules: Vec<cloak_policy::RuleConfig>,
+    /// Apps added with `cloak-vpn app` (or the desktop app), tried before
+    /// any rule.
+    pub apps: Vec<cloak_policy::AppConfig>,
     /// Settings that take effect at the next start.
     pub advanced: Advanced,
 }
@@ -97,19 +100,43 @@ impl Runtime {
 
     fn save(&self, config: &Config) -> io::Result<()> {
         std::fs::create_dir_all(&config.network.state_dir)?;
-        self.write(&Runtime::path(config))
+        self.write_for(&Runtime::path(config), config.control_group.as_deref())
     }
 
-    /// Reads a file written by [`Runtime::write`].
+    /// Reads a file written by [`Runtime::write`] (`up --runtime`): it's
+    /// encrypted with the VPN's key, which the VPN is handed with it. One
+    /// in plaintext (from before) is read as it is.
     pub fn read(path: &std::path::Path) -> Result<Runtime, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = if cloak_reqwest::vault::is_sealed(&bytes) {
+            cloak_reqwest::vault::read(path).map_err(|e| format!("{}: {e}", path.display()))?
+        } else {
+            bytes
+        };
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Writes them for `up --runtime`, encrypted in the vault (in the
+    /// settings folder, with the VPN's key: see
+    /// [`cloak_reqwest::vault::cover::VPN_CHANGES`]).
     pub fn write(&self, path: &std::path::Path) -> io::Result<()> {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).expect("serializable"))?;
-        std::fs::rename(tmp, path)
+        let bytes = serde_json::to_vec_pretty(self).expect("serializable");
+        cloak_reqwest::vault::write(path, &bytes)
+    }
+
+    /// The same, readable by `group` too (they name sites you allowed and
+    /// blocked).
+    fn write_for(&self, path: &std::path::Path, group: Option<&str>) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).expect("serializable");
+        #[cfg(unix)]
+        return crate::folders::write_private(path, &bytes, group).map_err(io::Error::other);
+        #[cfg(not(unix))]
+        {
+            let _ = group;
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, bytes)?;
+            std::fs::rename(tmp, path)
+        }
     }
 
     /// Checks these against the config file and makes them the ones the
@@ -124,6 +151,9 @@ impl Runtime {
     fn check(&self, config: &Config) -> Result<(), String> {
         // The advanced settings don't change what rules and lists mean.
         compile(config, self)?;
+        for changes in self.overrides.values() {
+            profiles::check_settable(changes, &config.env_dir)?;
+        }
         user_lists(&self.added_lists)?;
         cloak_policy::blocklist::resolve(&block_lists(config, self))?;
         Ok(())
@@ -217,6 +247,41 @@ impl Runtime {
                 self.rules = rules;
                 "rules saved".into()
             }
+            Request::App { mut app } => {
+                // The binary's hash as the VPN reads it, where it can: what
+                // a direct app must still be to go direct.
+                if let Some(path) = app.path.clone() {
+                    match crate::apps::file_hash(std::path::Path::new(&path)) {
+                        Ok(h) => app.sha256 = Some(h),
+                        Err(e) if app.sha256.is_none() && app.id.is_none() => {
+                            return Err(format!("{path}: {e}"));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let route = app.route.clone();
+                if route != DIRECT && route != BLOCK && !config.profile_names().contains(&route) {
+                    return Err(format!(
+                        "no profile named `{route}` (profiles: {})",
+                        config.profile_names().join(", ")
+                    ));
+                }
+                app.validate()?;
+                let text = format!("{}: {}", app.name, crate::apps::route_words(&route));
+                crate::apps::upsert(&mut self.apps, app);
+                text
+            }
+            Request::AppRemove { ref name } => {
+                if !self.apps.iter().any(|a| a.name == *name) {
+                    return Err(if config.apps.iter().any(|a| a.name == *name) {
+                        format!("`{name}` is in the config file: take it out there")
+                    } else {
+                        format!("no app named `{name}` (`cloak vpn app list`)")
+                    });
+                }
+                self.apps.retain(|a| a.name != *name);
+                format!("{name}: back to the rules and the default route")
+            }
             Request::Advanced {
                 kill_switch,
                 block_ipv6,
@@ -250,6 +315,7 @@ pub fn settings(config: &Config, runtime: &Runtime) -> serde_json::Value {
         "config_deny": config.block.deny,
         "rules": runtime.rules,
         "config_rules": config.rules,
+        "apps": app_list(config, runtime),
         "added_lists": runtime.added_lists,
         "removed_lists": runtime.removed_lists,
         "config_lists": config.block.lists,
@@ -317,11 +383,78 @@ struct Profile {
 }
 
 /// What the config compiles into.
-struct Policy {
+pub struct Policy {
     rules: Vec<Rule>,
     default: Route,
     needs_owner: bool,
     needs_process: bool,
+    /// Some app rule needs executables' hashes.
+    needs_hash: bool,
+    /// There are app rules, so processes' app ids are looked up.
+    has_apps: bool,
+}
+
+impl Policy {
+    /// Where a connection goes by the rules (blocklists aside), and why;
+    /// `vpn_paused`: what would go through the VPN goes out directly.
+    pub fn route(&self, subject: &Subject, vpn_paused: bool) -> (Route, String) {
+        let (route, reason) = self
+            .rules
+            .iter()
+            .find(|r| r.matches(subject))
+            .map(|r| (r.route.clone(), r.label.clone()))
+            .unwrap_or_else(|| (self.default.clone(), "default".into()));
+        if matches!(route, Route::Profile(_)) && vpn_paused {
+            return (Route::Direct, "VPN paused".into());
+        }
+        (route, reason)
+    }
+
+    /// Whether matching needs executables' hashes.
+    pub fn needs_hash(&self) -> bool {
+        self.needs_hash
+    }
+}
+
+/// Every app and where it goes: the ones added at runtime, then the config
+/// file's, each with whether it runs now and whether its binary changed
+/// since it was added (a direct app then goes through the VPN instead).
+pub fn app_list(config: &Config, runtime: &Runtime) -> serde_json::Value {
+    let running = crate::apps::running();
+    let entries = runtime
+        .apps
+        .iter()
+        .map(|a| (a, "yours"))
+        .chain(config.apps.iter().map(|a| (a, "config")));
+    serde_json::Value::Array(
+        entries
+            .map(|(a, source)| {
+                let changed = match (&a.path, &a.sha256) {
+                    (Some(p), Some(h)) => crate::apps::cached_hash(std::path::Path::new(p))
+                        .is_some_and(|now| !now.eq_ignore_ascii_case(h)),
+                    _ => false,
+                };
+                let processes: usize = running
+                    .iter()
+                    .filter(|r| {
+                        a.path.as_deref() == Some(r.path.as_str())
+                            || (a.id.is_some() && a.id == r.id)
+                    })
+                    .map(|r| r.processes)
+                    .sum();
+                serde_json::json!({
+                    "name": a.name,
+                    "route": a.route,
+                    "path": a.path,
+                    "id": a.id,
+                    "sha256": a.sha256,
+                    "source": source,
+                    "changed": changed,
+                    "running": processes,
+                })
+            })
+            .collect(),
+    )
 }
 
 pub struct Daemon {
@@ -335,15 +468,18 @@ pub struct Daemon {
     history: Mutex<VecDeque<Event>>,
     direct_dns: Vec<SocketAddr>,
     bypass: Option<cloak_reqwest::Bypass>,
-    /// While above zero, the daemon itself is making requests that pass
-    /// through the TUN device (fetching server lists): look out for them.
-    own_requests: AtomicUsize,
+    /// How providers' APIs are reached before a tunnel is up: around the
+    /// VPN route and the kill switch, with the direct DNS servers.
+    bootstrap: Option<cloak_reqwest::Bootstrap>,
     pub shutdown: Notify,
     started: Instant,
     counters: Mutex<Counters>,
     /// Decisions made when connections were attempted, for when they're
     /// opened: keyed by the program's address and port.
     decided: Mutex<HashMap<std::net::SocketAddrV4, Decision>>,
+    /// Blocklists are due but weren't downloaded: no VPN profile was
+    /// connected to fetch them through.
+    lists_waiting: Mutex<bool>,
 }
 
 struct Decision {
@@ -363,24 +499,40 @@ struct Counters {
     errors: u64,
 }
 
-fn compile(config: &Config, runtime: &Runtime) -> Result<Policy, String> {
+/// The config file and the changes made at runtime as one policy: apps
+/// first (blocked ones, then the rest; yours, then the file's), then rules
+/// (yours, then the file's), then the default route.
+pub fn compile(config: &Config, runtime: &Runtime) -> Result<Policy, String> {
     let names = config.profile_names();
-    for r in &runtime.rules {
-        if r.route != DIRECT && r.route != BLOCK && !names.contains(&r.route) {
-            return Err(format!("no profile named `{}`", r.route));
-        }
-    }
-    let mut rules: Vec<Rule> = runtime
+    let routes = runtime
         .rules
         .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let mut r = r.clone();
-            r.name.get_or_insert_with(|| format!("your rule {}", i + 1));
-            Rule::compile(i, &r)
-        })
+        .map(|r| &r.route)
+        .chain(runtime.apps.iter().map(|a| &a.route));
+    for route in routes {
+        if route != DIRECT && route != BLOCK && !names.contains(route) {
+            return Err(format!("no profile named `{route}`"));
+        }
+    }
+    // Blocked apps first: one that's also listed (say, by another path)
+    // with another route still never gets out.
+    let (blocked, others): (Vec<_>, Vec<_>) = runtime
+        .apps
+        .iter()
+        .chain(&config.apps)
+        .partition(|a| a.route == BLOCK);
+    let mut rules: Vec<Rule> = blocked
+        .into_iter()
+        .chain(others)
+        .map(Rule::from_app)
         .collect::<Result<_, _>>()?;
-    let n = rules.len();
+    let apps = rules.len();
+    for (i, r) in runtime.rules.iter().enumerate() {
+        let mut r = r.clone();
+        r.name.get_or_insert_with(|| format!("your rule {}", i + 1));
+        rules.push(Rule::compile(i, &r)?);
+    }
+    let n = runtime.rules.len();
     for (i, r) in config.rules.iter().enumerate() {
         rules.push(Rule::compile(n + i, r)?);
     }
@@ -388,6 +540,8 @@ fn compile(config: &Config, runtime: &Runtime) -> Result<Policy, String> {
     Ok(Policy {
         needs_owner: rules.iter().any(Rule::needs_owner),
         needs_process: rules.iter().any(Rule::needs_process),
+        needs_hash: rules.iter().any(Rule::needs_hash),
+        has_apps: apps > 0,
         rules,
         default,
     })
@@ -422,6 +576,15 @@ impl Daemon {
         let direct_dns = crate::config::parse_servers(&crate::system::direct_dns_servers(&config))?;
         tracing::debug!("direct DNS servers: {direct_dns:?}");
         let (events, _) = broadcast::channel(1024);
+        // Where the kill switch passes exact addresses (macOS), each one
+        // cloak's own requests reach is added just before.
+        let lookups = config.dns.bootstrap()?;
+        tracing::debug!("cloak's own lookups: {}", lookups.describe());
+        let bootstrap = bypass.as_ref().map(|b| {
+            cloak_reqwest::Bootstrap::new(Some(b.clone()), direct_dns.clone())
+                .lookups(lookups.clone())
+                .before_connect(|addr, tcp| crate::system::allow(&[Allowed { tcp, addr }]))
+        });
         let daemon = Arc::new(Daemon {
             config: RwLock::new(Arc::new(config)),
             policy: RwLock::new(Arc::new(policy)),
@@ -433,27 +596,32 @@ impl Daemon {
             history: Mutex::new(VecDeque::new()),
             direct_dns,
             bypass,
-            own_requests: AtomicUsize::new(0),
+            bootstrap,
             shutdown: Notify::new(),
             started: Instant::now(),
             counters: Mutex::new(Counters::default()),
             decided: Mutex::new(HashMap::new()),
+            lists_waiting: Mutex::new(false),
         });
         daemon.connect_profiles(None).await?;
         daemon.load_blocklists(false).await;
         Ok(daemon)
     }
 
-    /// Lets the kill switch pass every connected profile's servers, and
-    /// the direct DNS servers.
+    /// Lets the kill switch pass every connected profile's servers and the
+    /// direct DNS servers, and no longer what else it let through before
+    /// (servers dropped on reconnecting, direct connections).
     pub fn allow_servers(&self) {
-        for p in self.profiles.read().unwrap().values() {
-            if let Some(c) = &p.connector {
-                allow_endpoints(c);
-            }
-        }
-        let dns: Vec<IpAddr> = self.direct_dns.iter().map(|s| s.ip()).collect();
-        crate::system::allow(&dns);
+        let mut entries: Vec<Allowed> = self
+            .profiles
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(|p| p.connector.as_ref())
+            .flat_map(endpoints_to_allow)
+            .collect();
+        entries.extend(self.direct_dns.iter().map(|s| Allowed::udp(*s)));
+        crate::system::allow_exactly(&entries);
     }
 
     fn config(&self) -> Arc<Config> {
@@ -466,7 +634,7 @@ impl Daemon {
         let config = self.config();
         let runtime = self.runtime.lock().unwrap().clone();
         let policy = self.policy.read().unwrap().clone();
-        let mut used = config.used_profiles_with(&runtime.rules);
+        let mut used = config.used_profiles_with(&runtime.rules, &runtime.apps);
         if let Route::Profile(p) = &policy.default
             && !used.contains(p)
         {
@@ -488,12 +656,37 @@ impl Daemon {
                 Some(changes) => profiles::merge(&base, changes),
                 None => base,
             };
-            self.own_requests.fetch_add(1, Ordering::SeqCst);
-            let built = profiles::build(&options, self.bypass.clone()).await;
+            // Once a tunnel is up, providers are asked through it (this
+            // profile's own, else another's), never around the VPN.
+            let through = {
+                let profiles = self.profiles.read().unwrap();
+                profiles
+                    .get(&name)
+                    .and_then(|p| p.connector.clone())
+                    .or_else(|| profiles.values().find_map(|p| p.connector.clone()))
+            };
+            let tunnelled = through.is_some();
+            let built = profiles::build(
+                &options,
+                self.bypass.clone(),
+                self.bootstrap.clone(),
+                through,
+                &config.dns.bootstrap()?,
+            )
+            .await
+            .map_err(|e| {
+                if tunnelled {
+                    format!(
+                        "{e} (the provider was asked through the VPN; if the VPN itself is \
+                         what's failing, restart it with `cloak down`, then `cloak up`)"
+                    )
+                } else {
+                    e
+                }
+            });
             if let Ok(connector) = &built {
-                allow_endpoints(connector);
+                crate::system::allow(&endpoints_to_allow(connector));
             }
-            self.own_requests.fetch_sub(1, Ordering::SeqCst);
             let profile = match built {
                 Ok(connector) => {
                     report.push(format!("{name}: {}", summary(&connector)));
@@ -520,6 +713,7 @@ impl Daemon {
                 .unwrap()
                 .insert(name, Arc::new(profile));
         }
+        self.allow_servers();
         Ok(report)
     }
 
@@ -541,18 +735,26 @@ impl Daemon {
             max_age: Duration::from_secs(config.block.refresh_hours.max(1) * 3600),
         };
         let client = if download {
-            self.download_client().await
+            self.download_client(&config).await
         } else {
-            None
+            Err(String::new())
         };
-        let loaded =
-            cloak_policy::blocklist::load(&lists, &cache, client.as_ref().map(Download::client))
-                .await;
+        let loaded = cloak_policy::blocklist::load(
+            &lists,
+            &cache,
+            client.as_ref().ok().map(Download::client),
+        )
+        .await;
+        let held_back = match &client {
+            Err(e) if !e.is_empty() && loaded.stale > 0 => Some(e.clone()),
+            _ => None,
+        };
         drop(client);
-        self.own_requests
-            .fetch_sub(download as usize, Ordering::SeqCst);
         for w in &loaded.warnings {
             tracing::warn!("{w}");
+        }
+        if let Some(e) = &held_back {
+            tracing::warn!("{e}");
         }
         let n = loaded.blocklist.len();
         let mut deny = config.block.deny.clone();
@@ -564,37 +766,62 @@ impl Daemon {
         if loaded.stale > 0 && !download {
             tracing::info!("{} blocklists to download", loaded.stale);
         }
-        format!("blocking {n} domains from {} lists", lists.len())
+        *self.lists_waiting.lock().unwrap() = held_back.is_some();
+        let summary = format!("blocking {n} domains from {} lists", lists.len());
+        match held_back {
+            Some(e) => format!("{summary}\n{e}"),
+            None => summary,
+        }
     }
 
-    /// An HTTP client for list downloads: through the first VPN profile, or
-    /// direct when none is in use. Counts as an own request until the
-    /// caller is done.
-    async fn download_client(&self) -> Option<Download> {
-        self.own_requests.fetch_add(1, Ordering::SeqCst);
+    /// An HTTP client for list downloads: through the first connected VPN
+    /// profile; directly (around the VPN, as cloak's own requests go) only
+    /// when `[block] download_direct` says so.
+    async fn download_client(&self, config: &Config) -> Result<Download, String> {
         let connector = self
             .profiles
             .read()
             .unwrap()
             .values()
             .find_map(|p| p.connector.clone());
+        let in_use = !self.profiles.read().unwrap().is_empty();
+        download_route(connector.is_some(), in_use, config.block.download_direct)?;
         match connector {
-            Some(c) => c.client().await.ok().map(Download::Vpn),
-            None => reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .ok()
-                .map(Download::Direct),
+            Some(c) => c
+                .client()
+                .await
+                .map(Download::Vpn)
+                .map_err(|e| format!("blocklists not downloaded: {e}")),
+            None => {
+                let fetch = match &self.bootstrap {
+                    Some(b) => cloak_reqwest::provider::Fetch::bootstrapped(b, None).await,
+                    None => cloak_reqwest::provider::Fetch::direct_with(
+                        None,
+                        &config
+                            .dns
+                            .bootstrap()
+                            .map_err(|e| format!("blocklists: {e}"))?,
+                    ),
+                };
+                fetch
+                    .map(Download::Direct)
+                    .map_err(|e| format!("blocklists not downloaded: {e}"))
+            }
         }
     }
 
-    /// Downloads blocklists now and then, for as long as the daemon runs.
+    /// Downloads blocklists now and then, for as long as the daemon runs;
+    /// while they wait for a VPN profile to connect, every few minutes.
     pub async fn refresh_blocklists(self: Arc<Self>) {
         loop {
             let summary = self.load_blocklists(true).await;
             tracing::info!("{summary}");
-            let hours = self.config().block.refresh_hours.max(1);
-            tokio::time::sleep(Duration::from_secs(hours * 3600)).await;
+            let wait = if *self.lists_waiting.lock().unwrap() {
+                Duration::from_secs(300)
+            } else {
+                Duration::from_secs(self.config().block.refresh_hours.max(1) * 3600)
+            };
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -658,67 +885,17 @@ impl Daemon {
             return (Route::Block, list);
         }
         let policy = self.policy.read().unwrap().clone();
-        let (route, reason) = policy
-            .rules
-            .iter()
-            .find(|r| r.matches(subject))
-            .map(|r| (r.route.clone(), r.label.clone()))
-            .unwrap_or_else(|| (policy.default.clone(), "default".into()));
-        if matches!(route, Route::Profile(_)) && active(&self.pauses.lock().unwrap().vpn) {
-            return (Route::Direct, "VPN paused".into());
-        }
-        (route, reason)
+        policy.route(subject, active(&self.pauses.lock().unwrap().vpn))
     }
 
-    /// Resolves a name with the direct DNS servers, around the VPN.
+    /// Resolves a name with the direct DNS servers, around the VPN: for a
+    /// connection routed directly (your choice), so its name is looked up
+    /// the way the system would, plain DNS.
     async fn resolve_direct(&self, host: &str) -> io::Result<Vec<Ipv4Addr>> {
-        use cloak_reqwest::dns::{Answer, TYPE_A, parse_response, query};
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-        if let Some(bypass) = &self.bypass {
-            bypass.apply(&socket, false)?;
-        }
-        let id: u16 = rand_id();
-        let msg = query(id, host, TYPE_A)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad host name"))?;
-        for server in &self.direct_dns {
-            for _ in 0..2 {
-                socket.send_to(&msg, server).await?;
-                let mut buf = [0u8; 1500];
-                let Ok(Ok((n, from))) =
-                    tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf)).await
-                else {
-                    continue;
-                };
-                if from != *server {
-                    continue;
-                }
-                match parse_response(&buf[..n], TYPE_A) {
-                    Some((rid, Answer::Addresses(addrs))) if rid == id => {
-                        let v4: Vec<Ipv4Addr> = addrs
-                            .into_iter()
-                            .filter_map(|a| match a {
-                                IpAddr::V4(v4) => Some(v4),
-                                IpAddr::V6(_) => None,
-                            })
-                            .collect();
-                        if !v4.is_empty() {
-                            return Ok(v4);
-                        }
-                    }
-                    Some((rid, Answer::NoSuchName | Answer::NoData)) if rid == id => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("{host} doesn't exist"),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("couldn't resolve {host} directly"),
-        ))
+        cloak_reqwest::Bootstrap::new(self.bypass.clone(), self.direct_dns.clone())
+            .lookups(cloak_reqwest::doh::BootstrapDns::System)
+            .resolve(host)
+            .await
     }
 
     /// An ordinary connection, marked so it goes around the VPN.
@@ -738,7 +915,7 @@ impl Daemon {
             if let Some(bypass) = &self.bypass {
                 bypass.apply(&socket, false)?;
             }
-            crate::system::allow(&[addr.into()]);
+            crate::system::allow(&[Allowed::tcp((addr, port).into())]);
             match tokio::time::timeout(CONNECT_TIMEOUT, socket.connect((addr, port).into())).await {
                 Ok(Ok(s)) => return Ok(s),
                 Ok(Err(e)) => last = e,
@@ -749,27 +926,29 @@ impl Daemon {
     }
 
     /// Where a new connection goes: looks up its owner if rules or a
-    /// monitor need it.
+    /// monitor need it. cloak's own requests don't come here (they go
+    /// around the VPN or through a tunnel); one that did would follow the
+    /// rules like any program's, never go out directly on its own.
     fn decide_flow(&self, flow: &Flow) -> Decision {
         let policy = self.policy.read().unwrap().clone();
-        let own = self.own_requests.load(Ordering::SeqCst) > 0;
         let watching = self.events.receiver_count() > 0;
-        let owner: Option<Owner> = if policy.needs_owner || own || watching {
-            procinfo::owner(flow.src, flow.dst, policy.needs_process || own || watching)
+        let mut owner: Option<Owner> = if policy.needs_owner || watching {
+            procinfo::owner(flow.src, flow.dst, policy.needs_process || watching)
         } else {
             None
         };
-        let (route, reason) = if owner.as_ref().and_then(|o| o.pid) == Some(std::process::id()) {
-            (Route::Direct, "cloak-vpn itself".to_string())
-        } else {
-            let subject = Subject {
-                host: flow.host.clone(),
-                ip: flow.host.is_none().then_some(*flow.dst.ip()),
-                port: flow.dst.port(),
-                owner: owner.clone(),
-            };
-            self.decide(&subject)
+        if let Some(o) = owner.as_mut()
+            && (policy.has_apps || watching)
+        {
+            crate::apps::complete(o, policy.needs_hash);
+        }
+        let subject = Subject {
+            host: flow.host.clone(),
+            ip: flow.host.is_none().then_some(*flow.dst.ip()),
+            port: flow.dst.port(),
+            owner: owner.clone(),
         };
+        let (route, reason) = self.decide(&subject);
         Decision {
             route,
             reason,
@@ -790,6 +969,7 @@ impl Daemon {
             program: owner.and_then(|o| o.program().map(str::to_string)),
             pid: owner.and_then(|o| o.pid),
             user: owner.map(|o| procinfo::user_name(o.uid)),
+            app: owner.and_then(|o| o.app_id.clone()),
             ..Default::default()
         }
     }
@@ -972,6 +1152,7 @@ impl Daemon {
                             .map(|p| p.options.clone());
                         profiles::parse(&profiles::merge(&current.unwrap_or_default(), &changes))?;
                     }
+                    profiles::check_settable(&changes, &self.config().env_dir)?;
                     {
                         let mut rt = self.runtime.lock().unwrap();
                         for name in &targets {
@@ -1097,10 +1278,19 @@ impl Daemon {
                 uid,
             } => {
                 let ip = host.parse::<Ipv4Addr>().ok();
-                let owner = (program.is_some() || uid.is_some()).then(|| Owner {
-                    uid: uid.unwrap_or(0),
-                    exe: program.clone(),
-                    ..Default::default()
+                let owner = (program.is_some() || uid.is_some()).then(|| {
+                    let mut o = Owner {
+                        uid: uid.unwrap_or(0),
+                        exe: program.clone(),
+                        ..Default::default()
+                    };
+                    // A path: what app rules know it by (its hash, its
+                    // bundle), as for a running program.
+                    if let Some(p) = program.as_deref().filter(|p| p.contains(['/', '\\'])) {
+                        o.sha256 = crate::apps::cached_hash(std::path::Path::new(p));
+                        o.app_id = crate::apps::app_id(None, Some(p), None);
+                    }
+                    o
                 });
                 let subject = Subject {
                     host: ip.is_none().then(|| host.clone()),
@@ -1153,6 +1343,41 @@ impl Daemon {
                 let report = self.connect_profiles(None).await?;
                 Response::ok(format!("rules saved\n{}", report.join("\n")))
             }
+            Request::App { .. } | Request::AppRemove { .. } => {
+                let text = self.change(request)?;
+                self.recompile()?;
+                let report = self.connect_profiles(None).await?;
+                Response::ok(
+                    std::iter::once(text)
+                        .chain(report)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            }
+            Request::Apps => {
+                let config = self.config();
+                let runtime = self.runtime.lock().unwrap().clone();
+                let list = app_list(&config, &runtime);
+                let mut r = Response::ok(apps_text(&list));
+                r.data = list;
+                r
+            }
+            Request::Leaks => {
+                let config = self.config();
+                let mut r = Response::ok("");
+                r.data = serde_json::json!({
+                    "firewall": crate::system::firewall_check(&config),
+                    "direct_dns": self.direct_dns.iter().map(|s| s.ip().to_string()).collect::<Vec<_>>(),
+                    "pid": std::process::id(),
+                    "kill_switch": config.kill_switch,
+                    "block_ipv6": config.block_ipv6,
+                    "udp": config.udp,
+                    "direct_stun": config.direct_stun,
+                    "interface": config.network.interface,
+                    "mark": config.network.mark,
+                });
+                r
+            }
             Request::Advanced { .. } => Response::ok(self.change(request)?),
             Request::Shutdown => {
                 self.shutdown.notify_one();
@@ -1179,8 +1404,11 @@ impl Daemon {
                 config.profile_names().join(", ")
             )),
             None => {
-                let rules = self.runtime.lock().unwrap().rules.clone();
-                let mut used = config.used_profiles_with(&rules);
+                let (rules, apps) = {
+                    let rt = self.runtime.lock().unwrap();
+                    (rt.rules.clone(), rt.apps.clone())
+                };
+                let mut used = config.used_profiles_with(&rules, &apps);
                 if let Route::Profile(p) = &self.policy.read().unwrap().default
                     && !used.contains(p)
                 {
@@ -1221,6 +1449,10 @@ impl Daemon {
                 .get(name)
                 .cloned()
                 .expect("listed");
+            let quantum = p
+                .connector
+                .as_ref()
+                .is_some_and(|c| c.is_quantum_resistant());
             let (endpoints, countries) = match &p.connector {
                 Some(c) => {
                     let mut countries: Vec<String> = c
@@ -1238,6 +1470,7 @@ impl Daemon {
                 "name": name,
                 "endpoints": endpoints,
                 "countries": countries,
+                "post_quantum": quantum,
                 "options": profiles::to_args(&p.options),
                 "error": p.error,
             }));
@@ -1247,6 +1480,13 @@ impl Daemon {
             "uptime": self.started.elapsed().as_secs(),
             "default": policy.default.name(),
             "rules": policy.rules.len(),
+            // Rules (apps' too) that send something around the VPN: with
+            // any, the VPN doesn't cover everything (cloak-code asks).
+            "direct_rules": policy
+                .rules
+                .iter()
+                .filter(|r| matches!(r.route, Route::Direct))
+                .count(),
             "vpn_paused": vpn_pause,
             "blocking": blocking_enabled,
             "blocking_paused": block_pause,
@@ -1258,6 +1498,12 @@ impl Daemon {
             "interface": config.network.interface,
             "block_ipv6": config.block_ipv6,
             "udp": config.udp,
+            "direct_stun": config.direct_stun,
+            "bootstrap_dns": config
+                .dns
+                .bootstrap()
+                .map(|b| b.describe())
+                .unwrap_or_default(),
             // Where the system's DNS should point while it's up, and which
             // version is running: for `cloak doctor`.
             "dns_server": config.network.gateway().to_string(),
@@ -1293,7 +1539,7 @@ impl Daemon {
                 }
                 None => {
                     text += &format!(
-                        "profile {}: {} servers in {}\n",
+                        "profile {}: {} servers in {}{}\n",
                         p["name"].as_str().unwrap_or(""),
                         p["endpoints"],
                         p["countries"]
@@ -1303,7 +1549,12 @@ impl Daemon {
                                 .filter_map(|x| x.as_str())
                                 .collect::<Vec<_>>()
                                 .join(", "))
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                        if p["post_quantum"] == true {
+                            "; post-quantum (ML-KEM-1024)"
+                        } else {
+                            ""
+                        }
                     )
                 }
             }
@@ -1322,6 +1573,27 @@ impl Daemon {
                     .join(", ")
             ),
         };
+        text += &format!(
+            "cloak's own lookups before the VPN is up: {}\n",
+            data["bootstrap_dns"].as_str().unwrap_or("")
+        );
+        if let Some(apps) = data["apps"].as_array().filter(|a| !a.is_empty()) {
+            text += &format!(
+                "apps: {}\n",
+                apps.iter()
+                    .map(|a| format!(
+                        "{} → {}",
+                        a["name"].as_str().unwrap_or("?"),
+                        match a["route"].as_str().unwrap_or("?") {
+                            DIRECT => "DIRECT",
+                            BLOCK => "blocked",
+                            p => p,
+                        }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         let c = &data["counters"];
         text += &format!(
             "connections: {} through the VPN, {} direct, {} blocked, {} lookups blocked, {} failed\n",
@@ -1335,23 +1607,77 @@ impl Daemon {
     }
 }
 
+/// [`app_list`] in words, one app a line.
+pub fn apps_text(list: &serde_json::Value) -> String {
+    let apps = list.as_array().map(Vec::as_slice).unwrap_or_default();
+    if apps.is_empty() {
+        return "no apps of yours yet: e.g. `cloak vpn app firefox --profile ch`, \
+                `--block`, or `--direct` (around the VPN)\n"
+            .into();
+    }
+    apps.iter()
+        .map(|a| {
+            let s = |k: &str| a[k].as_str().unwrap_or("");
+            let mut line = format!("{:<16} {}", s("name"), crate::apps::route_words(s("route")));
+            let what = [s("id"), s("path")]
+                .into_iter()
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !what.is_empty() {
+                line += &format!(" [{what}]");
+            }
+            if a["changed"].as_bool() == Some(true) {
+                line += if s("route") == DIRECT {
+                    " (CHANGED since you added it: it goes through the VPN until you add it again)"
+                } else {
+                    " (changed since you added it)"
+                };
+            }
+            if s("source") == "config" {
+                line += " (config file)";
+            }
+            line + "\n"
+        })
+        .collect()
+}
+
 /// Makes a cached file look old, so the next load fetches it again.
 fn filetime_old(path: &std::path::Path) -> io::Result<()> {
     let f = std::fs::File::options().write(true).open(path)?;
     f.set_modified(SystemTime::UNIX_EPOCH)
 }
 
+/// Whether blocklists may be downloaded: through a connected profile, or
+/// directly when `direct` (`[block] download_direct`) allows it. Never
+/// directly otherwise; the error says why and how to allow it. `in_use`:
+/// some profile is in use (it may connect later).
+fn download_route(connected: bool, in_use: bool, direct: bool) -> Result<(), String> {
+    if connected || direct {
+        return Ok(());
+    }
+    let why = if in_use {
+        "no VPN profile is connected yet to fetch them through (tried again in 5 minutes)"
+    } else {
+        "no VPN profile is in use to fetch them through"
+    };
+    Err(format!(
+        "blocklists not downloaded: {why}. To download them from your own address, around \
+         the VPN, set `download_direct = true` under [block] in vpn.toml."
+    ))
+}
+
 /// The client blocklists are downloaded with.
 enum Download {
     Vpn(cloak_reqwest::Client),
-    Direct(reqwest::Client),
+    Direct(cloak_reqwest::provider::Fetch),
 }
 
 impl Download {
     fn client(&self) -> &reqwest::Client {
         match self {
             Download::Vpn(c) => c,
-            Download::Direct(c) => c,
+            Download::Direct(f) => f.http(),
         }
     }
 }
@@ -1365,25 +1691,32 @@ fn summary(c: &Connector) -> String {
     countries.sort();
     countries.dedup();
     format!(
-        "{} servers in {}",
+        "{} servers in {}{}",
         c.endpoints().len(),
-        countries.join(", ")
+        countries.join(", "),
+        if c.is_quantum_resistant() {
+            "; post-quantum (ML-KEM-1024)"
+        } else {
+            ""
+        }
     )
 }
 
-/// Lets the kill switch pass a profile's VPN servers (where it can't tell
-/// cloak's own packets apart).
-fn allow_endpoints(connector: &Connector) {
-    let addrs: Vec<IpAddr> = connector
+/// What the kill switch must pass for a profile's VPN servers (where it
+/// can't tell cloak's own packets apart): WireGuard's UDP, or TCP when
+/// it's wrapped in TCP.
+fn endpoints_to_allow(connector: &Connector) -> Vec<Allowed> {
+    connector
         .endpoints()
         .iter()
-        .map(|e| e.wireguard.remote().ip())
-        .collect();
-    crate::system::allow(&addrs);
-}
-
-fn rand_id() -> u16 {
-    rand::random()
+        .map(|e| {
+            let wg = &e.wireguard;
+            match wg.obfuscation {
+                cloak_reqwest::Obfuscation::None => Allowed::udp(wg.remote()),
+                _ => Allowed::tcp(wg.remote()),
+            }
+        })
+        .collect()
 }
 
 async fn send<T: Serialize>(
@@ -1408,6 +1741,21 @@ impl Handler for Net {
     }
 
     fn dns(&self, name: &str) -> DnsVerdict {
+        // The system VPN doesn't reach onion services (only `--tor` does):
+        // "no such name", never a lookup through the VPN.
+        if cloak_reqwest::onion::is_onion(name) {
+            self.0.emit(Event {
+                time: now_ms(),
+                kind: "dns-block".into(),
+                host: name.to_string(),
+                route: BLOCK.into(),
+                reason:
+                    "onion address: only reachable over Tor (cloak curl --tor, cloak-tunnel --tor)"
+                        .into(),
+                ..Default::default()
+            });
+            return DnsVerdict::Block;
+        }
         match self.0.blocked(name) {
             Some(list) => {
                 self.0.emit(Event {
@@ -1428,6 +1776,24 @@ impl Handler for Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Blocklists come through the VPN, or directly only when allowed.
+    #[test]
+    fn blocklists_never_download_directly_unasked() {
+        assert!(download_route(true, true, false).is_ok());
+        assert!(download_route(false, false, true).is_ok());
+        let e = download_route(false, true, false).unwrap_err();
+        assert!(e.contains("download_direct = true"), "{e}");
+        assert!(e.contains("connected yet"));
+        let e = download_route(false, false, false).unwrap_err();
+        assert!(
+            e.contains("download_direct = true") && e.contains("in use"),
+            "{e}"
+        );
+        let c = Config::parse("[block]\ndownload_direct = true").unwrap();
+        assert!(c.block.download_direct);
+        assert!(!Config::parse("").unwrap().block.download_direct);
+    }
 
     fn first_match(p: &Policy, host: &str) -> String {
         let s = Subject {
@@ -1462,6 +1828,107 @@ mod tests {
         assert_eq!(p.rules.len(), 2);
         rt.rules[0].route = "nowhere".into();
         assert!(compile(&config, &rt).is_err());
+    }
+
+    fn by(exe: &str, hash: Option<&str>) -> Subject {
+        Subject {
+            host: Some("example.com".into()),
+            port: 443,
+            owner: Some(Owner {
+                exe: Some(exe.into()),
+                sha256: hash.map(Into::into),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn apps_come_before_rules_and_are_hashed_when_added() {
+        let dir = std::env::temp_dir().join(format!("cloak-daemon-apps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ff = dir.join("firefox");
+        std::fs::write(&ff, b"firefox, version 1").unwrap();
+        let ff_path = ff.to_string_lossy().into_owned();
+        let config = Config::parse(
+            "[profiles.ch]\n[profiles.vpn]\n[[rule]]\nname = \"to ch\"\nroute = \"ch\"\n",
+        )
+        .unwrap();
+        let mut rt = Runtime::default();
+        let add = |rt: &mut Runtime, route: &str| {
+            rt.change(
+                &config,
+                Request::App {
+                    app: cloak_policy::AppConfig {
+                        name: "firefox".into(),
+                        path: Some(ff_path.clone()),
+                        route: route.into(),
+                        ..Default::default()
+                    },
+                },
+            )
+        };
+        let text = add(&mut rt, "block").unwrap();
+        assert!(text.contains("blocked"), "{text}");
+        let hash = rt.apps[0].sha256.clone().expect("hashed when added");
+        let p = compile(&config, &rt).unwrap();
+        assert!(p.needs_hash());
+        assert_eq!(p.route(&by(&ff_path, Some(&hash)), false).0, Route::Block);
+        // Renamed: still blocked, by its hash; and pausing the VPN doesn't
+        // let it out.
+        assert_eq!(p.route(&by("/tmp/x", Some(&hash)), true).0, Route::Block);
+        // Something else: the config's rule.
+        let (route, reason) = p.route(&by("/usr/bin/curl", Some("00")), false);
+        assert_eq!(
+            (route, reason.as_str()),
+            (Route::Profile("ch".into()), "to ch")
+        );
+
+        // Changed to direct, by name: one entry.
+        let text = add(&mut rt, "direct").unwrap();
+        assert!(text.contains("DIRECT"), "{text}");
+        assert_eq!(rt.apps.len(), 1);
+        let p = compile(&config, &rt).unwrap();
+        assert_eq!(p.route(&by(&ff_path, Some(&hash)), false).0, Route::Direct);
+        // Another binary in its place doesn't go direct.
+        let (route, reason) = p.route(&by(&ff_path, Some("ff")), false);
+        assert_eq!(
+            (route, reason.as_str()),
+            (Route::Profile("ch".into()), "to ch")
+        );
+
+        assert!(add(&mut rt, "nowhere").unwrap_err().contains("no profile"));
+        let list = app_list(&config, &rt);
+        assert_eq!(list[0]["route"], "direct");
+        assert_eq!(list[0]["changed"], false);
+        std::fs::write(&ff, b"firefox, version 2, swapped").unwrap();
+        let list = app_list(&config, &rt);
+        assert_eq!(list[0]["changed"], true);
+        assert!(apps_text(&list).contains("CHANGED"), "{}", apps_text(&list));
+
+        // Kept across restarts.
+        let json = serde_json::to_string(&rt).unwrap();
+        let back: Runtime = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.apps, rt.apps);
+
+        rt.change(
+            &config,
+            Request::AppRemove {
+                name: "firefox".into(),
+            },
+        )
+        .unwrap();
+        assert!(rt.apps.is_empty());
+        assert!(
+            rt.change(
+                &config,
+                Request::AppRemove {
+                    name: "firefox".into()
+                }
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

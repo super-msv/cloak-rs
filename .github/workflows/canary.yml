@@ -1,0 +1,33 @@
+name: Canary
+
+# The warrant canary (site/canary.txt) must verify against site/pubkey.txt
+# and be no more than 35 days old. On pushes and pull requests a problem is
+# a warning; the daily run fails, so a late canary notifies someone. This
+# only checks it: renewing and signing it is done by hand, offline.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        # The commit that started the run (a branch, a pull request's
+        # merge commit, or the scheduled run's main).
+        run: |
+          git clone -q --depth 50 "https://github.com/$GITHUB_REPOSITORY" .
+          git fetch -q --depth 1 origin "$GITHUB_SHA" || git fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q FETCH_HEAD
+      - name: Check the canary
+        # Fails only on the scheduled run; otherwise warns.
+        continue-on-error: ${{ github.event_name != 'schedule' }}
+        run: sh contrib/check-canary.sh

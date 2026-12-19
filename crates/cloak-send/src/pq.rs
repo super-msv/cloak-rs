@@ -15,7 +15,7 @@ pub(crate) const CIPHERTEXT: usize = 1088;
 
 /// A new key pair: the secret's 64-byte seed, and the public key.
 pub(crate) fn generate() -> ([u8; 64], Vec<u8>) {
-    let seed: [u8; 64] = rand::random();
+    let seed: [u8; 64] = crate::sim::random();
     let public = public_of(&seed);
     (seed, public)
 }
@@ -30,7 +30,7 @@ pub(crate) fn public_of(seed: &[u8; 64]) -> Vec<u8> {
 /// send them, and the secret. None if `public` isn't a valid key.
 pub(crate) fn encapsulate(public: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
     let ek = EncapsulationKey::new(&Array::try_from(public).ok()?).ok()?;
-    let m: [u8; 32] = rand::random();
+    let m: [u8; 32] = crate::sim::random();
     let (ct, ss) = ek.encapsulate_deterministic(&Array::from(m));
     Some((ct.to_vec(), ss.into()))
 }

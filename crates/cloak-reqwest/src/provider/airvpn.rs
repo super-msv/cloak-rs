@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::Deserialize;
 
-use super::{BoxFuture, Provider, country_matches, get_json, iso_country, parse_addresses};
+use super::{BoxFuture, Fetch, Provider, country_matches, iso_country, parse_addresses};
 use crate::{Endpoint, Key, Result, WireGuard};
 
 /// AirVPN's public server status API.
@@ -26,6 +26,17 @@ const DNS: &str = "10.128.0.1";
 ///
 /// Servers come from AirVPN's public status API; WireGuard listens on each
 /// server's first entry IP (`ip_v4_in1`), as gluetun uses it.
+///
+/// # Examples
+///
+/// ```
+/// # fn run() -> cloak_reqwest::Result<()> {
+/// use cloak_reqwest::provider::AirVpn;
+///
+/// let key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+/// let airvpn = AirVpn::new(key, key, "10.128.0.2")?.country("NL").port(47107);
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug)]
 pub struct AirVpn {
     private_key: Key,
@@ -87,6 +98,7 @@ impl AirVpn {
                     mtu: 1320,
                     keepalive: Some(15),
                     obfuscation: Default::default(),
+                    quantum: Default::default(),
                 },
             });
         }
@@ -95,8 +107,12 @@ impl AirVpn {
 }
 
 impl Provider for AirVpn {
-    fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
-        Box::pin(async move { Ok(self.endpoints_from(get_json(http, SERVERS_URL).await?)) })
+    fn name(&self) -> Option<&str> {
+        Some("airvpn")
+    }
+
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+        Box::pin(async move { Ok(self.endpoints_from(fetch.json("airvpn", SERVERS_URL).await?)) })
     }
 }
 
@@ -154,7 +170,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn fetches_live_server_list() {
-        let endpoints = airvpn().endpoints(&reqwest::Client::new()).await.unwrap();
+        let endpoints = airvpn()
+            .endpoints(&Fetch::direct(None).unwrap())
+            .await
+            .unwrap();
         assert!(endpoints.len() > 100, "{}", endpoints.len());
     }
 }

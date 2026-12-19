@@ -279,8 +279,10 @@ route = "block"
         rules.contains("not from all fwmark 0xc10a lookup 49418"),
         "{rules}"
     );
-    assert!(rules.contains("suppress_prefixlength 0"), "{rules}");
-    assert!(sh("nft list table inet cloak_vpn").status.success());
+    assert!(rules.contains("suppress_prefixlength 1"), "{rules}");
+    let table = sh("nft list table inet cloak_vpn");
+    assert!(table.status.success());
+    assert!(out(&table).contains("hook forward"), "{}", out(&table));
     assert!(
         std::fs::read_to_string("/etc/resolv.conf")
             .unwrap()
@@ -293,6 +295,12 @@ route = "block"
     assert!(
         !udp.status.success() && out(&udp).contains("unreachable"),
         "{udp:?}"
+    );
+    // But not STUN: refused by the kill switch.
+    let stun = sh("bash -c 'echo x > /dev/udp/203.0.113.9/3478' 2>&1");
+    assert!(
+        !stun.status.success() && !out(&stun).contains("unreachable"),
+        "{stun:?}"
     );
 
     // Through the VPN, directly, and blocked.
@@ -351,6 +359,129 @@ route = "block"
     assert!(line.contains("\"program\":\"curl\""), "{line}");
     assert!(line.contains("\"via\":\"alpha\""), "{line}");
 
+    // Per-app routing: blocked by path, and still blocked renamed (by its
+    // hash).
+    let curl_path = std::fs::canonicalize(out(&sh("command -v curl"))).unwrap();
+    let renamed = dir.join("renamed-tool");
+    std::fs::copy(&curl_path, &renamed).unwrap();
+    let fetch_with = |exe: &Path, url: &str| {
+        let o = Command::new(exe)
+            .args(["-sS", "--max-time", "10", url])
+            .output()
+            .unwrap();
+        o.status.success().then(|| out(&o))
+    };
+    let text = vpn.run(&["app", curl_path.to_str().unwrap(), "--block"]);
+    assert!(text.contains("blocked"), "{text}");
+    assert!(
+        curl("http://anything.test/").is_err(),
+        "blocked by its path"
+    );
+    assert_eq!(
+        fetch_with(&renamed, "http://anything.test/"),
+        None,
+        "a renamed copy is blocked by its hash"
+    );
+    let list = vpn.run(&["app", "list"]);
+    assert!(list.contains("curl") && list.contains("blocked"), "{list}");
+    assert!(vpn.run(&["status"]).contains("apps: curl → blocked"));
+    assert!(
+        vpn.run(&["explain", "x.test", "--program", renamed.to_str().unwrap()])
+            .contains("app curl")
+    );
+    vpn.run(&["app", "curl", "--remove"]);
+    assert_eq!(curl("http://anything.test/").unwrap(), "alpha");
+
+    // Direct is an opt-in for the very binary: not for the same bytes
+    // elsewhere, nor for that path once the binary changes.
+    let text = vpn.run(&["app", renamed.to_str().unwrap(), "--direct"]);
+    assert!(
+        text.contains("DIRECT") && text.contains("real address"),
+        "{text}"
+    );
+    let direct_url = format!("http://elsewhere.test:{web_port}/");
+    assert_eq!(
+        fetch_with(&renamed, &direct_url).as_deref(),
+        Some("direct-ok")
+    );
+    assert_eq!(
+        curl("http://anything.test/").unwrap(),
+        "alpha",
+        "the original stays in the VPN"
+    );
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&renamed)
+            .unwrap();
+        f.write_all(b"changed").unwrap();
+    }
+    assert_ne!(
+        fetch_with(&renamed, &direct_url).as_deref(),
+        Some("direct-ok"),
+        "changed since it was opted in: through the VPN"
+    );
+    assert!(vpn.run(&["app", "list"]).contains("CHANGED"));
+    vpn.run(&["app", "renamed-tool", "--remove"]);
+
+    // The leak test's view: the firewall rules are in place, and nothing
+    // local leaks (udp = "direct" here is a warning, not a leak).
+    let run_dir = dir.join("run");
+    let leaks = rt
+        .block_on(cloak_vpn::control::request(
+            &run_dir,
+            &cloak_vpn::control::Request::Leaks,
+        ))
+        .unwrap();
+    assert_eq!(
+        leaks.data["firewall"]["missing"],
+        serde_json::json!([]),
+        "{:?}",
+        leaks.data
+    );
+    // SAFETY: nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("CLOAK_VPN_CONFIG", &vpn.config) };
+    let args = <cloak_reqwest::cli::VpnArgs as clap::FromArgMatches>::from_arg_matches(
+        &<cloak_reqwest::cli::VpnArgs as clap::Args>::augment_args(clap::Command::new("t"))
+            .get_matches_from(["t"]),
+    )
+    .unwrap();
+    let gather = || {
+        rt.block_on(cloak_vpn::leaks::gather(&cloak_vpn::leaks::Options {
+            offline: true,
+            echo: cloak_vpn::leaks::ECHO.into(),
+            vpn: &args,
+        }))
+    };
+    let findings = cloak_vpn::leaks::judge(&gather());
+    let report = cloak_vpn::leaks::to_text(&findings, cloak_reqwest::style::Colors::None);
+    println!("{report}");
+    let verdict = |findings: &[cloak_vpn::leaks::Finding], id: &str| {
+        findings.iter().find(|f| f.id == id).unwrap().verdict
+    };
+    use cloak_vpn::leaks::Verdict;
+    assert!(
+        findings.iter().all(|f| f.verdict != Verdict::Fail),
+        "{report}"
+    );
+    assert_eq!(verdict(&findings, "dns"), Verdict::Pass, "{report}");
+    assert_eq!(verdict(&findings, "firewall"), Verdict::Pass, "{report}");
+    assert_eq!(verdict(&findings, "webrtc"), Verdict::Warn, "{report}");
+    // A rule taken away is reported.
+    assert!(
+        sh("nft flush chain inet cloak_vpn forward")
+            .status
+            .success()
+    );
+    let findings = cloak_vpn::leaks::judge(&gather());
+    assert_eq!(verdict(&findings, "firewall"), Verdict::Fail);
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("CLOAK_VPN_CONFIG") };
+    vpn.run(&["down"]);
+    let _ = daemon.wait();
+    let mut daemon = vpn.start();
+
     // Runtime changes.
     vpn.run(&["set", "--route", "direct"]);
     assert_eq!(
@@ -387,6 +518,16 @@ route = "block"
     assert!(!resolves("blocked.test"));
     let bad = vpn.cmd(&["set", "--contry", "ch"]).output().unwrap();
     assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("--contry"));
+    // Only server choices over the socket: no files for root to read.
+    let bad = vpn
+        .cmd(&["set", "--wg-config", "/etc/shadow"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        !bad.status.success() && text.contains("only reads files inside"),
+        "{text}"
+    );
 
     // `down` puts everything back.
     println!("{}", vpn.run(&["down"]));
@@ -412,7 +553,85 @@ route = "block"
         sh("nft list table inet cloak_vpn").status.success(),
         "kill switch stays after a crash"
     );
-    println!("{}", vpn.run(&["down"]));
+    // Starting again fails (no servers): the kill switch is put back.
+    std::fs::rename(dir.join("wg"), dir.join("wg-away")).unwrap();
+    let failed = vpn.cmd(&["up", "--foreground"]).output().unwrap();
+    std::fs::rename(dir.join("wg-away"), dir.join("wg")).unwrap();
+    let text = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !failed.status.success() && text.contains("kill switch stays on"),
+        "{text}"
+    );
+    assert!(
+        sh("nft list table inet cloak_vpn").status.success(),
+        "kill switch stays after a failed start"
+    );
+    assert!(!out(&sh("ip rule list")).contains("fwmark"));
+    // `status` says so, and how to lift it.
+    let status = vpn.cmd(&["status"]).output().unwrap();
+    let text = String::from_utf8_lossy(&status.stderr);
+    assert!(
+        !status.status.success()
+            && text.contains("kill switch is on")
+            && text.contains("cloak down"),
+        "{text}"
+    );
+    // So does every command, first, with the way out.
+    let notice = "! The cloak kill switch is on, and the VPN isn't running";
+    for args in [&["status"][..], &["blocklists"], &["--version"]] {
+        let o = vpn.cmd(args).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.starts_with(notice), "{args:?}: {err}");
+        assert!(!String::from_utf8_lossy(&o.stdout).contains(notice));
+    }
+    // Starting while it's held works, and it stays on throughout.
+    let mut daemon = vpn.start();
+    assert_eq!(curl("http://anything.test/").unwrap(), "alpha");
+    // Up and well: nothing, but where asked how things are.
+    let o = vpn.cmd(&["blocklists"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("kill switch"));
+    let o = vpn.cmd(&["status"]).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.starts_with("! The cloak kill switch is on (the VPN is up)"),
+        "{err}"
+    );
+    let down = vpn.run(&["down"]);
+    assert!(down.contains("goes out directly"), "{down}");
+    let _ = daemon.wait();
+    assert!(
+        !sh("nft list table inet cloak_vpn 2>/dev/null")
+            .status
+            .success()
+    );
+
+    // The boot-time block: the kill switch on its own until cloak is up.
+    println!("{}", vpn.run(&["service", "hold"]));
+    let table = out(&sh("nft list table inet cloak_vpn"));
+    assert!(table.contains("meta mark 0x0000c10a accept"), "{table}");
+    let mut daemon = vpn.start();
+    assert_eq!(curl("http://anything.test/").unwrap(), "alpha");
+    // Held again: a second run of the block leaves a running VPN alone.
+    assert!(vpn.run(&["service", "hold"]).contains("already"));
+    assert_eq!(curl("http://anything.test/").unwrap(), "alpha");
+    vpn.run(&["down"]);
+    let _ = daemon.wait();
+    assert!(
+        !sh("nft list table inet cloak_vpn 2>/dev/null")
+            .status
+            .success()
+    );
+    // Held at boot and never started: `down` lifts it.
+    vpn.run(&["service", "hold"]);
+    assert!(sh("nft list table inet cloak_vpn").status.success());
+    let o = vpn.cmd(&["check"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&o.stderr).starts_with(notice));
+    let down = vpn.run(&["down"]);
+    println!("{down}");
+    assert!(down.contains("the kill switch is off") && down.contains("goes out directly"));
+    // Gone with it.
+    let o = vpn.cmd(&["check"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("kill switch"));
     assert!(!out(&sh("ip rule list")).contains("fwmark"));
     assert!(
         !sh("nft list table inet cloak_vpn 2>/dev/null")

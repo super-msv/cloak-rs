@@ -8,7 +8,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use clap::Parser;
-use cloak_send::contacts::{Contact, Contacts, Identity, PublicKey, write_private};
+use cloak_send::contacts::{Contact, Contacts, Identity, PublicKey};
+use cloak_send::net::Plan;
 use cloak_send::timer;
 use cloak_send::transfer::Target;
 use cloak_send::{Link, Offer, RelayUrl, Route, Session, What};
@@ -46,23 +47,38 @@ pub struct Settings {
     pub relay: String,
     /// Reach the relay through cloak's VPN tunnels (when set up).
     pub vpn: bool,
-    /// Never reach the relay directly: without a VPN, stay offline rather
-    /// than show it your address.
+    /// Never reach the relay directly, even with `direct` on.
     pub vpn_only: bool,
+    /// Without a VPN, reach the relay directly instead of over Tor: it then
+    /// sees your address (never your content).
+    pub direct: bool,
     /// Desktop notifications (they name the sender, never the content).
     pub notify: bool,
     /// Keep message history on this device.
     pub history: bool,
+    /// Cover traffic in live chats (see [`cloak_send::cover`]).
+    pub cover: bool,
     /// Where received files go (the Downloads folder if unset).
     pub downloads: Option<PathBuf>,
     /// The look: one of the themes in the settings ("night" by default).
     pub theme: String,
     /// Keep running in the tray (and receiving) when the window closes.
     pub tray: bool,
+    /// Send and seal files as they are, with their metadata (GPS
+    /// position, camera, author...): off by default (see
+    /// `cloak_send::strip`).
+    pub keep_metadata: bool,
     /// The width of the conversation list and of the thread pane, as
     /// last dragged.
     pub rail_width: Option<u32>,
     pub thread_width: Option<u32>,
+    /// With the vault locked by a passphrase: lock the app after this many
+    /// minutes without input (0: never; see [`crate::idle::CHOICES`]).
+    pub idle_lock: u32,
+    /// Hide the window from screenshots, recordings and screen sharing
+    /// (Windows and macOS). Unset: on when the vault is locked with a
+    /// passphrase.
+    pub capture_protect: Option<bool>,
 }
 
 impl Default for Settings {
@@ -71,13 +87,18 @@ impl Default for Settings {
             relay: cloak_send::net::DEFAULT_RELAY.into(),
             vpn: true,
             vpn_only: false,
+            direct: false,
             notify: true,
             history: true,
+            cover: false,
             downloads: None,
             theme: "night".into(),
             tray: true,
+            keep_metadata: false,
             rail_width: None,
             thread_width: None,
+            idle_lock: crate::idle::DEFAULT_MINUTES,
+            capture_protect: None,
         }
     }
 }
@@ -122,6 +143,11 @@ pub struct Msg {
     /// prekey (forward secret) or only to your long-term key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_secret: Option<bool>,
+    /// Left in your mailbox: whether it came through your prekeys, so only
+    /// the sender could have made it (false: whoever has your identity key
+    /// could have).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_verified: Option<bool>,
     /// A disappearing message: when it's deleted from the history (Unix
     /// seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,6 +178,7 @@ impl Msg {
             reactions: Vec::new(),
             reply_to: None,
             forward_secret: None,
+            sender_verified: None,
             expires_at: None,
         }
     }
@@ -178,7 +205,136 @@ pub struct History {
 
 const KEEP_PER_CONV: usize = 3000;
 
+/// What happens while the app is locked, kept sealed in its queue
+/// ([`crate::idle::Queue`]) until it's unlocked.
+#[derive(Serialize, Deserialize)]
+pub enum Queued {
+    /// A live chat's conversation as it was when the app locked (live
+    /// chats are never saved).
+    Conv { id: String, conv: Conv },
+    Post {
+        conv: String,
+        msg: Msg,
+        unread: bool,
+    },
+    React {
+        conv: String,
+        id: String,
+        key: String,
+        name: String,
+        emoji: String,
+    },
+}
+
+/// Overwrites what a message says (best effort: copies made before, by
+/// the window or the allocator, aren't reached).
+fn wipe(m: &mut Msg) {
+    use zeroize::Zeroize;
+    m.text.zeroize();
+    m.from.zeroize();
+    if let Some(f) = &mut m.file {
+        f.name.zeroize();
+        if let Some(p) = &mut f.path {
+            p.zeroize();
+        }
+    }
+    for r in &mut m.reactions {
+        r.name.zeroize();
+        r.emoji.zeroize();
+    }
+}
+
+/// Seals what happened into the locked queue.
+fn push(queue: &mut crate::idle::Queue, q: &Queued) {
+    queue.push(&zeroize::Zeroizing::new(
+        serde_json::to_vec(q).expect("json"),
+    ));
+}
+
 impl History {
+    /// Adds (or replaces, by ID) a message.
+    fn put(&mut self, conv: &str, msg: Msg, unread: bool) {
+        let c = self.convs.entry(conv.to_string()).or_default();
+        match c.msgs.iter_mut().find(|m| m.id == msg.id) {
+            Some(m) => *m = msg,
+            None => {
+                c.msgs.push(msg);
+                if unread {
+                    c.unread += 1;
+                }
+                let extra = c.msgs.len().saturating_sub(KEEP_PER_CONV);
+                c.msgs.drain(..extra);
+            }
+        }
+    }
+
+    /// Sets (or with an empty emoji, takes back) someone's reaction.
+    fn react(&mut self, conv: &str, id: &str, key: &str, name: &str, emoji: &str) -> Option<Msg> {
+        let m = self
+            .convs
+            .get_mut(conv)?
+            .msgs
+            .iter_mut()
+            .find(|m| m.id == id)?;
+        m.reactions.retain(|r| r.key != key);
+        if !emoji.is_empty() {
+            m.reactions.push(Reacted {
+                key: key.into(),
+                name: name.into(),
+                emoji: emoji.into(),
+            });
+        }
+        Some(m.clone())
+    }
+
+    /// Empties it for the idle lock: the live chats' conversations (never
+    /// saved) go into `queue`, sealed; every message is overwritten, then
+    /// dropped. The rest is on disk, in the vault.
+    pub fn put_away(&mut self, queue: &mut crate::idle::Queue) {
+        for (id, c) in &self.convs {
+            if id.starts_with("x:") {
+                let mut item = Queued::Conv {
+                    id: id.clone(),
+                    conv: Conv {
+                        msgs: c.msgs.clone(),
+                        unread: c.unread,
+                    },
+                };
+                push(queue, &item);
+                if let Queued::Conv { conv, .. } = &mut item {
+                    conv.msgs.iter_mut().for_each(wipe);
+                }
+            }
+        }
+        for c in self.convs.values_mut() {
+            c.msgs.iter_mut().for_each(wipe);
+        }
+        self.convs.clear();
+    }
+
+    /// Applies what was queued while locked.
+    pub fn apply(&mut self, q: Queued) {
+        match q {
+            Queued::Conv { id, conv } => {
+                self.convs.insert(id, conv);
+            }
+            Queued::Post { conv, msg, unread } => {
+                if !timer::expired(msg.expires_at, now()) {
+                    self.put(&conv, msg, unread);
+                }
+            }
+            Queued::React {
+                conv,
+                id,
+                key,
+                name,
+                emoji,
+            } => {
+                self.react(&conv, &id, &key, &name, &emoji);
+            }
+        }
+    }
+
     /// Deletes the disappearing messages due at `now`: their IDs, by
     /// conversation.
     fn expire(&mut self, now: u64) -> Vec<(String, Vec<String>)> {
@@ -225,12 +381,38 @@ pub struct Core {
     /// Tells the inbox the identity changed: open every mailbox afresh.
     pub fresh: AtomicBool,
     status: Mutex<Status>,
+    /// The conversation shown in the window (see [`Core::viewing`]).
+    open_conv: Mutex<Option<String>>,
+    /// Locked after idling (see [`crate::idle`]): what arrived since.
+    locked: Mutex<Option<Locked>>,
+    /// Held by the inbox while it collects: the idle lock waits for it
+    /// (a while), so no mailbox is left half-read.
+    pub pass: tokio::sync::Mutex<()>,
+}
+
+/// While locked: what arrived, sealed, and the new messages among it (only
+/// their number is shown).
+pub struct Locked {
+    queue: crate::idle::Queue,
+    counted: std::collections::HashSet<String>,
+}
+
+/// The name the locked queue's key is the vault's for (a history key; no
+/// such file is ever written).
+const QUEUE_NAME: &str = "desktop-history.queue";
+
+/// The vault key the locked queue's secret is encrypted with: there only
+/// while the vault is open.
+pub fn queue_key(dir: &Path) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    cloak_reqwest::vault::key_for_file(&dir.join(QUEUE_NAME))
+        .map(|(k, _)| k)
+        .map_err(|e| e.to_string())
 }
 
 /// How the connection is, for the UI.
 #[derive(Clone, Serialize, Default)]
 pub struct Status {
-    /// "vpn", "direct", "connecting" or "offline".
+    /// "vpn", "tor", "direct", "connecting" or "offline".
     pub route: String,
     /// Why, when it's not as wanted.
     pub note: String,
@@ -272,6 +454,58 @@ pub fn vpn_args() -> Result<cloak_reqwest::cli::VpnArgs, String> {
     Ok(vpn)
 }
 
+/// Which way messages would reach the relay with these settings, for the
+/// leak check: "ok", "warn" or "fail", and what to say.
+pub fn messaging_check(s: &Settings) -> (&'static str, String) {
+    let builder = if s.vpn || s.vpn_only {
+        vpn_builder()
+    } else {
+        Err("no VPN configured: turned off in Settings".to_string())
+    };
+    if s.vpn_only
+        && let Err(e) = &builder
+    {
+        return (
+            "fail",
+            format!(
+                "messages won't connect without your VPN (Never connect without your VPN): {e}"
+            ),
+        );
+    }
+    match cloak_send::net::plan(s.direct, builder, cloak_reqwest::envfile::locked()) {
+        Ok(Plan::Direct) => (
+            "warn",
+            "messages connect to the relay directly (Settings): it sees your address, never \
+             your messages"
+                .into(),
+        ),
+        Ok(Plan::Configured(_)) => (
+            "ok",
+            "messages reach the relay through your VPN, each mailbox from its own server".into(),
+        ),
+        Ok(Plan::Tor) => (
+            "ok",
+            "no VPN set up: messages reach the relay over Tor, each mailbox on its own circuits"
+                .into(),
+        ),
+        Err(e) => (
+            "fail",
+            format!("messages won't connect: {}", desktop_hint(&e)),
+        ),
+    }
+}
+
+/// An error that says how to opt in to connecting directly, in the
+/// app's words.
+pub fn desktop_hint(e: &str) -> String {
+    e.replace(
+        cloak_send::net::DIRECT_HINT,
+        "to connect to the relay directly instead (it then sees your address, never your \
+         content), turn on \u{201c}Connect to the relay directly when no VPN is set up\u{201d} in \
+         Settings",
+    )
+}
+
 fn vpn_builder() -> Result<cloak_reqwest::ClientBuilder, String> {
     vpn_args()?.builder()
 }
@@ -286,9 +520,15 @@ impl Core {
             .ok_or("no folder for settings: set CLOAK_CONFIG_DIR")?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let me = Identity::load_or_create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let settings: Settings = std::fs::read_to_string(dir.join("desktop.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
+        // In the vault; a plaintext one (from before) is encrypted now.
+        let settings: Settings =
+            match cloak_reqwest::vault::read_settings_to_string(&dir.join("desktop.json")) {
+                Ok(t) => t.and_then(|t| serde_json::from_str(&t).ok()),
+                Err(e) => {
+                    tracing::warn!("your app settings: {e}");
+                    None
+                }
+            }
             .unwrap_or_default();
         let vault = crate::vault::Vault::open(&dir);
         let history = if settings.history {
@@ -319,6 +559,9 @@ impl Core {
             next_job: AtomicU64::new(1),
             kick: Notify::new(),
             fresh: AtomicBool::new(false),
+            open_conv: Mutex::new(None),
+            locked: Mutex::new(None),
+            pass: tokio::sync::Mutex::new(()),
             status: Mutex::new(Status {
                 route: "connecting".into(),
                 note: String::new(),
@@ -342,14 +585,24 @@ impl Core {
 
     pub async fn set_settings(&self, new: Settings) -> Result<(), String> {
         RelayUrl::parse(&new.relay)?;
+        if !crate::idle::valid(new.idle_lock) {
+            return Err(format!(
+                "the idle lock is off or one of {:?} minutes",
+                &crate::idle::CHOICES[1..]
+            ));
+        }
         let old = self.settings();
-        write_private(
+        cloak_reqwest::vault::write(
             &self.dir.join("desktop.json"),
-            &serde_json::to_string_pretty(&new).expect("json"),
+            serde_json::to_string_pretty(&new).expect("json").as_bytes(),
         )
         .map_err(|e| e.to_string())?;
         *self.settings.lock().unwrap() = new.clone();
-        if old.relay != new.relay || old.vpn != new.vpn {
+        if old.relay != new.relay
+            || old.vpn != new.vpn
+            || old.vpn_only != new.vpn_only
+            || old.direct != new.direct
+        {
             *self.link.lock().await = None;
             self.kick.notify_one();
         }
@@ -379,7 +632,9 @@ impl Core {
         let _ = self.app.emit("status", s);
     }
 
-    /// The relay link, set up on first use (through the VPN when it's on).
+    /// The relay link, set up on first use: through the VPN when it's on
+    /// and set up, else over Tor, and directly only when the settings say
+    /// so ("Connect to the relay directly when no VPN is set up").
     pub async fn link(&self) -> Result<Link, String> {
         let mut slot = self.link.lock().await;
         if let Some(l) = &*slot {
@@ -387,45 +642,43 @@ impl Core {
         }
         let s = self.settings();
         let relay = RelayUrl::parse(&s.relay)?;
-        let refuse = || {
-            "not connecting directly (Settings: Never connect directly): set up your VPN under System VPN".to_string()
+        let offline = |e: String| {
+            self.set_status("offline", &e);
+            Err(e)
         };
-        let route = if s.vpn || s.vpn_only {
-            match vpn_builder() {
-                Ok(b) => {
-                    self.set_status("connecting", "starting the VPN tunnels");
-                    match b.build_connector().await {
-                        Ok(c) => Route::Vpn(Arc::new(c)),
-                        Err(e) => {
-                            let e = format!("the VPN: {e}");
-                            self.set_status("offline", &e);
-                            return Err(e);
-                        }
-                    }
-                }
-                // Settings that couldn't be opened aren't "none": never
-                // fall back to connecting directly then.
-                Err(e)
-                    if e.starts_with("no VPN configured") && cloak_reqwest::envfile::locked() =>
-                {
-                    let e = "your VPN settings couldn't be decrypted (is your keychain locked?): \
-                             not connecting directly; quit and reopen cloak once it's unlocked"
-                        .to_string();
-                    self.set_status("offline", &e);
-                    return Err(e);
-                }
-                Err(e) if e.starts_with("no VPN configured") && !s.vpn_only => Route::Direct,
-                Err(e) if e.starts_with("no VPN configured") => {
-                    self.set_status("offline", &refuse());
-                    return Err(refuse());
-                }
-                Err(e) => {
-                    self.set_status("offline", &e);
-                    return Err(e);
+        let builder = if s.vpn || s.vpn_only {
+            vpn_builder()
+        } else {
+            Err("no VPN configured: turned off in Settings".to_string())
+        };
+        if s.vpn_only
+            && let Err(e) = &builder
+        {
+            return offline(format!(
+                "not connecting without your VPN (Settings: Never connect directly): {e}"
+            ));
+        }
+        let locked = cloak_reqwest::envfile::locked();
+        let plan = match cloak_send::net::plan(s.direct, builder, locked) {
+            Ok(p) => p,
+            Err(e) => return offline(desktop_hint(&e)),
+        };
+        let route = match plan {
+            Plan::Direct => Route::Direct,
+            Plan::Configured(b) => {
+                self.set_status("connecting", "starting the VPN tunnels");
+                match b.build_connector().await {
+                    Ok(c) => Route::Vpn(Arc::new(c)),
+                    Err(e) => return offline(format!("the VPN: {e}")),
                 }
             }
-        } else {
-            Route::Direct
+            Plan::Tor => {
+                self.set_status("connecting", "starting Tor");
+                match Route::tor().await {
+                    Ok(r) => r,
+                    Err(e) => return offline(desktop_hint(&e)),
+                }
+            }
         };
         let link = Link::new(relay, route);
         *slot = Some(link.clone());
@@ -437,11 +690,9 @@ impl Core {
         *self.link.lock().await = None;
     }
 
+    /// "vpn", "tor" or "direct".
     pub fn route_name(link: &Link) -> &'static str {
-        match link.route {
-            Route::Vpn(_) => "vpn",
-            Route::Direct => "direct",
-        }
+        link.route.name()
     }
 
     pub fn downloads(&self) -> PathBuf {
@@ -476,21 +727,10 @@ impl Core {
         if timer::expired(msg.expires_at, now()) {
             return;
         }
-        {
-            let mut h = self.history.lock().unwrap();
-            let c = h.convs.entry(conv.to_string()).or_default();
-            match c.msgs.iter_mut().find(|m| m.id == msg.id) {
-                Some(m) => *m = msg.clone(),
-                None => {
-                    c.msgs.push(msg.clone());
-                    if unread {
-                        c.unread += 1;
-                    }
-                    let extra = c.msgs.len().saturating_sub(KEEP_PER_CONV);
-                    c.msgs.drain(..extra);
-                }
-            }
+        if self.queue_if_locked(conv, &msg, unread) {
+            return;
         }
+        self.history.lock().unwrap().put(conv, msg.clone(), unread);
         if msg.progress.is_none() && !conv.starts_with("x:") {
             self.save_history();
         }
@@ -504,26 +744,157 @@ impl Core {
     /// Sets (or with an empty emoji, takes back) someone's reaction to a
     /// message. Returns the message if it's there.
     pub fn react(&self, conv: &str, id: &str, key: &str, name: &str, emoji: &str) -> Option<Msg> {
-        let msg = {
-            let mut h = self.history.lock().unwrap();
-            let m = h
-                .convs
-                .get_mut(conv)?
-                .msgs
-                .iter_mut()
-                .find(|m| m.id == id)?;
-            m.reactions.retain(|r| r.key != key);
-            if !emoji.is_empty() {
-                m.reactions.push(Reacted {
-                    key: key.into(),
-                    name: name.into(),
-                    emoji: emoji.into(),
-                });
-            }
-            m.clone()
-        };
+        if let Some(l) = self.locked.lock().unwrap().as_mut() {
+            let q = Queued::React {
+                conv: conv.into(),
+                id: id.into(),
+                key: key.into(),
+                name: name.into(),
+                emoji: emoji.into(),
+            };
+            push(&mut l.queue, &q);
+            return None;
+        }
+        let msg = self
+            .history
+            .lock()
+            .unwrap()
+            .react(conv, id, key, name, emoji)?;
         self.post(conv, msg.clone(), false);
         Some(msg)
+    }
+
+    // ------------------------------------------------------- idle lock
+
+    /// Whether the app is locked after idling.
+    pub fn is_locked(&self) -> bool {
+        self.locked.lock().unwrap().is_some()
+    }
+
+    /// How many new messages arrived since the app locked.
+    pub fn locked_count(&self) -> usize {
+        self.locked
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |l| l.counted.len())
+    }
+
+    /// While locked: seals the message into the queue (progress updates
+    /// aside: the final one comes) and tells the window only how many
+    /// new messages there are. Whether it was locked.
+    fn queue_if_locked(&self, conv: &str, msg: &Msg, unread: bool) -> bool {
+        let count = {
+            let mut locked = self.locked.lock().unwrap();
+            let Some(l) = locked.as_mut() else {
+                return false;
+            };
+            if msg.progress.is_some() {
+                return true;
+            }
+            let q = Queued::Post {
+                conv: conv.into(),
+                msg: msg.clone(),
+                unread,
+            };
+            push(&mut l.queue, &q);
+            if !msg.mine && msg.kind != "system" {
+                l.counted.insert(msg.id.clone());
+            }
+            l.counted.len()
+        };
+        let _ = self
+            .app
+            .emit("locked", serde_json::json!({ "count": count }));
+        true
+    }
+
+    /// Locks the app: the history is saved, then taken out of memory (the
+    /// live chats' sealed into the queue), and from now on what arrives
+    /// is queued. The caller then forgets the vault's key.
+    pub fn put_away(&self) -> Result<(), String> {
+        let mut locked = self.locked.lock().unwrap();
+        if locked.is_some() {
+            return Ok(());
+        }
+        let key = queue_key(&self.dir)?;
+        let mut queue = crate::idle::Queue::new(&key);
+        drop(key);
+        let mut h = self.history.lock().unwrap();
+        if self.settings().history
+            && let Err(e) = self.vault.save(&saved_json(&h))
+        {
+            tracing::warn!("saving history: {e}");
+        }
+        h.put_away(&mut queue);
+        *locked = Some(Locked {
+            queue,
+            counted: Default::default(),
+        });
+        Ok(())
+    }
+
+    /// Unlocked again (the vault is open): the history comes back from
+    /// disk, then what was queued. Returns `true` when the vault isn't the
+    /// one that was locked (the duress passphrase was entered): then the
+    /// app starts over with what's there now.
+    pub fn take_back(&self) -> Result<bool, String> {
+        let now_me = Identity::load_or_create(&self.dir).map_err(|e| e.to_string())?;
+        if now_me.public() != self.me().public() {
+            self.start_over(now_me);
+            return Ok(true);
+        }
+        let Some(l) = self.locked.lock().unwrap().take() else {
+            return Ok(false);
+        };
+        let mut h: History = if self.settings().history {
+            self.vault
+                .load()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default()
+        } else {
+            History::default()
+        };
+        match queue_key(&self.dir).and_then(|k| l.queue.open(&k)) {
+            Ok(items) => {
+                for item in items {
+                    if let Ok(q) = serde_json::from_slice::<Queued>(&item) {
+                        h.apply(q);
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("what arrived while locked: {e}"),
+        }
+        h.expire(now());
+        *self.history.lock().unwrap() = h;
+        self.save_history();
+        self.kick.notify_one();
+        Ok(false)
+    }
+
+    /// The vault was replaced while locked (the duress passphrase): drops
+    /// everything of the one before and goes on with what's there now.
+    fn start_over(&self, me: Identity) {
+        *self.locked.lock().unwrap() = None;
+        for (_, r) in self.jobs.lock().unwrap().drain() {
+            if let Running::Task(task, _) = r {
+                task.abort();
+            }
+        }
+        let settings: Settings =
+            cloak_reqwest::vault::read_settings_to_string(&self.dir.join("desktop.json"))
+                .ok()
+                .flatten()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+        *self.settings.lock().unwrap() = settings;
+        self.history.lock().unwrap().convs.clear();
+        self.set_me(me);
+        if let Ok(mut link) = self.link.try_lock() {
+            *link = None;
+        }
+        self.fresh.store(true, Ordering::Relaxed);
+        self.kick.notify_one();
     }
 
     /// Lets the window show this message's picture or video.
@@ -558,6 +929,26 @@ impl Core {
         self.history.lock().unwrap().convs.keys().cloned().collect()
     }
 
+    /// Sets the conversation shown in the window (None: none).
+    pub fn set_open_conv(&self, conv: Option<String>) {
+        *self.open_conv.lock().unwrap() = conv;
+    }
+
+    /// The conversation someone is looking at: shown, in a window in front.
+    /// Its news is fetched within seconds (see
+    /// [`cloak_send::mailbox::Pace::Chat`]).
+    pub fn viewing(&self) -> Option<String> {
+        let focused = self
+            .app
+            .get_webview_window("main")
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false);
+        if !focused {
+            return None;
+        }
+        self.open_conv.lock().unwrap().clone()
+    }
+
     pub fn mark_read(&self, conv: &str) {
         let changed = {
             let mut h = self.history.lock().unwrap();
@@ -572,6 +963,26 @@ impl Core {
         if changed {
             self.save_history();
         }
+    }
+
+    /// Moves a conversation to a new ID (a contact's key changed): its
+    /// messages go before any already there.
+    pub fn rename(&self, old: &str, new: &str) {
+        {
+            let mut h = self.history.lock().unwrap();
+            let Some(mut c) = h.convs.remove(old) else {
+                return;
+            };
+            if let Some(there) = h.convs.remove(new) {
+                c.msgs.extend(there.msgs);
+                c.unread += there.unread;
+                let extra = c.msgs.len().saturating_sub(KEEP_PER_CONV);
+                c.msgs.drain(..extra);
+            }
+            h.convs.insert(new.to_string(), c);
+        }
+        self.save_history();
+        let _ = self.app.emit("convs", ());
     }
 
     pub fn forget(&self, conv: &str) {
@@ -644,39 +1055,28 @@ impl Core {
     }
 
     fn save_history(&self) {
-        if !self.settings().history {
+        // Locked, the history in memory is empty: never saved over the
+        // one on disk.
+        if !self.settings().history || self.is_locked() {
             return;
         }
-        let text = {
-            let h = self.history.lock().unwrap();
-            let kept = History {
-                convs: h
-                    .convs
-                    .iter()
-                    .filter(|(k, _)| !k.starts_with("x:"))
-                    .map(|(k, c)| {
-                        (
-                            k.clone(),
-                            Conv {
-                                msgs: c.msgs.clone(),
-                                unread: c.unread,
-                            },
-                        )
-                    })
-                    .collect(),
-            };
-            serde_json::to_string(&kept).expect("json")
-        };
+        let text = saved_json(&self.history.lock().unwrap());
         if let Err(e) = self.vault.save(&text) {
             tracing::warn!("saving history: {e}");
         }
     }
 
-    /// A desktop notification, when the window isn't in front.
+    /// A desktop notification, when the window isn't in front. While the
+    /// app is locked it doesn't say who.
     pub fn notify(&self, text: &str) {
         if !self.settings().notify {
             return;
         }
+        let text = if self.is_locked() {
+            "Something new arrived"
+        } else {
+            text
+        };
         let focused = self
             .app
             .get_webview_window("main")
@@ -694,6 +1094,27 @@ impl Core {
             .body(text)
             .show();
     }
+}
+
+/// The history as saved: without the live chats (never kept).
+fn saved_json(h: &History) -> String {
+    let kept = History {
+        convs: h
+            .convs
+            .iter()
+            .filter(|(k, _)| !k.starts_with("x:"))
+            .map(|(k, c)| {
+                (
+                    k.clone(),
+                    Conv {
+                        msgs: c.msgs.clone(),
+                        unread: c.unread,
+                    },
+                )
+            })
+            .collect(),
+    };
+    serde_json::to_string(&kept).expect("json")
 }
 
 /// A free place for a received file or folder in `dir`.
@@ -785,5 +1206,88 @@ mod tests {
         let text = serde_json::to_string(&h).unwrap();
         let back: History = serde_json::from_str(&text).unwrap();
         assert_eq!(back.convs["c:x"].msgs[1].expires_at, Some(200));
+    }
+
+    fn text(id: &str, words: &str) -> Msg {
+        let mut m = Msg::new("text", false, "sam");
+        m.id = id.into();
+        m.text = words.into();
+        m
+    }
+
+    /// The idle lock, as the app does it, on a vault of its own: the
+    /// history is saved and emptied, the live chat's messages and what
+    /// arrives meanwhile wait sealed, the key is wiped and nothing opens;
+    /// after the passphrase everything is back, in order.
+    #[test]
+    fn locking_forgets_the_key_and_unlocking_brings_it_all_back() {
+        use cloak_reqwest::vault::lock;
+        let d = std::env::temp_dir().join(format!("cloak-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let pass = "correct horse battery";
+        // As the app: a locked vault never asks on a terminal.
+        lock::set_prompt(Box::new(|_| None));
+        let store = crate::vault::Vault::open(&d);
+        let mut h = History::default();
+        h.put("c:sam", text("a", "kept on disk"), true);
+        h.put("x:7", text("b", "live and never saved"), false);
+        store.save(&saved_json(&h)).unwrap();
+        lock::lock(&d, pass).unwrap();
+        assert!(lock::holds_key(&d));
+
+        // Locking.
+        let key = queue_key(&d).unwrap();
+        let mut queue = crate::idle::Queue::new(&key);
+        drop(key);
+        h.put_away(&mut queue);
+        assert!(h.convs.is_empty());
+        assert!(lock::relock(&d));
+        assert!(!lock::holds_key(&d), "a key is still held after locking");
+        assert!(store.load().is_none(), "the history opens while locked");
+        assert!(
+            queue_key(&d).is_err(),
+            "the queue's key is there while locked"
+        );
+        // Meanwhile: a live chat's message and a reaction arrive.
+        push(
+            &mut queue,
+            &Queued::Post {
+                conv: "x:7".into(),
+                msg: text("c", "while locked"),
+                unread: true,
+            },
+        );
+        push(
+            &mut queue,
+            &Queued::React {
+                conv: "x:7".into(),
+                id: "b".into(),
+                key: "k".into(),
+                name: "sam".into(),
+                emoji: "+1".into(),
+            },
+        );
+        assert!(!lock::holds_key(&d), "queueing needed the key");
+
+        // A wrong passphrase opens nothing; the right one, all of it.
+        assert!(lock::unlock(&d, "wrong horse battery").is_err());
+        assert!(!lock::holds_key(&d));
+        lock::unlock(&d, pass).unwrap();
+        let mut back: History = serde_json::from_str(&store.load().unwrap()).unwrap();
+        for item in queue.open(&queue_key(&d).unwrap()).unwrap() {
+            back.apply(serde_json::from_slice(&item).unwrap());
+        }
+        assert_eq!(back.convs["c:sam"].msgs[0].text, "kept on disk");
+        let live: Vec<&str> = back.convs["x:7"]
+            .msgs
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(live, ["live and never saved", "while locked"]);
+        assert_eq!(back.convs["x:7"].msgs[0].reactions[0].emoji, "+1");
+        assert_eq!(back.convs["x:7"].unread, 1);
+        lock::forget(&d);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -27,8 +27,10 @@ VPN (when one is set up) nobody sees anyone's address.
             print(message.decode())
 
 VPN options are the same keyword arguments as for cloak.Session; with none
-set up, the relay is reached directly (with a warning). `relay=` picks another
-relay, `direct=True` skips the VPN.
+set up, the relay is reached over Tor (so it never sees your address).
+`relay=` picks another relay; `direct=True` (or CLOAK_SEND_DIRECT=1) connects
+to it directly instead of through the VPN or Tor, and it then sees your
+address (never your content).
 """
 
 from __future__ import annotations
@@ -37,11 +39,14 @@ import os
 import sys
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional, Union
+from typing import Any, Callable, Iterator, List, Optional, Sequence, Union
 
 from . import _cloak
 
-__all__ = ["send", "receive", "message", "inbox", "pair", "contacts", "forget", "Chat", "run_relay"]
+__all__ = [
+    "send", "receive", "message", "seal", "unseal", "inbox", "pair", "contacts", "forget", "Chat",
+    "run_relay",
+]
 
 OnCode = Callable[[str], Any]
 
@@ -70,6 +75,7 @@ def send(
     wait: bool = False,
     relay: Optional[str] = None,
     direct: bool = False,
+    keep_metadata: bool = False,
     **vpn: Any,
 ) -> bool:
     """Send a file or folder (a path) or bytes (named `name`). With a code,
@@ -79,14 +85,30 @@ def send(
     mailbox on the relay (up to 32 MB, kept 7 days), unless `wait` (then it
     waits for them). Returns True if it was delivered live, False if left.
     Mailboxes are best effort: when one, or the relay, runs out of room, the
-    oldest items are dropped first."""
+    oldest items are dropped first.
+
+    Metadata is removed from a copy first (GPS position and camera from
+    photos, author and software from PDFs and office files; a folder goes
+    without its files' times and permissions): `strip_metadata()` shows
+    what. `keep_metadata=True` sends it as it is."""
     if isinstance(what, (bytes, bytearray, memoryview)):
         path, data = None, bytes(what)
     else:
         path, data = os.fspath(what), None
     if to is None and on_code is None:
         on_code = _default_on_code("receive")
-    return _cloak.e2e_send(_vpn_args(vpn), relay, direct, path, data, name, to, on_code, wait)
+    return _cloak.e2e_send(
+        _vpn_args(vpn), relay, direct, path, data, name, to, on_code, wait, keep_metadata
+    )
+
+
+def strip_metadata(data: bytes, name: Optional[str] = None) -> "tuple[bytes, Optional[str]]":
+    """What send() and seal() do to `data` (named `name`, which says what an
+    office file is): returns the stripped bytes, and a line saying what was
+    removed ("photo.jpg: removed GPS position, camera"), or why it wasn't
+    (audio and video), or None. Raises ConfigError for a damaged file of a
+    kind that's stripped."""
+    return _cloak.e2e_strip(bytes(data), name)
 
 
 def message(
@@ -102,13 +124,17 @@ def seal(
     to: Union[str, Sequence[str], None] = None,
     *,
     passphrase: Optional[str] = None,
+    name: Optional[str] = None,
+    keep_metadata: bool = False,
 ) -> bytes:
     """Encrypt `data` so only these contacts can open it (names, "me", or
     age1... keys), or anyone with `passphrase`. Returns the bytes of a
     standard age file, to send any way you like; unseal() (or `cloak open`,
-    or the age tool) opens it."""
+    or the age tool) opens it. Metadata is removed first, as by
+    strip_metadata() (`name` says what an office file is), unless
+    `keep_metadata=True`."""
     names = [to] if isinstance(to, str) else list(to or [])
-    return _cloak.e2e_seal(bytes(data), names, passphrase)
+    return _cloak.e2e_seal(bytes(data), names, passphrase, name, keep_metadata)
 
 
 def unseal(data: bytes, *, passphrase: Optional[str] = None) -> bytes:
@@ -131,7 +157,9 @@ def inbox(
     """Collect what contacts (all, or `from_`) left in your mailboxes, oldest
     first. Each item is a dict with "from", "kind" ("message", "file",
     "folder" or "stream"), "name", "at" (Unix time), "forward_secret" (False
-    when it was sent before you'd left them prekeys), and "text" (messages),
+    when it was sent before you'd left them prekeys), "sender_verified" (False
+    when it didn't come through your prekeys, so whoever has your identity key
+    could have made it), and "text" (messages),
     "data" (streams, and files with `as_bytes`) or "path" (files and folders,
     saved in `folder`, default here, never overwriting)."""
     return _cloak.e2e_inbox(

@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security and threat model · cloak</title>
+<meta name="description" content="What cloak protects against and what it doesn&#x27;t: never in the clear unless you ask, who sees what, the kill switch, the relay, the encrypted vault, the cryptography, and how releases are built.">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="canonical" href="https://cloak-rs.com/security.html">
+<meta property="og:site_name" content="cloak">
+<meta property="og:title" content="Security and threat model">
+<meta property="og:description" content="What cloak protects against and what it doesn&#x27;t: never in the clear unless you ask, who sees what, the kill switch, the relay, the encrypted vault, the cryptography, and how releases are built.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://cloak-rs.com/security.html">
+<meta property="og:image" content="https://cloak-rs.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="cloak: every site through a different VPN server. Windows, macOS, Linux.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Security and threat model">
+<meta name="twitter:description" content="What cloak protects against and what it doesn&#x27;t: never in the clear unless you ask, who sees what, the kill switch, the relay, the encrypted vault, the cryptography, and how releases are built.">
+<meta name="twitter:image" content="https://cloak-rs.com/og.png">
+<meta name="theme-color" content="#05040c">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<script src="boot.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<div class="progress" aria-hidden="true"></div>
+<div class="fx" aria-hidden="true"></div>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="./" aria-label="cloak home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><path d="M16 2C8.8 2 4 8.4 4 16.2V30h5.2c.4-4.6 3-8.2 6.8-8.2s6.4 3.6 6.8 8.2H28V16.2C28 8.4 23.2 2 16 2Z" fill="url(#lg)"/><path d="M16 9.5c-3.6 0-6 3-6 6.6 0 1.3.3 2.4.9 3.4 1.4-1.2 3.1-1.9 5.1-1.9s3.7.7 5.1 1.9c.6-1 .9-2.1.9-3.4 0-3.6-2.4-6.6-6-6.6Z" fill="#000"/></svg>
+      cloak
+    </a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    <nav class="nav" id="nav" aria-label="Main">
+      <a href="network.html">Network</a>
+      <a href="messaging.html">Messaging</a>
+      <a href="agents.html">Agent tools</a>
+      <a href="code.html">cloak code</a>
+      <a href="system-vpn.html">System VPN</a>
+      <a href="desktop.html">Desktop</a>
+      <a href="security.html" aria-current="page">Security</a>
+      <a href="libraries.html">Libraries</a>
+      <a href="install.html">Install</a>
+      <a class="btn btn-quiet btn-sm" href="https://github.com/super-msv/cloak-rs">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<section class="page-hero">
+  <canvas class="scene" aria-hidden="true"></canvas>
+  <div class="wrap">
+    <span class="kicker">Security and threat model</span>
+    <h1 data-decode><span class="neon-c">What it stops.</span> <span class="neon-v">What it doesn't.</span></h1>
+    <p class="lede">Who can see what, each part's protections and limits, and the exact cryptography. If something here doesn't match what the code does, the code is right and this page is a bug.</p>
+  </div>
+</section>
+
+<nav class="toc" aria-label="On this page"><div class="wrap"><b>On this page</b>
+  <a href="#rule">The rule</a><a href="#who-sees-what">Who sees what</a><a href="#system">The system VPN</a><a href="#messaging">Messaging</a><a href="#relay">The relay</a><a href="#agents">Code and agents</a><a href="#vault">Settings on disk</a><a href="#releases">Releases</a><a href="#canary">Warrant canary</a><a href="#not-protected">Not protected</a><a href="#crypto">Cryptography</a>
+</div></nav>
+
+<section class="band" id="rule">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">The rule</span>
+      <h2 data-decode>Nothing in the clear <em>unless you ask.</em></h2>
+    </div>
+    <div class="prose">
+      <p><strong>cloak never sends your traffic outside the VPN or Tor on its own. It always lets you, when you ask. And when something is broken, the error says exactly how to opt in.</strong></p>
+      <ul>
+        <li>If no VPN tunnel works, a connection fails. It doesn't fall back to your own connection.</li>
+        <li>Host names are looked up inside the tunnel (over Tor, by the exit relay), never by your system's resolver.</li>
+        <li>Messaging with no VPN set up goes over Tor. Directly only with <code>--direct</code>, <code>CLOAK_SEND_DIRECT=1</code>, <code>direct=True</code> in Python, or the desktop app's setting.</li>
+        <li>Every way around the VPN is something you turn on by name: <code>--direct-host</code>, <code>--allow-socket</code>, a rule with <code>route = "direct"</code>, <code>default = "direct"</code>, <code>cloak app NAME --direct</code>, <code>udp = "direct"</code>, <code>kill_switch = false</code>, <code>cloak pause vpn</code>, <code>cloak doctor --compare-direct</code>. For the web tools and cloak code: <code>--direct</code> (<code>CLOAK_WEB_DIRECT</code>, <code>CLOAK_CODE_DIRECT</code>), <code>--direct-commands</code>, a model's or MCP server's <code>local = true</code>, an agent profile's <code>--route direct</code>. <a href="system-vpn.html#direct">The system VPN's list</a>.</li>
+        <li>When cloak can't do something safely, it stops and says what to change. Encrypted settings that can't be opened (a locked keychain) make messaging refuse to connect, rather than treat it as "no VPN".</li>
+      </ul>
+      <div class="note"><b>The one exception.</b> Before any tunnel exists, a VPN provider's servers have to be learned from the provider. So the very first run fetches its public server list directly; after that the list is cached and refreshed through the VPN. The few names looked up before a tunnel exists go over DNS over HTTPS (Quad9, then Mullvad, then Cloudflare), never your system's resolver unless you ask. Without multihop, PIA's login and NordVPN's credentials go to them directly on each start (you're their customer); with <code>--entry</code>, through the entry tunnel. The system VPN, starting while its kill switch holds, asks only through its own narrow path and its own DNS lookups.</div>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="who-sees-what">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">Who sees what</span>
+      <h2 data-decode>One hop, two hops, <em>or Tor.</em></h2>
+    </div>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th scope="col"></th><th scope="col">A VPN exit</th><th scope="col"><code>--entry</code> (two providers)</th><th scope="col"><code>--tor</code></th><th scope="col"><code>--tor-over-vpn</code></th></tr></thead>
+      <tbody>
+        <tr><td>Your network</td><td>WireGuard to a VPN server</td><td>WireGuard to the entry</td><td>that you use Tor</td><td>WireGuard to a VPN server</td></tr>
+        <tr><td>VPN provider</td><td>your address and every site</td><td>entry: your address, not the sites. Exit: the sites, not your address</td><td>(not used)</td><td>your address, and that you use Tor</td></tr>
+        <tr><td>Tor relays</td><td></td><td></td><td>first: your address; exit: the sites</td><td>first: a VPN address; exit: the sites</td></tr>
+        <tr><td>The site</td><td>a VPN address, one per site</td><td>the exit's address</td><td>a Tor exit's address</td><td>a Tor exit's address</td></tr>
+      </tbody>
+    </table></div>
+    <div class="mon-notes">
+      <div><b>Per-site exits</b>Different sites see different addresses and can't link your visits by address. They hide nothing from the VPN provider.</div>
+      <div><b>Timing</b>Someone who watches both ends of a connection, or both of two providers, can match them up by timing.</div>
+      <div><b>Above the network</b>Cookies, logins, browser fingerprints and writing style still identify you.</div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="system">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">The system VPN</span>
+      <h2 data-decode>A wall that holds <em>when cloak doesn't.</em></h2>
+    </div>
+    <div class="prose">
+      <p><strong>Protects against</strong> programs that ignore proxies, DNS leaks from the system resolver, leaks while it reconnects, after a crash or before it starts at boot, IPv6 leaks, routes pushed to steer around it (TunnelVision), and containers or VMs on Linux.</p>
+      <ul>
+        <li>The kill switch (nftables, pf, or the Windows Filtering Platform) holds from boot until the VPN is up, and through crashes. While it holds, only cloak's own provider and server traffic passes. <a href="system-vpn.html#kill-switch">How</a>.</li>
+        <li>The service runs a copy of cloak in a folder only root can change. Its log and state are readable by root (and the control group) only.</li>
+        <li>Its settings can only set cloak's and the providers' variables, and the commands it runs get a clean environment. Live changes over its socket can only change server choices, never credentials or files. On Windows, its control pipe refuses one not made by the system or an administrator.</li>
+      </ul>
+      <p><strong>Doesn't protect against</strong> your local network (reachable on purpose), things you route direct, and whoever may control it (root, the control group), who can pause it and watch every connection.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="messaging">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">Messaging</span>
+      <h2 data-decode>Who can read it, <em>and for how long.</em></h2>
+    </div>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th scope="col">What</th><th scope="col">Protected against</th><th scope="col">Not protected against</th></tr></thead>
+      <tbody>
+        <tr><td>Live sessions with a code</td><td>The relay, the network, later theft, a quantum computer; a guessed code (3 tries in about 1.7 million)</td><td>Someone who sees the code first and gets there first: compare what arrives</td></tr>
+        <tr><td>Live sessions with a contact</td><td>The same; nobody without both keys can join</td><td>A device compromised while in use</td></tr>
+        <tr><td>Mailbox items through prekeys (the usual case)</td><td>The relay; a later theft once collected; a quantum computer. Sender verified</td><td>A device stolen before you collect</td></tr>
+        <tr><td>Mailbox items to the long-term key alone</td><td>The relay, while the long-term key stays secret</td><td>Not forward secret, not post-quantum, sender unverified. Marked, and refused with <code>--require-fs</code></td></tr>
+        <tr><td>Group items</td><td>The relay; a later theft can't read what was already read (a ratchet per sender); keys renewed weekly</td><td>A stolen device reads what comes after</td></tr>
+        <tr><td>Sealed files</td><td>Anyone without the key or passphrase</td><td>Not forward secret: the recipient's key opens them whenever</td></tr>
+        <tr><td>Backups</td><td>Anyone without the passphrase</td><td>The file with the passphrase is you</td></tr>
+      </tbody>
+    </table></div>
+    <div class="mon-notes">
+      <div><b>Safety numbers</b>Pairing trusts whoever typed the code. Compare the safety number once to rule out anyone in the middle.</div>
+      <div><b>A stolen identity key</b>alone can't read what came through prekeys, and can't pose as a contact to a device in regular use. A stolen whole device can.</div>
+      <div><b>Lost devices</b><code>cloak devices remove</code> stops contacts sending to one; <code>cloak identity rotate</code> then gives you a new identity key, which contacts accept without pairing again.</div>
+      <div><b>Received files</b>are marked as downloaded from the internet, so your system warns before running them.</div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="relay">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">The relay</span>
+      <h2 data-decode>What the relay <em>can see.</em></h2>
+    </div>
+    <div class="prose">
+      <ul>
+        <li><strong>Addresses</strong>: the VPN or Tor exit you come from, each mailbox and channel from its own; your own address only if you connect directly. The hosted relay runs on Cloudflare, which sees it in any case; the relay's code keeps nothing about who calls it, not even a hash of the address. Under load it asks each new connection for a proof of work instead of limiting addresses, so people who share an exit with a flooder aren't shut out.</li>
+        <li><strong>Mailbox names</strong>: values only the two contacts (or the group) can compute, new every day. It can't link one day's to the next by the name; timing makes it harder, not impossible.</li>
+        <li><strong>Sizes and timing</strong>: padded sizes, and when. Not how many devices you have.</li>
+      </ul>
+      <p>It can drop, delay or withhold items (numbers make drops visible, except the newest) and refuse service. It can't read, change or forge anything, and withholding prekeys no longer takes forward secrecy away.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="agents">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">cloak code and agents</span>
+      <h2 data-decode>Agents on a leash, <em>not on trust.</em></h2>
+    </div>
+    <div class="prose">
+      <p><strong>Protects against</strong> a model provider, a search engine or a site learning your address; commands, hooks and MCP servers connecting around the VPN or changing what runs later (git hooks, editor and agent settings); an agent reaching your own machine or network; your credentials reaching the model; data leaving after a session read something untrusted.</p>
+      <ul>
+        <li>Cloud models, web tools, MCP servers and the commands' own connections go through your VPN, or Tor when you have none. Directly only with <code>--direct</code> and its kin.</li>
+        <li>Commands run sandboxed: Linux namespaces, Landlock and seccomp, or macOS's <code>sandbox-exec</code>, with their network held to cloak's proxy. Where it can't be held (Windows, some Linux setups) they don't run unless the system VPN covers everything or you pass <code>--direct-commands</code>.</li>
+        <li>In the Linux sandbox, commands see a neutral identity (time zone, language, user, host name) and no hardware serial numbers or devices unless you allow them.</li>
+        <li>Secrets are used by name, their values replaced in anything a tool returns; placeholders swap personal data out of what reaches a cloud model; <code>/audit sent</code> shows what each request carried.</li>
+        <li>After reading the web, anything that could carry data out asks first; every connection is in an encrypted, chained audit log.</li>
+      </ul>
+      <p><strong>Doesn't protect against</strong> a cloud provider reading your prompts and knowing your account; prompt injection, which hidden-text filtering makes harder, not impossible; Windows, where the sandbox has no file or network isolation. <a href="code.html#limits">cloak code's limits</a>, <a href="agents.html#limits">the agent tools' limits</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="vault">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">cloak vault</span>
+      <h2 data-decode>Settings, <em>encrypted at rest.</em></h2>
+    </div>
+    <div class="prose">
+      <p>Everything cloak keeps in its settings folder is encrypted on disk (XChaCha20-Poly1305): VPN keys and WireGuard configs, your messaging identity and contacts, the desktop app's history and choices, cloak code's keys, sessions and checkpoints, agents' credentials, memory and audit log, and settings like <code>code.toml</code>. One master key sits in your system's keychain, or where there's none, a file only you can read. <code>cloak vault status</code> lists what's left unencrypted, and why.</p>
+<pre class="snippet"><span class="p">$</span> cloak vault lock        <span class="c"># the key under a passphrase</span>
+<span class="p">$</span> cloak vault duress      <span class="c"># a second passphrase that destroys everything</span>
+<span class="p">$</span> cloak wipe --now        <span class="c"># destroy it all at once</span></pre>
+      <ul>
+        <li><strong>A key per purpose</strong>: VPN, messaging, history, cloak code, agents and settings each get their own, derived from the master key (HKDF-SHA256). The system VPN only ever gets the VPN key.</li>
+        <li><strong>A passphrase</strong> (scrypt) protects the folder against someone with your login. <strong>A duress passphrase</strong>, typed at any prompt instead, destroys the real settings and opens an empty cloak; someone who knows cloak well can tell (and the settings folder shows a <code>.shred-</code> folder until its files are overwritten), and copies made before aren't reached.</li>
+        <li><strong>The desktop app locks</strong> after a while idle and when the computer sleeps, forgetting the key until you unlock it, and keeps its window out of screenshots and screen sharing on Windows and macOS.</li>
+        <li><strong>No crash dumps</strong>: every cloak program turns them off, so a crash can't write keys to disk where systemd-coredump collects crashes. Ubuntu's apport and Fedora's abrt decide for themselves: <a href="https://github.com/super-msv/cloak-rs/blob/main/docs/security.md#settings-on-disk">turn them off</a> for the same.</li>
+        <li><strong>Each file is bound to its name</strong>, so swapping two encrypted files is refused.</li>
+        <li>A plaintext file dropped into the folder later isn't used until you run <code>cloak vault seal</code>. <code>cloak vault edit ivpn.env</code> edits one, or creates it.</li>
+        <li>0.7 files upgrade on their own; cloak before 0.8 can't read the new format.</li>
+        <li><strong>Not detected</strong>: restoring an older copy of the whole folder (any counter kept in it rolls back with it). Malware running as you can ask the keychain too.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="releases">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Releases</span>
+      <h2 data-decode>Built in the open. <em>Built twice.</em></h2>
+    </div>
+    <div class="prose">
+      <ul>
+        <li>Every release file is built by GitHub Actions from the tagged commit, with a signed build provenance attestation. <code>SHA256SUMS</code> is signed with Sigstore. <a href="install.html#verify">Check a download</a>.</li>
+        <li><strong>Reproducible</strong>: each release rebuilds the Linux x86_64 archive on a separate runner, in another folder with another umask, and a job compares the two byte for byte.</li>
+        <li>Build jobs can only read the repository; every action is pinned to a commit; <code>cargo deny</code> checks advisories, licenses and sources. Crates and wheels are published with trusted publishing, no stored tokens.</li>
+        <li><strong>Not yet</strong>: macOS notarization, Windows code signing, an independent audit.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="canary">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Warrant canary</span>
+      <h2 data-decode>Signed every month. <em>Late means worry.</em></h2>
+    </div>
+    <div class="prose">
+      <p>Once a month the maintainer signs a statement, <a href="canary.txt">canary.txt</a>: no warrants, subpoenas, national security letters or gag orders received; no searches or seizures; no requests to add a backdoor or weaken the code, the builds, the signing keys or the relay; no user data disclosed; the signing key still in the maintainer's hands alone. The latest Bitcoin block and a few headlines in it show it wasn't written in advance.</p>
+<pre class="snippet"><span class="p">$</span> cloak fetch --raw https://cloak-rs.com/pubkey.txt > pubkey.txt
+<span class="p">$</span> cloak fetch --raw https://cloak-rs.com/canary.txt > canary.txt
+<span class="p">$</span> gpg --import pubkey.txt
+<span class="p">$</span> gpg --verify canary.txt
+<span class="c"># Good signature, key 3996EED660E2695DB052258D6A6E2EF9D8801F24</span></pre>
+      <ul>
+        <li><strong>The key</strong>: <code>3996EED660E2695DB052258D6A6E2EF9D8801F24</code>, in <a href="pubkey.txt">pubkey.txt</a>. Compare the fingerprint gpg prints with this one.</li>
+        <li><strong>If a statement is late</strong> (more than a month after the last), missing, or not signed by this key, assume something is wrong.</li>
+        <li><strong>It can't prove a negative</strong>: someone coerced into publishing a false statement can still publish one. It says only what the maintainer is willing to sign.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="not-protected">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Not protected</span>
+      <h2 data-decode>Plainly, <em>cloak doesn't stop:</em></h2>
+    </div>
+    <div class="prose">
+      <ul>
+        <li>Your VPN provider (it sees your address and destinations) or Tor exit relays (destinations, and content not otherwise encrypted).</li>
+        <li>Anyone who watches both ends of a connection and matches timing.</li>
+        <li>Identification above the network: accounts, cookies, browser fingerprints, what you write. A cloud model's provider sees your prompts and your account.</li>
+        <li>Prompt injection: fetched pages can still mislead a model.</li>
+        <li>Malware on your machine, or someone with root or administrator access.</li>
+        <li>A device stolen or compromised while it's unlocked and in use.</li>
+        <li>The relay seeing sizes, timing and mailbox use.</li>
+        <li>Traffic you route around the VPN, by any of the opt-ins above.</li>
+        <li>UDP (QUIC, WebRTC, games, calls) and ICMP: not carried through the VPN.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="crypto">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">Cryptography</span>
+      <h2 data-decode>Standard primitives. <em>Composed as documented.</em></h2>
+    </div>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th scope="col">Piece</th><th scope="col">Construction</th></tr></thead>
+      <tbody>
+        <tr><td>VPN</td><td>WireGuard (Noise IKpsk2, Curve25519, ChaCha20-Poly1305, BLAKE2s) through boringtun; multihop is a WireGuard session inside another; <code>--quantum-resistant</code> mixes an ML-KEM-1024 preshared key agreed inside the tunnel (Mullvad)</td></tr>
+        <tr><td>Lookups before a tunnel</td><td>DNS over HTTPS (RFC 8484) to Quad9, Mullvad or Cloudflare, queries padded to 128 bytes</td></tr>
+        <tr><td>Code to key</td><td>SPAKE2 (the <code>spake2</code> crate)</td></tr>
+        <tr><td>Live sessions</td><td>Noise NNpsk0 (codes) and KK (contacts) via <code>snow</code>, then ML-KEM-768 (<code>ml-kem</code>) mixed in and both directions rekeyed</td></tr>
+        <tr><td>Mailbox items</td><td>Content under XChaCha20-Poly1305; its key in a fixed number of slots, each a one-way Noise message (Kpsk0 to a prekey with ML-KEM-768 mixed in, or K to the long-term key)</td></tr>
+        <tr><td>Groups</td><td>A hash ratchet per sender and an Ed25519 signing key bound to the member, renewed every 7 days or 500 posts</td></tr>
+        <tr><td>Names</td><td>HKDF-SHA256 from a pair's shared X25519 secret, per day; 256-bit channel names</td></tr>
+        <tr><td>Padding</td><td>Live frames to one of eight sizes, 256 bytes to 64 KB; <code>--pad</code> and mailbox items to Padmé sizes; optional cover traffic in live chats</td></tr>
+        <tr><td>Sealed files, backups</td><td>age: X25519, or mlkem768x25519 when every recipient's post-quantum key is known; scrypt for passphrases</td></tr>
+        <tr><td>Settings vault</td><td>XChaCha20-Poly1305; per-purpose keys by HKDF-SHA256; each file bound to its name</td></tr>
+      </tbody>
+    </table></div>
+    <p class="muted">Every detail, down to the byte: <a href="https://github.com/super-msv/cloak-rs/blob/main/docs/security.md">security.md</a> and <a href="https://github.com/super-msv/cloak-rs/blob/main/docs/design/cloak-send.md">the cloak-send design</a>.</p>
+  </div>
+</section>
+
+<section class="band band-raise">
+  <div class="wrap pager">
+    <a href="desktop.html"><small>Back</small><b>The desktop app</b></a>
+    <a class="next" href="libraries.html"><small>Next</small><b>Rust and Python</b></a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div><b>Use it</b><a href="network.html">Browse privately</a><a href="agents.html#web">Fetch and search</a><a href="messaging.html">Messages and files</a><a href="code.html">cloak code</a><a href="agents.html">Agent tools</a><a href="system-vpn.html">System VPN and kill switch</a><a href="system-vpn.html#stuck">Internet blocked?</a><a href="desktop.html">The desktop app</a></div>
+      <div><b>Build with it</b><a href="libraries.html">Rust and Python</a><a href="install.html">Install</a><a href="https://github.com/super-msv/cloak-rs/blob/main/CHANGELOG.md">Changelog</a></div>
+      <div><b>Trust it</b><a href="security.html">Security and threat model</a><a href="canary.txt">Warrant canary</a><a href="pubkey.txt">Signing key</a><a href="install.html#verify">Check a download</a><a href="https://github.com/super-msv/cloak-rs">Source code</a></div>
+      <div><b>Read more</b><a href="https://github.com/super-msv/cloak-rs/blob/main/docs/README.md">Documentation</a><a href="https://crates.io/crates/cloak-cli">crates.io</a><a href="https://pypi.org/project/cloak-requests/">PyPI</a><a href="llms.txt">llms.txt</a><a href="llms-full.txt">llms-full.txt</a></div>
+    </div>
+    <span>cloak · open source under the MIT license · no analytics, no cookies, nothing loaded from anyone else</span>
+  </div>
+</footer>
+
+<script src="main.js" defer></script>
+<script src="scenes/security.js" defer></script>
+</body>
+</html>

@@ -71,6 +71,19 @@ pub enum Request {
     Rules {
         rules: Vec<cloak_policy::RuleConfig>,
     },
+    /// Adds an app, or changes where it goes (by its name).
+    App {
+        app: cloak_policy::AppConfig,
+    },
+    /// Takes an app off the list.
+    AppRemove {
+        name: String,
+    },
+    /// The apps and where they go.
+    Apps,
+    /// What `cloak doctor --leaks` asks the system VPN: whether its
+    /// firewall rules are in place, and its own direct DNS servers.
+    Leaks,
     /// Network settings for the next start; `None` is the config's.
     Advanced {
         kill_switch: Option<bool>,
@@ -138,6 +151,9 @@ pub struct Event {
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// The app's flatpak, snap or bundle id, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

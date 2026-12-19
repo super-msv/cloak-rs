@@ -1,6 +1,7 @@
 # Weekly update pull requests: the pinned workflow actions (it moves the
-# commit SHA and its version comment together) and the Rust dependencies of
-# each workspace: compatible updates together in one pull request; for
+# commit SHA and its version comment together), the relay's wrangler and the
+# Rust dependencies of each workspace: compatible updates together in one
+# pull request; for
 # breaking ones (which need code changes) only security fixes, which
 # Dependabot opens whatever this says.
 
@@ -13,6 +14,19 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+
+  # Wrangler, which deploys the relay (pinned in relay-worker/package-lock.json).
+  - package-ecosystem: npm
+    directory: /relay-worker
+    schedule:
+      interval: weekly
+    groups:
+      npm:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: cargo
     directories: ["/", "/desktop", "/relay-worker"]

@@ -20,14 +20,24 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 /// What WireGuard over IPv6 adds to a packet (40 IP + 8 UDP + 32
 /// WireGuard): a tunnel inside another one needs that much less MTU.
 const WIREGUARD_OVERHEAD: usize = 80;
+/// When a connection still isn't up after this (or a third of the connect
+/// timeout, if less), the tunnel is probed, and a dead one is given up on
+/// as soon as the probe goes unanswered for as long again.
+const EARLY_CHECK: Duration = Duration::from_secs(4);
+
+fn early_check(connect_timeout: Duration) -> Duration {
+    EARLY_CHECK.min(connect_timeout / 3)
+}
+
 /// Entry servers tried before giving up on bringing an exit up.
 const ENTRY_ATTEMPTS: usize = 3;
 /// How the error starts when no entry server could be reached.
 const ENTRY_FAILED: &str = "entry ";
 /// Keepalive (seconds) for both tunnels of a multihop route, so the entry
 /// server's NAT keeps the inner tunnel's flow open.
-const MULTIHOP_KEEPALIVE: u16 = 25;
+pub(crate) const MULTIHOP_KEEPALIVE: u16 = 25;
 
+#[derive(Clone)]
 pub(crate) struct Settings {
     pub handshake_timeout: Duration,
     pub connect_timeout: Duration,
@@ -36,6 +46,9 @@ pub(crate) struct Settings {
     pub cooldown: Duration,
     /// Keeps the tunnels' UDP sockets off a system-wide VPN route.
     pub bypass: Option<crate::Bypass>,
+    /// Every tunnel makes the post-quantum exchange its server offers (all
+    /// of them offer one: the others were left out).
+    pub quantum: bool,
 }
 
 pub(crate) struct Pool {
@@ -85,18 +98,46 @@ impl Pool {
         &self.endpoints
     }
 
+    pub fn is_quantum_resistant(&self) -> bool {
+        self.settings.quantum
+    }
+
+    /// Takes a running tunnel of `from` as this pool's multihop entry:
+    /// `from`'s endpoints must be this pool's entries, in the same order.
+    pub async fn adopt_entry(&self, from: &Pool) {
+        for (index, slot) in from.tunnels.iter().enumerate() {
+            if let Some(tunnel) = slot.lock().await.as_ref().filter(|t| !t.is_closed()) {
+                *self.entry.lock().await = Some((index, tunnel.clone()));
+                return;
+            }
+        }
+    }
+
     /// Opens a TCP connection to `host:port` through the endpoint the strategy
     /// picks, moving on to another pick if that tunnel is down.
+    #[cfg(feature = "tor")]
     pub async fn connect(&self, host: Host, port: u16) -> io::Result<Stream> {
-        self.connect_via(host, port).await.map(|(stream, _)| stream)
+        self.connect_via(host, port, "")
+            .await
+            .map(|(stream, _)| stream)
     }
 
     /// Like [`Pool::connect`], also returning the endpoint's index.
-    pub async fn connect_via(&self, host: Host, port: u16) -> io::Result<(Stream, usize)> {
+    /// `isolation` is passed on to the strategy (see
+    /// [`Selection::isolation`]).
+    pub async fn connect_via(
+        &self,
+        host: Host,
+        port: u16,
+        isolation: &str,
+    ) -> io::Result<(Stream, usize)> {
         let host_str = match &host {
             Host::Ip(ip) => ip.to_string(),
-            Host::Name(name) => name.clone(),
+            Host::Name(name) | Host::PublicName(name) => name.clone(),
         };
+        // Out of a VPN endpoint, a name is looked up by the VPN's resolver:
+        // never an onion address.
+        crate::onion::check(&host_str)?;
         if self.unresolvable(&host_str) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -108,21 +149,19 @@ impl Pool {
         let attempts = self.settings.max_attempts.max(1);
 
         for attempt in 0..attempts {
-            let index = self.pick(&host_str, port, attempt)?;
+            let index = self.pick(&host_str, port, attempt, isolation)?;
             let endpoint = &self.endpoints[index];
 
             let result = match self.tunnel(index).await {
                 Ok(tunnel) => {
-                    match tokio::time::timeout(
-                        self.settings.connect_timeout,
-                        tunnel.connect(host.clone(), port),
-                    )
-                    .await
+                    match self
+                        .connect_checked(&tunnel, host.clone(), port, &host_str)
+                        .await
                     {
-                        Ok(result) => result,
+                        Some(result) => result,
                         // A timeout alone doesn't say whose fault it is: ask the
                         // tunnel whether it's still passing traffic.
-                        Err(_) => {
+                        None => {
                             let secs = self.settings.connect_timeout.as_secs();
                             if tokio::time::timeout(PROBE_TIMEOUT, tunnel.probe())
                                 .await
@@ -205,9 +244,50 @@ impl Pool {
         ))
     }
 
+    /// Connects through `tunnel`, within the connect timeout (`None` once
+    /// it runs out). A connection that is slow to come up doesn't wait the
+    /// whole timeout on a dead tunnel: after [`early_check`] the tunnel is
+    /// probed, while the connection keeps trying, and if the probe gets no
+    /// answer it's the tunnel's fault at once, so another endpoint gets a
+    /// try in seconds rather than after the full timeout.
+    async fn connect_checked(
+        &self,
+        tunnel: &Tunnel,
+        host: Host,
+        port: u16,
+        host_str: &str,
+    ) -> Option<Result<Stream, ConnectError>> {
+        let total = self.settings.connect_timeout;
+        let connecting = tokio::time::timeout(total, tunnel.connect(host, port));
+        tokio::pin!(connecting);
+        let check = early_check(total);
+        tokio::select! {
+            biased;
+            r = &mut connecting => return r.ok(),
+            () = tokio::time::sleep(check) => {}
+        }
+        let probing = tokio::time::timeout(check, tunnel.probe());
+        tokio::pin!(probing);
+        tokio::select! {
+            biased;
+            r = &mut connecting => return r.ok(),
+            alive = &mut probing => {
+                if !alive.unwrap_or(false) {
+                    return Some(Err(ConnectError::Tunnel(format!(
+                        "connecting to {host_str}:{port} stalled for {}s and the tunnel \
+                         isn't passing traffic",
+                        check.as_secs()
+                    ))));
+                }
+            }
+        }
+        // The tunnel works: the destination is slow; give it the rest.
+        connecting.await.ok()
+    }
+
     /// Asks the strategy for an endpoint, asking again (a bounded number of
     /// times) while it picks ones that recently failed.
-    fn pick(&self, host: &str, port: u16, attempt: usize) -> io::Result<usize> {
+    fn pick(&self, host: &str, port: u16, attempt: usize, isolation: &str) -> io::Result<usize> {
         let mut index = 0;
         for _ in 0..32 {
             index = self.strategy.select(&Selection {
@@ -215,6 +295,7 @@ impl Pool {
                 host,
                 port,
                 attempt,
+                isolation,
             });
             if index >= self.endpoints.len() {
                 return Err(io::Error::other(format!(
@@ -278,6 +359,7 @@ impl Pool {
                 &endpoint.wireguard,
                 self.settings.handshake_timeout,
                 self.settings.bypass.as_ref(),
+                self.settings.quantum,
             )
             .await?
         } else {
@@ -289,9 +371,14 @@ impl Pool {
                 .mtu
                 .min(outer.wireguard.mtu.saturating_sub(WIREGUARD_OVERHEAD));
             wg.keepalive.get_or_insert(MULTIHOP_KEEPALIVE);
-            Tunnel::start_via(&wg, self.settings.handshake_timeout, &entry)
-                .await
-                .map_err(|e| format!("{e} (via entry {})", outer.name))?
+            Tunnel::start_via(
+                &wg,
+                self.settings.handshake_timeout,
+                &entry,
+                self.settings.quantum,
+            )
+            .await
+            .map_err(|e| format!("{e} (via entry {})", outer.name))?
         };
         *slot = Some(tunnel.clone());
         Ok(tunnel)
@@ -322,6 +409,7 @@ impl Pool {
                 &wg,
                 self.settings.handshake_timeout,
                 self.settings.bypass.as_ref(),
+                self.settings.quantum,
             )
             .await
             {

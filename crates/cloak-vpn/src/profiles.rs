@@ -70,6 +70,73 @@ pub fn from_args(args: &[String]) -> Result<Options, String> {
     Ok(out)
 }
 
+/// Options `set` may change over the control socket (which control_group
+/// members can use): which servers, not credentials, nor other files for
+/// root to read.
+const SETTABLE: &[&str] = &[
+    "country",
+    "provider",
+    "entry",
+    "obfuscate",
+    "provider-weight",
+    "strategy",
+    "sticky",
+    "no-shuffle",
+    "tor",
+    "tor-over-vpn",
+    "quantum-resistant",
+    "pq",
+];
+/// Provider options settable the same way, by their ending
+/// (`ivpn-country`, `mullvad-multihop`, …).
+const SETTABLE_ENDINGS: &[&str] = &[
+    "-country",
+    "-entry-country",
+    "-port",
+    "-multihop",
+    "-secure-core",
+    "-free-only",
+    "-owned-only",
+    "-p2p",
+    "-port-forward-only",
+];
+/// Options naming files: only inside `env_dir`, as in its *.env files.
+const PATHS: &[&str] = &["wg-config", "proton-dir"];
+
+/// Checks changes that came over the control socket: only `SETTABLE`
+/// options, and files only inside `env_dir` (/etc/cloak), which only root
+/// can change.
+pub fn check_settable(changes: &Options, env_dir: &std::path::Path) -> Result<(), String> {
+    let root = env_dir.canonicalize().ok();
+    for (key, values) in changes {
+        if PATHS.contains(&key.as_str()) {
+            for value in values.iter().flat_map(|v| v.split(';')) {
+                let path = value.split_once('=').map_or(value, |(_, p)| p);
+                let inside = std::path::Path::new(path)
+                    .canonicalize()
+                    .ok()
+                    .zip(root.as_ref())
+                    .is_some_and(|(p, root)| p.starts_with(root));
+                if !inside {
+                    return Err(format!(
+                        "--{key} {path}: the system VPN only reads files inside {}",
+                        env_dir.display()
+                    ));
+                }
+            }
+        } else if !SETTABLE.contains(&key.as_str())
+            && !SETTABLE_ENDINGS.iter().any(|e| key.ends_with(e))
+        {
+            return Err(format!(
+                "--{key} can't be changed with `set`: put it in the config's \
+                 [profiles] or, for credentials, in {}/*.env",
+                env_dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The profile's options with changes applied: a changed option replaces
 /// the profile's value entirely.
 pub fn merge(base: &Options, changes: &Options) -> Options {
@@ -114,11 +181,24 @@ pub fn parse(options: &Options) -> Result<VpnArgs, String> {
 pub async fn build(
     options: &Options,
     bypass: Option<cloak_reqwest::Bypass>,
+    bootstrap: Option<cloak_reqwest::Bootstrap>,
+    api_through: Option<Connector>,
+    lookups: &cloak_reqwest::doh::BootstrapDns,
 ) -> Result<Connector, String> {
     let args = parse(options)?;
     let mut builder = args.builder()?;
+    // `[dns] bootstrap`, unless the profile says otherwise.
+    if args.bootstrap_dns.is_empty() {
+        builder = builder.bootstrap_dns(lookups.clone());
+    }
     if let Some(bypass) = bypass {
         builder = builder.bypass(bypass);
+    }
+    if let Some(bootstrap) = bootstrap {
+        builder = builder.bootstrap(bootstrap);
+    }
+    if let Some(connector) = api_through {
+        builder = builder.api_through(connector);
     }
     builder.build_connector().await.map_err(|e| e.to_string())
 }
@@ -149,10 +229,60 @@ mod tests {
     }
 
     #[test]
+    fn only_server_choices_are_settable() {
+        let env = std::env::temp_dir().join(format!("cloak-settable-{}", std::process::id()));
+        std::fs::create_dir_all(env.join("wg")).unwrap();
+        let ok = from_args(&[
+            "--country=ch".into(),
+            "--mullvad-multihop".into(),
+            "--ivpn-entry-country=se".into(),
+            "--strategy".into(),
+            "random".into(),
+            format!("--wg-config=warp={}", env.join("wg").display()),
+        ])
+        .unwrap();
+        check_settable(&ok, &env).unwrap();
+        for bad in [
+            "--ivpn-key=abc",
+            "--pia-pass=x",
+            "--nordvpn-token=x",
+            "--wg-config=/etc/shadow",
+            "--proton-dir=/root",
+            "--list-endpoints",
+        ] {
+            let changes = from_args(&[bad.into()]).unwrap();
+            assert!(check_settable(&changes, &env).is_err(), "{bad}");
+        }
+        // Out of the folder through `..`.
+        let sneaky = from_args(&[format!("--wg-config={}/../..", env.display())]).unwrap();
+        assert!(check_settable(&sneaky, &env).is_err());
+        std::fs::remove_dir_all(&env).unwrap();
+    }
+
+    #[test]
     fn options_are_checked() {
         let ok = from_args(&["--country".into(), "ch".into()]).unwrap();
         assert_eq!(parse(&ok).unwrap().country, ["ch"]);
         let bad = from_args(&["--contry".into(), "ch".into()]).unwrap();
         assert!(parse(&bad).unwrap_err().contains("--contry"));
+    }
+
+    #[test]
+    fn post_quantum_in_a_profile() {
+        for line in ["pq = true", "quantum_resistant = true"] {
+            let table: toml::Table = toml::from_str(line).unwrap();
+            assert!(
+                parse(&from_table(&table).unwrap())
+                    .unwrap()
+                    .quantum_resistant,
+                "{line}"
+            );
+        }
+        let table: toml::Table = toml::from_str("pq = false").unwrap();
+        assert!(
+            !parse(&from_table(&table).unwrap())
+                .unwrap()
+                .quantum_resistant
+        );
     }
 }

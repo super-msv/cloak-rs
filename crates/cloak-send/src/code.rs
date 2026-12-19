@@ -35,7 +35,7 @@ impl Code {
     /// A code for `channel`, with random words.
     pub fn random(channel: u32) -> Code {
         let list = words();
-        let mut rng = rand::rng();
+        let mut rng = crate::sim::rng();
         Code {
             channel,
             words: (0..WORDS)
@@ -47,6 +47,17 @@ impl Code {
     /// Reads a code as people type it: `7-otter-tulip`, `7 Otter
     /// Tulip`, with stray spaces. The words must be in the word list, so a
     /// typo is caught here instead of failing the transfer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cloak_send::Code;
+    ///
+    /// let code = Code::parse(" 7 Otter-tulip ").unwrap();
+    /// assert_eq!(code.channel, 7);
+    /// assert_eq!(code.to_string(), "7-otter-tulip");
+    /// assert!(Code::parse("7-otter-tulpi").is_err()); // a typo is caught here
+    /// ```
     pub fn parse(text: &str) -> Result<Code, String> {
         let parts: Vec<String> = text
             .split(|c: char| c == '-' || c.is_whitespace())

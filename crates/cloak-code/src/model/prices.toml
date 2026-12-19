@@ -1,0 +1,250 @@
+# What models cost, in US dollars per million tokens, for the cost shown
+# in the turn summary, the footer and /cost. Read offline: nothing is
+# fetched. A model that isn't here shows its tokens and "cost unknown";
+# an empty field is a price we couldn't source, not a free one.
+#
+# `api` is how the model is reached: "anthropic" is Anthropic's own API
+# (kind = "anthropic"), "gemini" Google's Gemini API (kind = "gemini", at
+# generativelanguage.googleapis.com; not Vertex AI). Claude through Bedrock, Vertex AI or OpenRouter is
+# priced by them, separately, and isn't listed. OpenAI's, OpenRouter's and
+# Bedrock's prices aren't listed yet either: add rows when they can be
+# taken from the provider's own price page.
+#
+# `model` matches the model id exactly, or as a prefix followed by `-`,
+# `@` or `:` (a dated snapshot of it).
+#
+# Source for the "anthropic" rows: Anthropic's published API prices as of
+# 2026-11-03 (first-party API). cache_write is the 5-minute cache write
+# (1.25 x input unless the price page says otherwise); cache_read is the
+# price page's own figure where it gives one, else 0.1 x input as the
+# page states for the other models.
+
+[[price]]
+api = "anthropic"
+model = "claude-fable-5-2"
+input = 8.0
+output = 40.0
+cache_write = 10.0
+cache_read = 0.20
+
+[[price]]
+api = "anthropic"
+model = "claude-mythos-5-2"
+input = 8.0
+output = 40.0
+cache_write = 10.0
+cache_read = 0.20
+
+[[price]]
+api = "anthropic"
+model = "claude-fable-5-1"
+input = 10.0
+output = 50.0
+cache_write = 12.5
+cache_read = 0.25
+
+[[price]]
+api = "anthropic"
+model = "claude-mythos-5-1"
+input = 10.0
+output = 50.0
+cache_write = 12.5
+cache_read = 0.25
+
+[[price]]
+api = "anthropic"
+model = "claude-fable-5"
+input = 10.0
+output = 50.0
+cache_write = 12.5
+cache_read = 1.0
+
+[[price]]
+api = "anthropic"
+model = "claude-opus-5-5"
+input = 4.0
+output = 20.0
+cache_write = 5.0
+cache_read = 0.20
+
+[[price]]
+api = "anthropic"
+model = "claude-opus-5"
+input = 5.0
+output = 25.0
+cache_write = 6.25
+cache_read = 0.50
+
+[[price]]
+api = "anthropic"
+model = "claude-opus-4-8"
+input = 5.0
+output = 25.0
+cache_write = 6.25
+cache_read = 0.50
+
+[[price]]
+api = "anthropic"
+model = "claude-opus-4-7"
+input = 5.0
+output = 25.0
+cache_write = 6.25
+cache_read = 0.50
+
+[[price]]
+api = "anthropic"
+model = "claude-opus-4-6"
+input = 5.0
+output = 25.0
+cache_write = 6.25
+cache_read = 0.50
+
+[[price]]
+api = "anthropic"
+model = "claude-sonnet-5-5"
+input = 2.0
+output = 10.0
+cache_write = 2.5
+cache_read = 0.10
+
+[[price]]
+api = "anthropic"
+model = "claude-sonnet-5"
+input = 2.0
+output = 10.0
+cache_write = 2.5
+cache_read = 0.20
+
+[[price]]
+api = "anthropic"
+model = "claude-sonnet-4-6"
+input = 3.0
+output = 15.0
+cache_write = 3.75
+cache_read = 0.30
+
+# Prompts up to 100K tokens; longer ones cost $0.50 / $2.50, which this
+# table doesn't model (so long prompts show too little). No cache prices
+# on the page for it: left empty.
+[[price]]
+api = "anthropic"
+model = "claude-haiku-5-5"
+input = 0.10
+output = 0.50
+
+[[price]]
+api = "anthropic"
+model = "claude-haiku-4-5"
+input = 1.0
+output = 5.0
+cache_write = 1.25
+cache_read = 0.10
+
+# Source for the "gemini" rows: Google's Gemini API price page
+# (aistudio.google.com/docs/pricing, which ai.google.dev's now leads to;
+# paid tier, standard) and its deprecations page, as of 2026-12-19.
+# Prompts over 200K tokens cost more on some models, which this table
+# doesn't model. Thinking tokens are billed as output (and counted so).
+# Implicit caching has no write price; cache_read is the page's context
+# caching price. From 2027-01-12 cache writes on the Gemini 4 models cost
+# 1.25 x input, which isn't modelled either.
+
+[[price]]
+api = "gemini"
+model = "gemini-4-carbon"
+input = 4.0
+output = 20.0
+cache_read = 0.20
+
+[[price]]
+api = "gemini"
+model = "gemini-4-neon"
+input = 3.0
+output = 15.0
+cache_read = 0.15
+
+[[price]]
+api = "gemini"
+model = "gemini-helium"
+input = 1.50
+output = 7.50
+cache_read = 0.075
+
+[[price]]
+api = "gemini"
+model = "gemini-4-hydrogen"
+input = 1.50
+output = 7.50
+cache_read = 0.075
+
+# Replaced gemini-3-pro-preview, which was shut down on 2026-03-09.
+[[price]]
+api = "gemini"
+model = "gemini-3.1-pro-preview"
+input = 2.0
+output = 12.0
+cache_read = 0.20
+
+# gemini-3.8-flash and gemini-3.6-flash: the price from 2027-01-01
+# (until 2026-12-31 it's half: 0.75 / 3.75 / 0.075).
+[[price]]
+api = "gemini"
+model = "gemini-3.8-flash"
+input = 1.50
+output = 7.50
+cache_read = 0.15
+
+[[price]]
+api = "gemini"
+model = "gemini-3.6-flash"
+input = 1.50
+output = 7.50
+cache_read = 0.15
+
+[[price]]
+api = "gemini"
+model = "gemini-3.5-flash-lite"
+input = 0.30
+output = 2.50
+cache_read = 0.03
+
+[[price]]
+api = "gemini"
+model = "gemini-3.1-flash-lite"
+input = 0.25
+output = 1.50
+cache_read = 0.025
+
+# Deprecated (replaced by gemini-3.6-flash), no shutdown date yet.
+[[price]]
+api = "gemini"
+model = "gemini-3-flash-preview"
+input = 0.50
+output = 3.0
+cache_read = 0.05
+
+# Deprecated: requests are sent to gemini-3.8-flash and billed at its
+# price (above).
+[[price]]
+api = "gemini"
+model = "gemini-2.5-pro"
+input = 1.50
+output = 7.50
+cache_read = 0.15
+
+# Deprecated: requests are sent to gemini-3.5-flash-lite and billed at
+# its price (the same as this model's was).
+[[price]]
+api = "gemini"
+model = "gemini-2.5-flash"
+input = 0.30
+output = 2.50
+cache_read = 0.03
+
+# Kept for those who already used it.
+[[price]]
+api = "gemini"
+model = "gemini-2.5-flash-lite"
+input = 0.10
+output = 0.40
+cache_read = 0.01

@@ -9,7 +9,10 @@ There are three levels of support:
 - **Built-in**: a provider type in `cloak_reqwest::provider` with its own
   options. You give it your account's WireGuard key (and whatever else it
   needs), and it fetches the provider's server list itself, so every server is
-  available and new ones show up automatically.
+  available and new ones show up automatically. The list is cached: the
+  provider's API sees your real address only on the first run, and after
+  that the list is refreshed through the VPN
+  ([configuration.md](configuration.md#caches)).
 - **Config file**: the provider gives you standard WireGuard (`wg-quick`)
   config files. Pass them with `--wg-config` (a file or a directory, repeatable).
   Add a label to group them under the provider's name, e.g.
@@ -133,7 +136,7 @@ Options:
   from 4000 to 60000 (`wireguard.port_ranges` in Mullvad's app API).
 - `CLOAK_OBFUSCATE=tcp` (`--obfuscate tcp`) carries WireGuard over TCP to
   port 443 of the same servers, with Mullvad's udp-over-tcp; `port` uses UDP
-  port 53. See "Networks that block VPNs" in the README.
+  port 53. See [Networks that block VPNs](system-vpn.md#networks-that-block-vpns).
 - `MULLVAD_OWNED_ONLY=1` uses only servers Mullvad owns.
 - `MULLVAD_MULTIHOP=1` with `MULLVAD_ENTRY_COUNTRY=SE` enters at a server in
   SE and exits from one in another country (`MULLVAD_COUNTRY` filters the
@@ -175,7 +178,8 @@ the port is 51820. The server list is the public `api.nordvpn.com/v1/servers`
 
 The key and address work on every Surfshark server. Servers come from
 Surfshark's public API, which lists hostnames; these are resolved with your
-normal DNS when cloak starts. Port 51820; DNS `162.252.172.57` (from
+normal DNS when cloak starts (by the system VPN, with its own lookups of
+its direct DNS servers, around its kill switch). Port 51820; DNS `162.252.172.57` (from
 Surfshark's OpenWRT guide). `SURFSHARK_COUNTRY` filters. Surfshark's
 "double VPN" list is empty in the public API, so multi-hop is not offered.
 
@@ -258,7 +262,7 @@ the returned `ipv4_address`, and keep the private key you made.
 
 A device's address and keys work at every location. Locations come from the
 documented, public `https://api.azirevpn.com/v3/locations`. Each location is a
-hostname pool, resolved when cloak starts, on port 51820. DNS is `10.0.0.1`.
+hostname pool, resolved when cloak starts (as for Surfshark), on port 51820. DNS is `10.0.0.1`.
 `AZIREVPN_COUNTRY` filters.
 
 ### Private Internet Access (PIA)
@@ -277,7 +281,11 @@ starts, cloak follows PIA's official manual-connections scripts:
    server's key and port and your in-tunnel address and DNS.
 
 That is one registration per region, about 200 without a filter. Use
-`PIA_COUNTRY=DE,NL` to keep it small. `PIA_PORT_FORWARD_ONLY=1` keeps only
+`PIA_COUNTRY=DE,NL` to keep it small. The login and registrations go
+directly from your address each time (they're never cached; PIA knows you
+as its customer anyway), unless PIA is the exit of a multihop route
+(`--entry` another provider), when they go through the entry tunnel. The
+same goes for NordVPN's credentials fetched with `NORDVPN_TOKEN`. `PIA_PORT_FORWARD_ONLY=1` keeps only
 regions that support port forwarding. Regions whose server does not answer
 are skipped with a warning.
 
@@ -285,19 +293,75 @@ are skipped with a warning.
 reaching the key API over TLS with PIA's CA, were checked live; an invalid
 token is refused with "Login failed!".
 
-### IVPN and Proton VPN
+### IVPN
 
-Step-by-step setup for both is in the [README](../README.md#setting-up-credentials).
-In short:
+1. Log in at <https://www.ivpn.net/> and open **Account → WireGuard**.
+2. Use the **WireGuard configuration file generator**: generate a key there,
+   or add your own public key. Then download a config (any server).
+3. Copy three values from the config's `[Interface]` section:
 
-- **IVPN:** generate a WireGuard config in the Client Area's config generator
-  and copy its `PrivateKey`, `PresharedKey` and `Address` into
-  `IVPN_PRIVATE_KEY`, `IVPN_PRESHARED_KEY` and `IVPN_ADDRESS`. IVPN's servers
-  require the preshared key that goes with the key.
-- **Proton VPN:** download any WireGuard config at
-  <https://account.protonvpn.com/downloads> and copy its `PrivateKey` into
-  `PROTON_PRIVATE_KEY`. Or point `PROTON_CONFIG_DIR` at a directory of
-  downloaded configs.
+```sh
+# ~/.config/cloak/ivpn.env
+IVPN_PRIVATE_KEY   = <PrivateKey>
+IVPN_PRESHARED_KEY = <PresharedKey>
+IVPN_ADDRESS       = <Address, without the /32>
+```
+
+The preshared key is required. IVPN's servers pair every key with a
+preshared key, and without it the handshake fails ("the server answered the
+handshake but its reply did not verify").
+
+**Post-quantum preshared key.** IVPN documents how to make the preshared
+key with post-quantum KEMs when you set WireGuard up by hand: you generate
+Kyber1024 and Classic-McEliece-348864 key pairs (with liboqs), register the
+public keys with IVPN's WireGuard config generator, and the preshared key
+it returns is SHA-256 of the two shared secrets joined
+([IVPN's guide](https://www.ivpn.net/knowledgebase/general/quantum-resistant-wireguard-config/)).
+cloak doesn't automate this, but a key made that way works as
+`IVPN_PRESHARED_KEY` like any other, and then protects cloak's IVPN tunnels
+against a future quantum computer too. (cloak's own `--quantum-resistant`
+is Mullvad's in-tunnel exchange; see
+[security.md](security.md#post-quantum-tunnels).)
+
+One key works on every IVPN server; cloak downloads IVPN's public server
+list itself. Options:
+
+```sh
+IVPN_MULTIHOP = 1          # route through two servers in different countries
+IVPN_ENTRY_COUNTRY = US    # ...entering in these countries
+IVPN_COUNTRY = CH          # only these (exit) countries
+IVPN_PORT = 443            # UDP port: 53, 80, 443, 2049 (default), ...
+```
+
+With multi-hop, cloak builds every possible entry → exit pair across
+countries: about 7,000 routes, each a separate endpoint.
+`CLOAK_OBFUSCATE=port` uses UDP port 443.
+
+### Proton VPN
+
+1. Go to <https://account.protonvpn.com/downloads> → **WireGuard
+   configuration**.
+2. Create a config for any server: the key in it works on all of them.
+3. Copy the `PrivateKey`:
+
+```sh
+# ~/.config/cloak/proton.env
+PROTON_PRIVATE_KEY = <PrivateKey>
+PROTON_ADDRESS     = 10.2.0.2      # the config's Address; almost always this
+```
+
+The same key works on every Proton server, so cloak builds endpoints for
+all of them from a server list. That list comes from the
+community-maintained [gluetun-servers](https://github.com/qdm12/gluetun-servers)
+project, because Proton's own API needs a login. If you'd rather use only
+configs you downloaded, set `PROTON_CONFIG_DIR` to a directory of `.conf`
+files instead. Options:
+
+```sh
+PROTON_SECURE_CORE = 1   # enter via Switzerland/Iceland/Sweden, exit elsewhere
+PROTON_COUNTRY = SE      # only these exit countries
+PROTON_FREE_ONLY = 1     # only free-plan servers
+```
 
 ## Config-file providers
 

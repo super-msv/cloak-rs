@@ -1,10 +1,11 @@
-//! `cloak-tunnel`: send any program's traffic through rotating VPN tunnels.
+#![doc = include_str!("../README.md")]
 //!
-//! - `run -- <program>`: the program gets its own network namespace whose only
-//!   way out is through the VPN pool (Linux, no root needed).
-//! - `socks`: a local SOCKS5 proxy, for programs you configure by hand.
-//! - `connect <host> <port>`: one connection on stdin/stdout, for SSH's
-//!   `ProxyCommand`.
+//! # The library
+//!
+//! This crate is mainly a program. Its library is [`main_from`], which the
+//! `cloak` program runs for `cloak run`, `socks` and `connect`.
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
 #[cfg(target_os = "linux")]
 mod netns;
@@ -71,6 +72,14 @@ enum Command {
         )]
         direct_host: Vec<String>,
 
+        /// Let the program use this Unix socket (or folder of them) after
+        /// all. The ones that could reach the network around the VPN are
+        /// hidden from it: D-Bus (the system's DNS, opening links in your
+        /// browser), systemd's user manager, Docker, Podman, containerd,
+        /// snapd and GnuPG's dirmngr. Your display and sound stay. Repeatable.
+        #[arg(long, value_name = "PATH", help_heading = "Routing")]
+        allow_socket: Vec<PathBuf>,
+
         /// The program and its arguments (put them after `--`).
         #[arg(
             required_unless_present_any = ["list_endpoints", "list_blocklists"],
@@ -127,6 +136,8 @@ enum Command {
         fd: i32,
         #[arg(long)]
         resolv: PathBuf,
+        #[arg(long)]
+        allow_socket: Vec<PathBuf>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
     },
@@ -164,14 +175,15 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
     if let Command::Child {
         fd,
         resolv,
+        allow_socket,
         command,
     } = &cli.command
     {
         #[cfg(target_os = "linux")]
-        let error = netns::child(*fd, resolv, command);
+        let error = netns::child(*fd, resolv, allow_socket, command);
         #[cfg(not(target_os = "linux"))]
         let error = {
-            let _ = (fd, resolv, command);
+            let _ = (fd, resolv, allow_socket, command);
             io::Error::other("namespaces are Linux only")
         };
         eprintln!("cloak-tunnel: {error}");
@@ -225,14 +237,23 @@ async fn connector(vpn: &VpnArgs, tor: &TorArgs) -> Result<Option<Connector>, St
         .await
         .map_err(|e| e.to_string())?;
     if vpn.list_endpoints {
+        // A fifth column marks routes with a post-quantum key exchange.
+        let pq = if connector.is_quantum_resistant() {
+            "\tpost-quantum"
+        } else {
+            ""
+        };
         for e in connector.endpoints() {
             println!(
-                "{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}{pq}",
                 e.provider,
                 e.country.as_deref().unwrap_or("-"),
                 e.name,
                 e.wireguard.remote_label()
             );
+        }
+        if let Some(bridges) = connector.tor_bridges() {
+            println!("tor\t-\tbridges\t{bridges}");
         }
         return Ok(None);
     }
@@ -246,6 +267,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
             tor,
             block,
             direct_host,
+            allow_socket,
             command,
         } => {
             if block.list_blocklists {
@@ -268,7 +290,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                     .map(|p| cloak_policy::rules::normalize_pattern(p))
                     .collect(),
             };
-            run_program(policy, &command).await
+            run_program(policy, &command, &allow_socket).await
         }
         Command::Socks {
             vpn,
@@ -296,10 +318,14 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                 .map_err(|e| format!("listening on {listen}: {e}"))?;
             // Machine-readable first line (the port may have been 0).
             println!("listening on {}", server.addr());
+            let bridges = connector
+                .tor_bridges()
+                .map(|b| format!(", entered through {b}"))
+                .unwrap_or_default();
             let route = match (connector.is_tor(), connector.endpoints().len()) {
                 (false, n) => format!("{n} VPN endpoints"),
-                (true, 0) => "over Tor".to_string(),
-                (true, n) => format!("over Tor, reached through {n} VPN endpoints"),
+                (true, 0) => format!("over Tor{bridges}"),
+                (true, n) => format!("over Tor, reached through {n} VPN endpoints{bridges}"),
             };
             eprintln!(
                 "SOCKS5 proxy ready: use socks5h://{} ({route}). Ctrl-C to stop.",
@@ -352,8 +378,12 @@ async fn load_filter(connector: &Connector, block: &BlockArgs) -> Result<Filter,
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn run_program(policy: Policy, command: &[OsString]) -> Result<ExitCode, String> {
-    let _ = (policy, command);
+async fn run_program(
+    policy: Policy,
+    command: &[OsString],
+    allow_socket: &[PathBuf],
+) -> Result<ExitCode, String> {
+    let _ = (policy, command, allow_socket);
     Err(
         "`run` needs Linux network namespaces. On macOS and Windows, use `cloak up` \
          (the whole system, with rules per program) or `cloak socks`"
@@ -362,9 +392,14 @@ async fn run_program(policy: Policy, command: &[OsString]) -> Result<ExitCode, S
 }
 
 #[cfg(target_os = "linux")]
-async fn run_program(policy: Policy, command: &[OsString]) -> Result<ExitCode, String> {
+async fn run_program(
+    policy: Policy,
+    command: &[OsString],
+    allow_socket: &[PathBuf],
+) -> Result<ExitCode, String> {
     let started = std::time::Instant::now();
-    let (mut child, tun, _resolv) = netns::spawn(command).map_err(|e| e.to_string())?;
+    let (mut child, tun, _resolv) =
+        netns::spawn(command, allow_socket).map_err(|e| e.to_string())?;
     let (exited_tx, exited_rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let _ = exited_tx.send(child.wait());
@@ -488,9 +523,14 @@ impl cloak_netstack::Handler for Policy {
         Box::pin(async move {
             let result = if direct {
                 tracing::info!("{host}:{port} direct");
-                tokio::net::TcpStream::connect((host.as_str(), port))
-                    .await
-                    .map(cloak_netstack::Upstream::Tcp)
+                // --direct-host matched, but an onion address never
+                // reaches DNS.
+                match cloak_reqwest::onion::check(&host) {
+                    Ok(()) => tokio::net::TcpStream::connect((host.as_str(), port))
+                        .await
+                        .map(cloak_netstack::Upstream::Tcp),
+                    Err(e) => Err(e),
+                }
             } else {
                 connector
                     .connect(&host, port)
@@ -505,6 +545,12 @@ impl cloak_netstack::Handler for Policy {
     }
 
     fn dns(&self, name: &str) -> cloak_netstack::DnsVerdict {
+        // Off Tor, an onion address gets "no such name" here and now: the
+        // VPN's resolver would only learn of it.
+        if !self.connector.is_tor() && cloak_reqwest::onion::is_onion(name) {
+            tracing::info!("{}", cloak_reqwest::onion::message(name));
+            return cloak_netstack::DnsVerdict::Block;
+        }
         match self.filter.as_ref().and_then(|f| f.check(name)) {
             Some(list) => {
                 tracing::info!("blocked {name} ({list})");

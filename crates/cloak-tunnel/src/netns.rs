@@ -34,9 +34,104 @@ pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 89, 0, 1);
 pub const CLIENT: Ipv4Addr = Ipv4Addr::new(10, 89, 0, 2);
 pub const MTU: usize = 1500;
 
-/// Directories whose Unix sockets would let name lookups bypass the tunnel
-/// (systemd-resolved, nscd). They are hidden inside the namespace.
-const HIDE: &[&str] = &["/run/systemd/resolve", "/run/nscd"];
+/// Unix sockets, and folders of them, that would let the program reach the
+/// network around the tunnel through a program outside it: name lookups
+/// (systemd-resolved, nscd, and resolved over the system D-Bus), the
+/// system and session D-Bus (portals that open links in your browser, GVfs
+/// and GIO fetching URLs), container engines that start containers on the
+/// host's network, snapd, and systemd's user manager (`systemd-run --user`
+/// starts programs outside). Hidden inside the namespace unless
+/// `--allow-socket` names them. The display (X11, Wayland) and sound
+/// (PulseAudio, PipeWire) stay. Abstract sockets need no hiding: they
+/// belong to the network namespace.
+const HIDE: &[&str] = &[
+    "/run/systemd/resolve",
+    "/run/nscd",
+    "/run/dbus",
+    "/var/run/dbus",
+    "/run/docker.sock",
+    "/var/run/docker.sock",
+    "/run/docker",
+    "/run/podman",
+    "/run/containerd",
+    "/run/snapd.socket",
+    "/run/snapd-snap.socket",
+];
+
+/// The same in your runtime directory (/run/user/UID). gnupg: dirmngr
+/// fetches keys; a fresh one starts inside the namespace instead.
+const HIDE_RUNTIME: &[&str] = &["bus", "systemd", "podman", "docker.sock", "gnupg", "gvfsd"];
+
+/// What's hidden from the program, and whether it may still use the
+/// session and system D-Bus.
+#[derive(Debug, PartialEq)]
+struct Hidden {
+    paths: Vec<PathBuf>,
+    session_bus: bool,
+    system_bus: bool,
+}
+
+/// Socket paths in a D-Bus address (`unix:path=/run/user/1000/bus,guid=…`,
+/// several separated by `;`).
+fn bus_paths(address: &str) -> Vec<PathBuf> {
+    address
+        .split(';')
+        .filter_map(|a| a.strip_prefix("unix:"))
+        .flat_map(|a| a.split(','))
+        .filter_map(|kv| kv.strip_prefix("path="))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// What to hide, given your runtime directories, the session and system
+/// bus addresses from the environment, and the paths you allowed.
+fn to_hide(
+    runtime_dirs: &[PathBuf],
+    session_bus: Option<&str>,
+    system_bus: Option<&str>,
+    allowed: &[PathBuf],
+) -> Hidden {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let allowed: Vec<PathBuf> = allowed.iter().map(|p| real(p)).collect();
+    let session: Vec<PathBuf> = runtime_dirs
+        .iter()
+        .map(|d| d.join("bus"))
+        .chain(session_bus.map(bus_paths).unwrap_or_default())
+        .map(|p| real(&p))
+        .collect();
+    let system: Vec<PathBuf> = std::iter::once(PathBuf::from("/run/dbus/system_bus_socket"))
+        .chain(system_bus.map(bus_paths).unwrap_or_default())
+        .map(|p| real(&p))
+        .collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let candidates = HIDE
+        .iter()
+        .map(PathBuf::from)
+        .chain(
+            runtime_dirs
+                .iter()
+                .flat_map(|d| HIDE_RUNTIME.iter().map(move |n| d.join(n))),
+        )
+        .chain(session.iter().cloned())
+        .chain(system.iter().cloned());
+    for p in candidates {
+        let p = real(&p);
+        // Allowing a socket keeps the folder it's in, and the reverse.
+        let wanted = allowed
+            .iter()
+            .any(|a| a.starts_with(&p) || p.starts_with(a));
+        if !wanted && !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
+    // A bus stays usable only if every place it's reached through does.
+    let usable = |bus: &[PathBuf]| bus.iter().all(|b| !paths.iter().any(|p| b.starts_with(p)));
+    Hidden {
+        session_bus: usable(&session),
+        system_bus: usable(&system),
+        paths,
+    }
+}
 
 /// Config directories re-created with the user as owner. Inside the user
 /// namespace, root-owned files appear to belong to `nobody`, and some programs
@@ -45,7 +140,10 @@ const REOWN: &[&str] = &["/etc/ssh"];
 
 /// Starts `command` in a new namespace. Returns the running helper (which
 /// becomes the program) and the TUN device carrying all of its traffic.
-pub fn spawn(command: &[OsString]) -> io::Result<(Child, OwnedFd, TempFile)> {
+pub fn spawn(
+    command: &[OsString],
+    allow_socket: &[PathBuf],
+) -> io::Result<(Child, OwnedFd, TempFile)> {
     let (ours, theirs) = UnixStream::pair()?;
     // The helper must inherit its end; Rust opens it close-on-exec.
     clear_cloexec(theirs.as_raw_fd())?;
@@ -61,6 +159,11 @@ pub fn spawn(command: &[OsString]) -> io::Result<(Child, OwnedFd, TempFile)> {
         .arg(theirs.as_raw_fd().to_string())
         .arg("--resolv")
         .arg(&resolv.path)
+        .args(
+            allow_socket
+                .iter()
+                .flat_map(|p| [OsString::from("--allow-socket"), p.into()]),
+        )
         .arg("--")
         .args(command)
         .spawn()?;
@@ -77,11 +180,27 @@ pub fn spawn(command: &[OsString]) -> io::Result<(Child, OwnedFd, TempFile)> {
 
 /// The helper's side: never returns on success, because it becomes the
 /// program.
-pub fn child(fd: RawFd, resolv: &Path, command: &[OsString]) -> io::Error {
+pub fn child(
+    fd: RawFd,
+    resolv: &Path,
+    allow_socket: &[PathBuf],
+    command: &[OsString],
+) -> io::Error {
     let result = (|| -> io::Result<io::Error> {
         // SAFETY: the parent passed us this descriptor for exactly this use.
         let socket = unsafe { UnixStream::from_raw_fd(fd) };
         let (uid, gid) = (nix::unistd::getuid(), nix::unistd::getgid());
+        // Worked out before the mounts change what's there.
+        let mut runtime_dirs = vec![PathBuf::from(format!("/run/user/{uid}"))];
+        if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") {
+            runtime_dirs.push(PathBuf::from(d));
+        }
+        let hidden = to_hide(
+            &runtime_dirs,
+            std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
+            std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok().as_deref(),
+            allow_socket,
+        );
 
         unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWNS)
             .map_err(|e| io::Error::other(format!("unshare: {e}")))?;
@@ -91,7 +210,7 @@ pub fn child(fd: RawFd, resolv: &Path, command: &[OsString]) -> io::Error {
         fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
         fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
 
-        setup_dns(resolv)?;
+        setup_dns(resolv, &hidden.paths)?;
         for dir in REOWN {
             // Best effort: a program that doesn't care still runs if this fails.
             if let Err(e) = reown(Path::new(dir)) {
@@ -107,8 +226,17 @@ pub fn child(fd: RawFd, resolv: &Path, command: &[OsString]) -> io::Error {
         let (program, args) = command
             .split_first()
             .ok_or_else(|| io::Error::other("no command"))?;
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        if !hidden.session_bus {
+            // Programs then don't look for the bus (or start their own).
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
+        }
+        if !hidden.system_bus {
+            cmd.env_remove("DBUS_SYSTEM_BUS_ADDRESS");
+        }
         // `exec` only returns on failure.
-        Ok(Command::new(program).args(args).exec())
+        Ok(cmd.exec())
     })();
     match result {
         Ok(exec_error) => exec_error,
@@ -116,22 +244,42 @@ pub fn child(fd: RawFd, resolv: &Path, command: &[OsString]) -> io::Error {
     }
 }
 
-fn setup_dns(resolv: &Path) -> io::Result<()> {
+fn setup_dns(resolv: &Path, hide: &[PathBuf]) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let none: Option<&str> = None;
     // Keep our mounts to ourselves.
     mount(none, "/", none, MsFlags::MS_REC | MsFlags::MS_PRIVATE, none)
         .map_err(|e| io::Error::other(format!("making mounts private: {e}")))?;
-    for dir in HIDE {
-        if Path::new(dir).is_dir() {
+    for path in hide {
+        // Folders get an empty one over them; a socket gets /dev/null,
+        // which refuses connections. Gone already: inside a folder hidden
+        // before it.
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        let result = if meta.is_dir() {
+            // Yours (gnupg wants its folder private), or the system's.
+            let mode = if meta.permissions().mode() & 0o077 == 0 {
+                "mode=700"
+            } else {
+                "mode=755"
+            };
             mount(
                 Some("tmpfs"),
-                *dir,
+                path,
                 Some("tmpfs"),
                 MsFlags::empty(),
-                Some("mode=755"),
+                Some(mode),
             )
-            .map_err(|e| io::Error::other(format!("hiding {dir}: {e}")))?;
-        }
+        } else {
+            mount(Some("/dev/null"), path, none, MsFlags::MS_BIND, none)
+        };
+        result.map_err(|e| {
+            io::Error::other(format!(
+                "hiding {p}: {e} (to let the program use it, add --allow-socket {p})",
+                p = path.display()
+            ))
+        })?;
     }
     // Point the resolver at us. /etc/resolv.conf is often a symlink into a
     // directory hidden above; then the link's target is recreated there.
@@ -386,6 +534,64 @@ impl Drop for TempFile {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn hides_sockets_that_reach_outside() {
+        let rt = PathBuf::from("/nonexistent-cloak-test/run/user/1000");
+        let h = to_hide(
+            std::slice::from_ref(&rt),
+            Some("unix:path=/nonexistent-cloak-test/tmp/dbus-x,guid=1;unix:abstract=/tmp/y"),
+            None,
+            &[],
+        );
+        for p in [
+            "/run/dbus",
+            "/run/podman",
+            "/run/containerd",
+            "/run/systemd/resolve",
+            "/nonexistent-cloak-test/run/user/1000/bus",
+            "/nonexistent-cloak-test/run/user/1000/systemd",
+            "/nonexistent-cloak-test/run/user/1000/gnupg",
+            "/nonexistent-cloak-test/tmp/dbus-x",
+        ] {
+            let p = Path::new(p).canonicalize().unwrap_or_else(|_| p.into());
+            assert!(h.paths.contains(&p), "{p:?} not in {:?}", h.paths);
+        }
+        // Docker's socket, wherever /var/run leads.
+        let docker = Path::new("/var/run/docker.sock");
+        let docker = docker.canonicalize().unwrap_or_else(|_| docker.into());
+        assert!(h.paths.contains(&docker));
+        // The display and sound stay.
+        for kept in ["wayland-0", "pulse", "pipewire-0"] {
+            assert!(!h.paths.iter().any(|p| p.ends_with(kept)), "{kept}");
+        }
+        assert!(!h.session_bus && !h.system_bus);
+
+        // Allowing the session bus keeps it (and its address).
+        let h = to_hide(std::slice::from_ref(&rt), None, None, &[rt.join("bus")]);
+        assert!(!h.paths.contains(&rt.join("bus")));
+        assert!(h.session_bus && !h.system_bus);
+        // Allowing the system bus's socket keeps its folder.
+        let h = to_hide(
+            &[],
+            None,
+            None,
+            &[PathBuf::from("/run/dbus/system_bus_socket")],
+        );
+        let dbus = Path::new("/run/dbus");
+        let dbus = dbus.canonicalize().unwrap_or_else(|_| dbus.into());
+        assert!(!h.paths.contains(&dbus));
+        assert!(h.system_bus);
+    }
+
+    #[test]
+    fn reads_bus_addresses() {
+        assert_eq!(
+            bus_paths("unix:path=/run/user/1000/bus;unix:abstract=x,guid=2;tcp:host=a"),
+            [PathBuf::from("/run/user/1000/bus")]
+        );
+        assert!(bus_paths("disabled:").is_empty());
+    }
 
     #[test]
     fn temp_files_are_private_and_new() {

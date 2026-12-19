@@ -14,19 +14,7 @@ pub fn private_dir(dir: &Path) -> Result<(), String> {
     let me = unsafe { libc::geteuid() };
     let shown = dir.display();
     // Parents first: a folder others can write to lets them swap ours out.
-    for parent in dir.ancestors().skip(1) {
-        let Ok(m) = std::fs::metadata(parent) else {
-            continue;
-        };
-        let mode = m.mode();
-        let trusted = m.uid() == 0 || m.uid() == me || outside_namespace(m.uid());
-        if !trusted || (mode & 0o022 != 0 && mode & 0o1000 == 0) {
-            return Err(format!(
-                "{shown}: {} can be changed by other users; choose another block.cache_dir",
-                parent.display()
-            ));
-        }
-    }
+    parents_trusted(dir).map_err(|e| format!("{e}; choose another block.cache_dir"))?;
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::DirBuilder::new()
@@ -46,6 +34,219 @@ pub fn private_dir(dir: &Path) -> Result<(), String> {
     }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("{shown}: {e}"))
+}
+
+/// A new, empty file at `path` (whatever was there is removed first, so no
+/// one keeps an old one open) that only its owner can read, or its owner
+/// and `group` (mode 0640): logs and state that name the sites you visit.
+#[cfg(unix)]
+pub fn private_file(path: &Path, group: Option<&str>) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let shown = path.display();
+    let gid = group.map(group_id).transpose()?;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("{shown}: {e}"));
+        }
+        _ => {}
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("{shown}: {e}"))?;
+    if let Some(gid) = gid {
+        std::os::unix::fs::fchown(&file, None, Some(gid)).map_err(|e| format!("{shown}: {e}"))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o640))
+            .map_err(|e| format!("{shown}: {e}"))?;
+    }
+    Ok(file)
+}
+
+/// Writes `bytes` to `path` through [`private_file`] and a rename, so the
+/// file is never readable by others, even for a moment.
+#[cfg(unix)]
+pub fn write_private(path: &Path, bytes: &[u8], group: Option<&str>) -> Result<(), String> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    let result = private_file(&tmp, group).and_then(|mut f| {
+        f.write_all(bytes)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .map_err(|e| format!("{}: {e}", path.display()))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The id of the group named `name`.
+#[cfg(unix)]
+pub fn group_id(name: &str) -> Result<u32, String> {
+    find_group(name)?.ok_or_else(|| format!("control_group: no group named `{name}`"))
+}
+
+/// Calls a `get*_r` lookup with a buffer that grows while it's too small.
+/// The daemon's threads look users and groups up at the same time: the
+/// `_r` forms keep each call's result in its own buffer.
+#[cfg(unix)]
+fn with_buffer(
+    what: &str,
+    mut call: impl FnMut(&mut [libc::c_char]) -> libc::c_int,
+) -> Result<(), String> {
+    let mut buf = vec![0 as libc::c_char; 1024];
+    loop {
+        match call(&mut buf) {
+            0 => return Ok(()),
+            libc::ERANGE if buf.len() < 1 << 20 => buf.resize(buf.len() * 2, 0),
+            e => {
+                return Err(format!(
+                    "looking up {what}: {}",
+                    std::io::Error::from_raw_os_error(e)
+                ));
+            }
+        }
+    }
+}
+
+/// The id of the user named `name`, if there is one (getpwnam_r).
+#[cfg(unix)]
+pub fn find_user(name: &str) -> Result<Option<u32>, String> {
+    let c = std::ffi::CString::new(name).map_err(|_| format!("bad user name `{name}`"))?;
+    let mut uid = None;
+    with_buffer(&format!("the user `{name}`"), |buf| {
+        // SAFETY: a zeroed passwd, a buffer of buf.len() bytes and a
+        // result pointer, all ours; the result is read before they go.
+        let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        let r =
+            unsafe { libc::getpwnam_r(c.as_ptr(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
+        uid = (r == 0 && !out.is_null()).then_some(pw.pw_uid);
+        r
+    })?;
+    Ok(uid)
+}
+
+/// The id of the group named `name`, if there is one (getgrnam_r).
+#[cfg(unix)]
+pub fn find_group(name: &str) -> Result<Option<u32>, String> {
+    let c = std::ffi::CString::new(name).map_err(|_| format!("bad group name `{name}`"))?;
+    let mut gid = None;
+    with_buffer(&format!("the group `{name}`"), |buf| {
+        // SAFETY: as in find_user, with a group.
+        let mut gr: libc::group = unsafe { std::mem::zeroed() };
+        let mut out: *mut libc::group = std::ptr::null_mut();
+        let r =
+            unsafe { libc::getgrnam_r(c.as_ptr(), &mut gr, buf.as_mut_ptr(), buf.len(), &mut out) };
+        gid = (r == 0 && !out.is_null()).then_some(gr.gr_gid);
+        r
+    })?;
+    Ok(gid)
+}
+
+/// The name of the user with id `uid`, if there is one (getpwuid_r).
+#[cfg(unix)]
+pub fn user_name_of(uid: u32) -> Option<String> {
+    let mut name = None;
+    with_buffer("a user", |buf| {
+        // SAFETY: as in find_user; the name is copied out before the
+        // buffer goes.
+        let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        let r = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
+        if r == 0 && !out.is_null() {
+            name = Some(
+                unsafe { std::ffi::CStr::from_ptr(pw.pw_name) }
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        r
+    })
+    .ok()?;
+    name
+}
+
+/// Whether only root can change `path`'s parents: each owned by root (or
+/// this user) and not writable by others, unless sticky.
+#[cfg(unix)]
+fn parents_trusted(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let me = unsafe { libc::geteuid() };
+    for parent in path.ancestors().skip(1) {
+        let Ok(m) = std::fs::metadata(parent) else {
+            continue;
+        };
+        let mode = m.mode();
+        let trusted = m.uid() == 0 || m.uid() == me || outside_namespace(m.uid());
+        if !trusted || (mode & 0o022 != 0 && mode & 0o1000 == 0) {
+            return Err(format!(
+                "{}: {} can be changed by other users",
+                path.display(),
+                parent.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Copies the program `from` into `dir`, a folder only root can change
+/// (made if missing, mode 0755), and returns the copy (mode 0755). The
+/// root service runs the copy: run from where its user can write
+/// (~/.cargo/bin), that user could swap in their own program.
+#[cfg(unix)]
+pub fn install_program(from: &Path, dir: &Path) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let shown = dir.display();
+    parents_trusted(dir)?;
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(dir)
+                .map_err(|e| format!("{shown}: {e}"))?;
+        }
+        Err(e) => return Err(format!("{shown}: {e}")),
+        Ok(m) if !m.is_dir() => return Err(format!("{shown}: not a folder")),
+        Ok(m) if m.uid() != unsafe { libc::geteuid() } && !outside_namespace(m.uid()) => {
+            return Err(format!(
+                "{shown} belongs to another user: remove it, and cloak makes it again"
+            ));
+        }
+        Ok(_) => {}
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("{shown}: {e}"))?;
+    let name = from.file_name().ok_or("no file name")?;
+    let to = dir.join(name);
+    if from.canonicalize().ok() == to.canonicalize().ok() {
+        // Already the installed copy.
+        return Ok(to);
+    }
+    let bytes = std::fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    let tmp = dir.join(format!(".{}.new", name.to_string_lossy()));
+    let _ = std::fs::remove_file(&tmp);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(&bytes)?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, &to));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("copying {} to {shown}: {e}", from.display()));
+    }
+    Ok(to)
 }
 
 /// Whether `uid` is the owner shown for files owned outside the user
@@ -69,7 +270,7 @@ fn outside_namespace(uid: u32) -> bool {
 }
 
 #[cfg(windows)]
-pub use windows::{READABLE, program_files, secure_program_data, secure_tree};
+pub use windows::{READABLE, privileged, program_files, secure_program_data, secure_tree};
 
 #[cfg(windows)]
 mod windows {
@@ -176,14 +377,21 @@ mod windows {
                 std::io::Error::from_raw_os_error(err as i32)
             ));
         }
-        // SAFETY: `owner` is a valid SID inside `sd`.
-        let ok = unsafe {
-            IsWellKnownSid(owner, WinLocalSystemSid) != 0
-                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
-        } || an_administrator(owner);
+        let ok = privileged(owner);
         // SAFETY: allocated by GetNamedSecurityInfoW.
         unsafe { LocalFree(sd) };
         Ok(ok)
+    }
+
+    /// Whether `sid` (a valid SID) is SYSTEM, Administrators or an
+    /// administrator's account.
+    pub fn privileged(sid: PSID) -> bool {
+        // SAFETY: the caller passes a valid SID.
+        let known = unsafe {
+            IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+        };
+        known || an_administrator(sid)
     }
 
     /// Whether `sid` is a member of the local Administrators group: what an
@@ -391,6 +599,39 @@ mod windows {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// The thread-safe lookups, from many threads at once.
+    #[cfg(unix)]
+    #[test]
+    fn users_and_groups_looked_up() {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..200 {
+                        assert_eq!(find_user("root").unwrap(), Some(0));
+                        assert_eq!(user_name_of(0).as_deref(), Some("root"));
+                        assert_eq!(find_user("no-such-user-cloak").unwrap(), None);
+                        assert_eq!(find_group("no-such-group-cloak").unwrap(), None);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let root_group = if cfg!(target_os = "macos") {
+            "wheel"
+        } else {
+            "root"
+        };
+        assert_eq!(group_id(root_group).unwrap(), 0);
+        assert!(
+            group_id("no-such-group-cloak")
+                .unwrap_err()
+                .contains("no group")
+        );
+        assert!(find_user("a\0b").is_err());
+    }
     use std::os::unix::fs::PermissionsExt;
 
     fn temp(name: &str) -> std::path::PathBuf {
@@ -425,6 +666,49 @@ mod tests {
         let err = private_dir(&d.join("cache")).unwrap_err();
         assert!(err.contains("other users"), "{err}");
         assert!(!d.join("cache").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn copies_the_program_where_only_its_owner_can_change_it() {
+        let d = temp("program");
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("cloak");
+        std::fs::write(&exe, b"program").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let dir = d.join("libexec/cloak");
+        let copy = install_program(&exe, &dir).unwrap();
+        assert_eq!(copy, dir.join("cloak"));
+        assert_eq!(std::fs::read(&copy).unwrap(), b"program");
+        assert_eq!(mode(&copy), 0o755);
+        assert_eq!(mode(&dir), 0o755);
+        // Again (an upgrade): replaced.
+        std::fs::write(&exe, b"newer").unwrap();
+        install_program(&exe, &dir).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"newer");
+        // The copy itself is already installed.
+        assert_eq!(install_program(&copy, &dir).unwrap(), copy);
+        // Refused below a folder others can change.
+        std::fs::set_permissions(d.join("libexec"), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        let err = install_program(&exe, &dir).unwrap_err();
+        assert!(err.contains("other users"), "{err}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn private_files_are_new_and_unreadable_by_others() {
+        let d = temp("private-file");
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("log");
+        std::fs::write(&f, b"old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(private_file(&f, None).unwrap());
+        assert_eq!(mode(&f), 0o600);
+        assert_eq!(std::fs::read(&f).unwrap(), b"");
+        write_private(&d.join("state.json"), b"{}", None).unwrap();
+        assert_eq!(mode(&d.join("state.json")), 0o600);
+        assert!(private_file(&f, Some("no-such-group-here")).is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

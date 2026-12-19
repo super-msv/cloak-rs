@@ -151,6 +151,16 @@ pub fn owner(local: SocketAddrV4, remote: SocketAddrV4, _with_process: bool) -> 
         uid: uid_of(pid).unwrap_or(super::NO_UID),
         pid: Some(pid as u32),
         exe: exe_of(pid),
-        unit: None,
+        ..Default::default()
     })
+}
+
+/// Every process this user may look at: pid and executable (no units on
+/// macOS).
+pub fn processes() -> Vec<(u32, String, Option<String>)> {
+    all_pids()
+        .into_iter()
+        .filter(|&p| p > 0)
+        .filter_map(|p| Some((p as u32, exe_of(p)?, None)))
+        .collect()
 }

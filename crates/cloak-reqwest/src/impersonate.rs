@@ -17,12 +17,33 @@ use std::str::FromStr;
 ///   to 149 sends. Chrome 158 adds ML-DSA and GREASE signature algorithms and
 ///   the trust_anchors extension, which this BoringSSL can't send yet.
 /// - `Firefox` is Firefox 161 on Windows: its handshake byte for byte (bar
-///   random values), JA4 `t13d1517h2_8daaf6152771_3cbfd9057e0d`.
+///   random values), JA4 `t13d1517h2_8daaf6152771_3cbfd9057e0d`, and its
+///   User-Agent. wreq-util's newest profile, "Firefox 151", sends Firefox
+///   135's handshake (the cipher suites and groups are corrected here), so
+///   its 151 User-Agent would be the one that doesn't match.
 /// - `None` is reqwest with rustls.
+///
+/// Each claims Windows, the most common desktop, whatever the system:
+/// cloak's users look alike, and don't give their system away. What goes
+/// into the tunnel has Windows' IP TTL to match (see `tunnel.rs`).
+///
+/// # Examples
+///
+/// ```
+/// use cloak_reqwest::Impersonate;
+///
+/// // What a command line option or setting says. "chrome" and "firefox"
+/// // are errors in builds without the `impersonate` feature.
+/// let browser: Impersonate = "none".parse().unwrap();
+/// assert_eq!(browser, Impersonate::None);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Impersonate {
+    /// Chrome 149 on Windows.
     Chrome,
+    /// Firefox 161 on Windows.
     Firefox,
+    /// No impersonation: reqwest with rustls.
     None,
 }
 
@@ -39,6 +60,16 @@ impl Impersonate {
         } else {
             Impersonate::None
         }
+    }
+
+    /// The browser's TLS, HTTP/2 and header settings, for a `wreq` client
+    /// built by hand (with its own proxy, say); `None` for
+    /// [`Impersonate::None`]. [`Connector::browser_client`](crate::Connector::browser_client)
+    /// is the simple way.
+    #[cfg(feature = "impersonate")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "impersonate")))]
+    pub fn emulation(self) -> Option<wreq::Emulation> {
+        browser::emulation(self)
     }
 
     /// `CLOAK_IMPERSONATE` if it is set, otherwise
@@ -120,6 +151,12 @@ mod browser {
     /// Firefox 161's groups: no finite-field ones any more.
     const FIREFOX_GROUPS: &str = "X25519MLKEM768:X25519:P-256:P-384:P-521";
 
+    /// The Firefox version whose handshake [`FIREFOX_CIPHERS`] and
+    /// [`FIREFOX_GROUPS`] reproduce, and so the one the User-Agent names.
+    pub(crate) const FIREFOX_VERSION: &str = "161.0";
+    /// The one in wreq-util's profile's User-Agent.
+    const FIREFOX_PROFILE_VERSION: &str = "151.0";
+
     /// The browser's TLS, HTTP/2 and header settings: wreq-util's newest
     /// profile, corrected where it differs from what the browser sends today
     /// (compared against Chrome 158 and Firefox 161). `None` for
@@ -152,7 +189,7 @@ mod browser {
             }
             // The version the handshake now matches.
             let ua = e.headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-            if let Some(ua) = ua.map(|ua| ua.replace("151.0", "161.0"))
+            if let Some(ua) = ua.map(|ua| ua.replace(FIREFOX_PROFILE_VERSION, FIREFOX_VERSION))
                 && let Ok(ua) = HeaderValue::from_str(&ua)
             {
                 e.headers.insert(USER_AGENT, ua);
@@ -190,6 +227,7 @@ mod browser {
             &self.connector
         }
 
+        /// The underlying wreq client (the same one `Deref` gives).
         pub fn wreq(&self) -> &wreq::Client {
             &self.http
         }

@@ -1,25 +1,54 @@
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
-use super::{BoxFuture, Provider, country_matches};
+use super::{BoxFuture, Fetch, Provider, country_matches};
 use crate::{Endpoint, Error, Key, Result, WireGuard};
 
 /// Endpoints from standard WireGuard (`wg-quick`) config files, which most VPN
 /// providers can generate.
+///
+/// # Examples
+///
+/// ```no_run
+/// # fn run() -> cloak_reqwest::Result<()> {
+/// use cloak_reqwest::provider::WgQuick;
+///
+/// // Cloudflare WARP, from `wgcf generate`.
+/// let warp = WgQuick::new().file("warp", "wgcf-profile.conf")?;
+/// // A folder of another VPN's configs, all in one country.
+/// let torguard = WgQuick::new().dir("torguard", "/home/me/vpn/torguard")?.country("US");
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct WgQuick {
     endpoints: Vec<Endpoint>,
     countries: Vec<String>,
+    /// Endpoints whose `Endpoint` is a name: their index and the name
+    /// (`host:port`), looked up when the endpoints are asked for, the way
+    /// cloak's other lookups before a tunnel are made (DNS over HTTPS by
+    /// default).
+    names: Vec<(usize, String)>,
 }
 
 impl WgQuick {
+    /// An empty set of configs.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Adds one config. `name` labels the endpoint in logs and in strategies.
     pub fn config(mut self, provider: &str, name: &str, text: &str) -> Result<Self> {
-        self.endpoints.push(parse(provider, name, text)?);
+        let named = std::cell::RefCell::new(None);
+        let endpoint = parse_with(provider, name, text, |value| {
+            let (_, port) = value.rsplit_once(':')?;
+            let port: u16 = port.parse().ok()?;
+            *named.borrow_mut() = Some(value.to_string());
+            Some(SocketAddr::new(crate::doh::UNRESOLVED, port))
+        })?;
+        if let Some(value) = named.into_inner() {
+            self.names.push((self.endpoints.len(), value));
+        }
+        self.endpoints.push(endpoint);
         Ok(self)
     }
 
@@ -60,18 +89,51 @@ impl WgQuick {
 }
 
 impl Provider for WgQuick {
-    fn endpoints<'a>(&'a self, _: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
-        let endpoints = self
-            .endpoints
-            .iter()
-            .filter(|e| country_matches(&self.countries, e.country.as_deref()))
-            .cloned()
-            .collect();
-        Box::pin(async move { Ok(endpoints) })
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+        Box::pin(async move {
+            let mut endpoints = self.endpoints.clone();
+            let wanted: Vec<usize> = (0..endpoints.len())
+                .filter(|&i| country_matches(&self.countries, endpoints[i].country.as_deref()))
+                .collect();
+            let names: Vec<&(usize, String)> = self
+                .names
+                .iter()
+                .filter(|(i, _)| wanted.contains(i))
+                .collect();
+            if !names.is_empty() {
+                let hosts = names
+                    .iter()
+                    .filter_map(|(_, v)| v.rsplit_once(':').map(|(h, _)| h.to_string()));
+                let found = fetch.resolve_hosts(hosts).await;
+                for (i, value) in names {
+                    let host = value.rsplit_once(':').map_or(value.as_str(), |(h, _)| h);
+                    let Some(ip) = found.get(host) else {
+                        return Err(Error::Config(format!(
+                            "{}: {}",
+                            endpoints[*i].name,
+                            unresolved(value)
+                        )));
+                    };
+                    endpoints[*i].wireguard.server.set_ip(*ip);
+                }
+            }
+            Ok(wanted.into_iter().map(|i| endpoints[i].clone()).collect())
+        })
     }
 }
 
+#[cfg(test)]
 fn parse(provider: &str, name: &str, text: &str) -> Result<Endpoint> {
+    parse_with(provider, name, text, |_| None)
+}
+
+/// [`parse`], looking `Endpoint` names up with `lookup`.
+fn parse_with(
+    provider: &str,
+    name: &str,
+    text: &str,
+    lookup: impl Fn(&str) -> Option<SocketAddr>,
+) -> Result<Endpoint> {
     let bad = |msg: &str| Error::Config(format!("{name}: {msg}"));
     let mut section = "";
     let mut private_key = None;
@@ -120,13 +182,10 @@ fn parse(provider: &str, name: &str, text: &str) -> Result<Endpoint> {
             ("[peer]", "publickey") => peer_public_key = Some(value.parse()?),
             ("[peer]", "presharedkey") => preshared_key = Some(value.parse::<Key>()?),
             ("[peer]", "endpoint") => {
-                server = Some(
-                    value
-                        .to_socket_addrs()
-                        .ok()
-                        .and_then(|mut a| a.next())
-                        .ok_or_else(|| bad("Endpoint does not resolve"))?,
-                )
+                server = Some(match value.parse::<SocketAddr>() {
+                    Ok(addr) => addr,
+                    Err(_) => lookup(value).ok_or_else(|| bad(&unresolved(value)))?,
+                })
             }
             ("[peer]", "persistentkeepalive") => keepalive = value.parse().ok(),
             _ => {}
@@ -155,8 +214,25 @@ fn parse(provider: &str, name: &str, text: &str) -> Result<Endpoint> {
             mtu,
             keepalive,
             obfuscation: Default::default(),
+            quantum: Default::default(),
         },
     })
+}
+
+/// Why an `Endpoint` given as a name can't be used, and what to do. With
+/// no tunnel up yet the name is looked up around the VPN (over DNS over
+/// HTTPS unless asked otherwise), so the surest fix is an address in the
+/// file.
+fn unresolved(value: &str) -> String {
+    format!(
+        "Endpoint `{value}` is a name and it couldn't be looked up (no network, \
+         the DNS-over-HTTPS resolvers blocked: --bootstrap-dns names others, or \
+         a kill switch holding). Write the \
+         server's IP address in Endpoint, or set the configs up again with \
+         `cloak setup` while online: it stores the address. To use the \
+         internet without the VPN meanwhile, lift the kill switch: `cloak help \
+         kill-switch` says how"
+    )
 }
 
 #[cfg(test)]
@@ -186,6 +262,33 @@ PersistentKeepalive = 25
         assert_eq!(e.wireguard.dns, vec!["10.2.0.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(e.wireguard.keepalive, Some(25));
         assert_eq!(e.wireguard.mtu, 1420);
+    }
+
+    #[test]
+    fn unresolvable_name_says_what_to_do() {
+        let conf = CONF.replace("192.0.2.10:51820", "vpn.example:51820");
+        let found = parse_with("x", "y", &conf, |v| {
+            (v == "vpn.example:51820").then(|| "192.0.2.7:51820".parse().unwrap())
+        });
+        assert_eq!(
+            found.unwrap().wireguard.server,
+            "192.0.2.7:51820".parse().unwrap()
+        );
+        let e = parse_with("x", "y", &conf, |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("vpn.example:51820"), "{e}");
+        assert!(e.contains("IP address") && e.contains("cloak setup"), "{e}");
+        assert!(e.contains("cloak help kill-switch"), "{e}");
+        // IPv6 literals need no lookup.
+        let v6 = CONF.replace("192.0.2.10:51820", "[2001:db8::1]:51820");
+        assert_eq!(
+            parse_with("x", "y", &v6, |_| None)
+                .unwrap()
+                .wireguard
+                .server,
+            "[2001:db8::1]:51820".parse().unwrap()
+        );
     }
 
     #[test]

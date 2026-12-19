@@ -1,0 +1,56 @@
+#![doc = include_str!("../README.md")]
+#![warn(missing_docs)]
+
+pub mod acp;
+pub mod agent;
+pub mod agents;
+pub mod agents_def;
+pub mod approvals;
+pub mod bg;
+pub mod browser;
+pub mod checkpoint;
+pub mod cli;
+pub mod cli_backend;
+/// The claude-cli provider, where it was before [`cli_backend`].
+pub use cli_backend::claude as claude_cli;
+pub mod config;
+pub mod context;
+pub mod export;
+pub mod external;
+pub mod flags;
+pub mod goal;
+pub mod headless;
+pub mod hooks;
+pub mod images;
+pub mod instructions;
+pub mod leftovers;
+pub mod limits;
+pub mod looping;
+pub mod mcp_cli;
+pub mod memory;
+pub mod model;
+pub mod net;
+pub mod permissions;
+pub mod pins;
+pub mod placeholders;
+pub mod plugins;
+pub mod privacy;
+pub mod prompt;
+pub mod proxy;
+pub mod quit;
+pub mod sandbox;
+pub mod schedule;
+pub mod schema;
+pub mod sealed;
+pub mod secrets;
+pub mod sent;
+pub mod session;
+pub mod setup;
+pub mod skills;
+pub mod slash;
+pub mod specs;
+pub mod styles;
+pub mod subagent;
+pub mod tools;
+pub mod ui;
+pub mod worktree;

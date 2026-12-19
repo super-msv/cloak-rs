@@ -4,12 +4,15 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use cloak_policy::AppConfig;
 use cloak_policy::rules::{BLOCK, DIRECT, RuleConfig};
 use serde::Deserialize;
 /// The profile used when the file defines none: every provider with
 /// credentials, default options.
 pub const DEFAULT_PROFILE: &str = "vpn";
 
+/// The system VPN's settings: `vpn.toml`, as `cloak-vpn config-example`
+/// shows it. Every key has a default, so an empty file is a valid one.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -35,13 +38,21 @@ pub struct Config {
     #[serde(default)]
     pub udp: Udp,
 
+    /// With udp = "direct", let STUN and TURN out directly too. They're how
+    /// browsers (WebRTC) find your address, so websites then see your real
+    /// one. Off: they stay blocked, and calls fall back to TURN over TCP.
+    #[serde(default)]
+    pub direct_stun: bool,
+
     /// A group whose members may use `cloak-vpn` without root (monitor,
     /// pause, set, …). By default only root may.
     pub control_group: Option<String>,
 
+    /// `[block]`: DNS blocking.
     #[serde(default)]
     pub block: Block,
 
+    /// `[dns]`: how the system's DNS is pointed at cloak.
     #[serde(default)]
     pub dns: Dns,
 
@@ -49,6 +60,7 @@ pub struct Config {
     #[serde(default = "default_env_dir")]
     pub env_dir: PathBuf,
 
+    /// `[network]`: the TUN device, routes and marks.
     #[serde(default)]
     pub network: Network,
 
@@ -61,20 +73,27 @@ pub struct Config {
     /// Rules, tried in order; the first match decides.
     #[serde(default, rename = "rule")]
     pub rules: Vec<RuleConfig>,
+
+    /// Apps and where they go (`[[app]]`), tried before the rules: the
+    /// same as `cloak-vpn app NAME --profile P|--direct|--block`.
+    #[serde(default, rename = "app")]
+    pub apps: Vec<AppConfig>,
 }
 
 impl Config {
     /// Profiles that something routes to (the default or a rule), the only
     /// ones worth connecting.
     pub fn used_profiles(&self) -> Vec<String> {
-        self.used_profiles_with(&[])
+        self.used_profiles_with(&[], &[])
     }
 
-    /// The same, with rules added at runtime.
-    pub fn used_profiles_with(&self, extra: &[RuleConfig]) -> Vec<String> {
+    /// The same, with rules and apps added at runtime.
+    pub fn used_profiles_with(&self, extra: &[RuleConfig], apps: &[AppConfig]) -> Vec<String> {
         let mut used: Vec<String> = std::iter::once(&self.default)
             .chain(self.rules.iter().map(|r| &r.route))
             .chain(extra.iter().map(|r| &r.route))
+            .chain(self.apps.iter().map(|a| &a.route))
+            .chain(apps.iter().map(|a| &a.route))
             .filter(|r| *r != DIRECT && *r != BLOCK)
             .cloned()
             .collect();
@@ -96,11 +115,14 @@ pub enum Routes {
     Cloak,
 }
 
+/// What happens to UDP other than DNS.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Udp {
+    /// Dropped (the default).
     #[default]
     Block,
+    /// Let out directly, from your own address, around the VPN (Linux only).
     Direct,
 }
 
@@ -123,8 +145,14 @@ pub struct Block {
     /// How often lists are downloaded again (through the VPN).
     #[serde(default = "default_refresh")]
     pub refresh_hours: u64,
+    /// Where downloaded lists are kept.
     #[serde(default = "default_cache_dir")]
     pub cache_dir: PathBuf,
+    /// Download lists directly, from your own address, when no VPN profile
+    /// is connected to fetch them through (a `default = "direct"` setup).
+    /// Off: they wait for one, and the cached copies are used meanwhile.
+    #[serde(default)]
+    pub download_direct: bool,
 }
 
 impl Default for Block {
@@ -133,6 +161,7 @@ impl Default for Block {
     }
 }
 
+/// `[dns]` settings.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dns {
@@ -145,6 +174,13 @@ pub struct Dns {
     /// system's own servers from /etc/resolv.conf, else 9.9.9.9 and 1.1.1.1.
     #[serde(default)]
     pub direct_servers: Vec<String>,
+    /// How cloak's own lookups before a tunnel is up (providers' API hosts,
+    /// servers' names) are made: DNS-over-HTTPS resolvers (`quad9`,
+    /// `mullvad`, `cloudflare`, or `https://HOST/PATH@ADDRESS`), or
+    /// `["system"]` for plain DNS to `direct_servers`. Default: quad9,
+    /// mullvad, cloudflare, over HTTPS at built-in addresses.
+    #[serde(default)]
+    pub bootstrap: Vec<String>,
 }
 
 impl Default for Dns {
@@ -152,19 +188,34 @@ impl Default for Dns {
         Dns {
             mode: DnsMode::Auto,
             direct_servers: Vec::new(),
+            bootstrap: Vec::new(),
         }
     }
 }
 
+impl Dns {
+    /// How cloak's own lookups before a tunnel is up are made.
+    pub fn bootstrap(&self) -> Result<cloak_reqwest::doh::BootstrapDns, String> {
+        cloak_reqwest::doh::BootstrapDns::parse_list(&self.bootstrap)
+            .map_err(|e| format!("dns.bootstrap: {e}"))
+    }
+}
+
+/// How the system is pointed at cloak's DNS.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum DnsMode {
+    /// On Linux, systemd-resolved if it's running, else `/etc/resolv.conf`;
+    /// on macOS and Windows, the system's network settings.
     #[default]
     #[serde(rename = "auto")]
     Auto,
+    /// Through systemd-resolved (Linux).
     #[serde(rename = "resolved")]
     Resolved,
+    /// By rewriting `/etc/resolv.conf` (Linux; restored by `down`).
     #[serde(rename = "resolv.conf")]
     ResolvConf,
+    /// Leave the system's DNS alone.
     #[serde(rename = "none")]
     None,
 }
@@ -173,11 +224,13 @@ pub enum DnsMode {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
+    /// The TUN device's name (`cloak0` on Linux, `utun` on macOS, `cloak` on Windows).
     #[serde(default = "default_interface")]
     pub interface: String,
     /// The TUN device's /24 subnet: cloak answers on .1, the system uses .2.
     #[serde(default = "default_subnet")]
     pub subnet: Ipv4Addr,
+    /// The TUN device's MTU (default 1500).
     #[serde(default = "default_mtu")]
     pub mtu: usize,
     /// "all" (default), or "cloak": only names resolved through cloak.
@@ -247,6 +300,7 @@ impl Config {
         Config::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Parses and checks a config file's text.
     pub fn parse(text: &str) -> Result<Config, String> {
         let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
         config.validate()?;
@@ -262,7 +316,9 @@ impl Config {
         }
     }
 
+    /// Checks that names, rules and options make sense together.
     pub fn validate(&self) -> Result<(), String> {
+        self.dns.bootstrap()?;
         let names = self.profile_names();
         for name in self.profiles.keys() {
             if name == DIRECT || name == BLOCK {
@@ -286,6 +342,10 @@ impl Config {
                 None => format!("rule {}", i + 1),
             };
             check(&rule.route, &what)?;
+        }
+        for app in &self.apps {
+            app.validate()?;
+            check(&app.route, &format!("app `{}`", app.name))?;
         }
         if self.network.routes == Routes::Cloak && self.kill_switch {
             return Err(
@@ -374,6 +434,7 @@ fn default_state_dir() -> PathBuf {
     #[cfg(windows)]
     return program_data().join("state");
 }
+/// Where the running daemon keeps its socket, state and log.
 pub fn default_runtime_dir() -> PathBuf {
     #[cfg(target_os = "linux")]
     return "/run/cloak-vpn".into();
@@ -411,6 +472,7 @@ mod tests {
             [dns]
             mode = "resolv.conf"
             direct_servers = ["192.168.1.1", "9.9.9.9:5353"]
+            bootstrap = ["mullvad", "https://doh.example/dns-query@192.0.2.53"]
             [profiles.swiss]
             country = ["ch"]
             sticky = 600
@@ -435,6 +497,71 @@ mod tests {
             parse_servers(&c.dns.direct_servers).unwrap()[1].port(),
             5353
         );
+        let cloak_reqwest::doh::BootstrapDns::Encrypted(doh) = c.dns.bootstrap().unwrap() else {
+            panic!("encrypted")
+        };
+        assert_eq!(doh[1].host(), "doh.example");
+        // Plain DNS only when asked; a bad entry is an error, not a fallback.
+        let plain = Config::parse("[dns]\nbootstrap = [\"system\"]\n").unwrap();
+        assert!(!plain.dns.bootstrap().unwrap().is_encrypted());
+        assert!(
+            Config::parse("")
+                .unwrap()
+                .dns
+                .bootstrap()
+                .unwrap()
+                .is_encrypted()
+        );
+        let e = Config::parse("[dns]\nbootstrap = [\"https://x\"]\n").unwrap_err();
+        assert!(e.contains("dns.bootstrap"), "{e}");
+    }
+
+    #[test]
+    fn apps_round_trip_and_are_checked() {
+        let text = r#"
+            default = "ch"
+            [profiles.ch]
+            country = ["ch"]
+            [[app]]
+            name = "firefox"
+            path = "/usr/lib/firefox/firefox"
+            sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+            route = "ch"
+            [[app]]
+            name = "steam"
+            id = "flatpak:com.valvesoftware.Steam"
+            route = "direct"
+            [[app]]
+            name = "spotify"
+            id = "snap:spotify"
+            route = "block"
+            [[app]]
+            name = "Firefox"
+            id = "bundle:org.mozilla.firefox"
+            route = "ch"
+            "#;
+        let c = Config::parse(text).unwrap();
+        assert_eq!(c.apps.len(), 4);
+        assert_eq!(
+            c.apps[1].id.as_deref(),
+            Some("flatpak:com.valvesoftware.Steam")
+        );
+        assert_eq!(c.used_profiles(), ["ch"]);
+        // Written back out (as `cloak-vpn app list --toml` does) and read
+        // again: the same.
+        #[derive(serde::Serialize)]
+        struct Out<'a> {
+            app: &'a [AppConfig],
+        }
+        let again = toml::to_string(&Out { app: &c.apps }).unwrap();
+        let c2 = Config::parse(&format!("default = \"ch\"\n[profiles.ch]\n{again}")).unwrap();
+        assert_eq!(c2.apps, c.apps);
+
+        let e =
+            Config::parse("[[app]]\nname = \"x\"\npath = \"/x\"\nroute = \"nowhere\"").unwrap_err();
+        assert!(e.contains("app `x`") && e.contains("not a profile"), "{e}");
+        let e = Config::parse("[[app]]\nname = \"x\"\nroute = \"block\"").unwrap_err();
+        assert!(e.contains("give its path"), "{e}");
     }
 
     #[test]

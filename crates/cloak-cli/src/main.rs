@@ -3,8 +3,12 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+mod commands;
 mod doctor;
 mod vault;
+mod wipe;
+
+use commands::{SEND, VPN, WEB};
 
 const HELP: &str = "\
 cloak: every connection through a different VPN tunnel
@@ -13,12 +17,22 @@ Usage: cloak <COMMAND> [ARGS]...
 
 Start here
   setup                Save your VPN provider's credentials, step by step
-  vault                Your encrypted settings: where the key is, edit a file
+  vault                Your encrypted settings: where the key is, edit a file,
+                       lock them with a passphrase (and a duress one)
+  wipe --now           Destroy your encrypted settings at once
   doctor               Check for leaks: your address, DNS, IPv6, the system
                        VPN and your settings (--compare-direct, --json)
+  doctor --leaks       A self-contained leak test: every path's exit, DNS,
+                       IPv6, WebRTC, the kill switch with the tunnel gone
 
 Requests
   curl URL...          Fetch URLs, curl-style (`cloak curl --help`)
+  fetch URL...         Read web pages as clean Markdown (--json, --raw)
+  search QUERY         Search several engines at once, each over its own exit
+
+Coding
+  code [PROMPT]        A coding agent in this folder: cloud models through the
+                       VPN or Tor, local ones directly, commands sandboxed
 
 One program
   run -- PROGRAM...    Run a program with all its traffic through the VPN (Linux)
@@ -41,7 +55,18 @@ End to end encrypted, with a short code or a contact
   group new NAME ...   A group of contacts; then `msg @NAME`, `chat @NAME`,
                        `send FILE --to @NAME`
   devices link [CODE]  Use the same identity on another device too
+  backup FILE          Your identity and contacts in one file, with a
+                       passphrase; `cloak restore FILE` puts them back
   relay                Run your own relay for these
+
+Agents (MCP clients, coding agents)
+  mcp                  An MCP server with cloak's agent tools (web, seal,
+                       memory; --tools adds send, open, secrets)
+  agent log            What agents did: every request, message, opened file
+  agent profile        What each agent may reach, how much, by which route
+  agent secret add NAME --host HOST
+                       A credential agents may use without seeing it
+  agent memory         An agent's encrypted memory
 
 The whole system (root or Administrator to start)
   up / down            Start or stop the system-wide VPN
@@ -54,36 +79,43 @@ The whole system (root or Administrator to start)
                        Ad, tracker and malware blocking
   allow / deny HOST    Your own allow and deny lists
   explain HOST         Where a connection would go, and why
+  app NAME --profile P|--direct|--block
+                       Route one app (`app list`, `app running`)
   reset, unlist, reload, blocklists, check, config-example
+  help kill-switch     Internet blocked? The kill switch, and how to lift
+                       it, all offline (also `help offline`)
 
-Each tool also has its own command: cloak-curl, cloak-tunnel, cloak-vpn.
+Each tool also has its own command: cloak-curl, cloak-tunnel, cloak-vpn,
+cloak-code.
 `cloak tunnel …` and `cloak vpn …` reach their full command lines.
 `cloak <COMMAND> --help` for details.
 ";
 
-const VPN: &[&str] = &[
-    "up",
-    "down",
-    "status",
-    "set",
-    "reset",
-    "pause",
-    "resume",
-    "block",
-    "allow",
-    "deny",
-    "unlist",
-    "explain",
-    "monitor",
-    "reload",
-    "blocklists",
-    "check",
-    "config-example",
-    "service",
-];
+const SETUP_HELP: &str = "\
+cloak setup: save your VPN provider's credentials, step by step
 
-/// `cloak setup`, then a test through the new credentials.
-fn setup() -> ExitCode {
+Usage: cloak setup
+
+It asks which VPN provider you have, takes the WireGuard file you downloaded
+from it (or the values by hand), saves the credentials in your settings
+folder, then fetches your address through the VPN to test them. Run it as
+root (Administrator on Windows) to set up the system-wide VPN (`cloak up`).
+";
+
+/// `cloak setup`, then a test through the new credentials. `args` are what
+/// follows `setup`: only `--help` is taken.
+fn setup(args: &[OsString]) -> ExitCode {
+    match args.first().and_then(|a| a.to_str()) {
+        None => {}
+        Some("-h" | "--help" | "help") if args.len() == 1 => {
+            print!("{SETUP_HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Some(_) => {
+            eprint!("cloak setup: it takes no arguments\n\n{SETUP_HELP}");
+            return ExitCode::from(2);
+        }
+    }
     let dir = match cloak_vpn::setup() {
         Ok(dir) => dir,
         Err(e) => {
@@ -117,7 +149,25 @@ fn setup() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // Before anything (no threads, no output): `cloak code` runs commands
+    // in a sandbox by starting this program again as its helper.
+    cloak_code::sandbox::helper_main();
+    // `cloak doctor --leaks` tests the kill switch in a throwaway network
+    // namespace by starting this program again there.
+    cloak_vpn::leaks::probe_main();
+    // Nothing of what's in memory (vault keys, messages) in a crash dump.
+    cloak_reqwest::crash::no_core_dumps();
     let mut args: Vec<OsString> = std::env::args_os().collect();
+    // First of all, on every command: whether the kill switch is blocking
+    // the internet, and how to get out.
+    let words = args.get(1..).unwrap_or_default();
+    if !cloak_vpn::is_service_run(words) {
+        cloak_vpn::print_notice(&args, cloak_vpn::shows_healthy_notice(words));
+    }
+    if let Some(text) = cloak_vpn::kill_switch_help(words) {
+        print!("{text}");
+        return ExitCode::SUCCESS;
+    }
     let command = args
         .get(1)
         .and_then(|a| a.to_str())
@@ -130,14 +180,20 @@ fn main() -> ExitCode {
     };
     match command.as_str() {
         "curl" => cloak_curl::main_from(rest(2, "cloak curl")),
-        "setup" => setup(),
+        "setup" => setup(&rest(2, "cloak setup")[1..]),
         "vault" => vault::main(rest(2, "cloak vault")),
+        "wipe" => wipe::main(rest(2, "cloak wipe")),
+        "agent" => cloak_agents::cli::main_from(rest(2, "cloak agent")),
+        "mcp" => cloak_agents::cli::mcp_main(rest(2, "cloak mcp")),
         "doctor" => doctor::main(rest(2, "cloak doctor")),
         "tunnel" => cloak_tunnel::main_from(rest(2, "cloak tunnel"), &["tunnel"]),
         "run" | "socks" | "connect" => cloak_tunnel::main_from(rest(1, "cloak"), &["tunnel"]),
         "vpn" => cloak_vpn::main_from(rest(2, "cloak vpn"), &["vpn"]),
-        "send" | "receive" | "chat" | "pair" | "message" | "msg" | "share" | "seal" | "open"
-        | "group" | "devices" | "contacts" | "relay" => cloak_send::main_from(rest(1, "cloak")),
+        "code" => {
+            ExitCode::from(cloak_code::cli::main_from(rest(2, "cloak code"), &["code"]) as u8)
+        }
+        c if SEND.contains(&c) => cloak_send::main_from(rest(1, "cloak")),
+        c if WEB.contains(&c) => cloak_web::cli::main_from(rest(1, "cloak")),
         c if VPN.contains(&c) => cloak_vpn::main_from(rest(1, "cloak"), &["vpn"]),
         "-V" | "--version" | "version" => {
             // Release builds say which channel they're from.
@@ -154,6 +210,33 @@ fn main() -> ExitCode {
         other => {
             eprint!("cloak: unknown command `{other}`\n\n{HELP}");
             ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every cloak-send command is reachable as `cloak <command>`.
+    #[test]
+    fn hands_on_every_send_command() {
+        for name in cloak_send::command_names() {
+            assert!(
+                SEND.contains(&name.as_str()),
+                "`cloak {name}` isn't handed on"
+            );
+        }
+    }
+
+    /// Every cloak-web command is reachable as `cloak <command>`.
+    #[test]
+    fn hands_on_every_web_command() {
+        for name in cloak_web::cli::command_names() {
+            assert!(
+                WEB.contains(&name.as_str()),
+                "`cloak {name}` isn't handed on"
+            );
         }
     }
 }

@@ -118,6 +118,44 @@ async fn run_resolves_names_to_placeholders_and_has_no_other_way_out() {
 }
 
 #[tokio::test]
+async fn run_hides_sockets_that_reach_outside() {
+    if !namespaces_available() {
+        return;
+    }
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+    if !Path::new(&runtime).join("bus").exists() {
+        eprintln!("skipping: no session bus");
+        return;
+    }
+    let dir = write_configs(&[fake_server("x").await]);
+    let script = "echo \"addr=$DBUS_SESSION_BUS_ADDRESS\"; \
+                  test -S \"$XDG_RUNTIME_DIR/bus\" && echo bus-visible || echo bus-hidden; \
+                  test -S /run/dbus/system_bus_socket && echo system-visible || echo system-hidden";
+    let o = cloak_tunnel("run", &dir)
+        .args(["--", "sh", "-c", script])
+        .output()
+        .await
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let out = text(&o);
+    assert!(out.contains("addr=disabled:"), "{out}");
+    assert!(out.contains("bus-hidden"), "{out}");
+    assert!(out.contains("system-hidden"), "{out}");
+
+    let o = cloak_tunnel("run", &dir)
+        .arg("--allow-socket")
+        .arg(Path::new(&runtime).join("bus"))
+        .args(["--", "sh", "-c", script])
+        .output()
+        .await
+        .unwrap();
+    let out = text(&o);
+    assert!(out.contains("bus-visible"), "{out}");
+    assert!(!out.contains("addr=disabled:"), "{out}");
+    assert!(out.contains("system-hidden"), "{out}");
+}
+
+#[tokio::test]
 async fn run_passes_through_exit_codes() {
     if !namespaces_available() {
         return;

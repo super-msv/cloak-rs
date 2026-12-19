@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Private messages and files, end to end encrypted · cloak</title>
+<meta name="description" content="Send files, messages and chats with a short code or to contacts, even when they&#x27;re offline. Over your VPN, or Tor when you have none; forward secrecy, verified senders, groups, devices, sealed files.">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="canonical" href="https://cloak-rs.com/messaging.html">
+<meta property="og:site_name" content="cloak">
+<meta property="og:title" content="Private messages and files, end to end encrypted">
+<meta property="og:description" content="Send files, messages and chats with a short code or to contacts, even when they&#x27;re offline. Over your VPN, or Tor when you have none; forward secrecy, verified senders, groups, devices, sealed files.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://cloak-rs.com/messaging.html">
+<meta property="og:image" content="https://cloak-rs.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="cloak: every site through a different VPN server. Windows, macOS, Linux.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Private messages and files, end to end encrypted">
+<meta name="twitter:description" content="Send files, messages and chats with a short code or to contacts, even when they&#x27;re offline. Over your VPN, or Tor when you have none; forward secrecy, verified senders, groups, devices, sealed files.">
+<meta name="twitter:image" content="https://cloak-rs.com/og.png">
+<meta name="theme-color" content="#05040c">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<script src="boot.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<div class="progress" aria-hidden="true"></div>
+<div class="fx" aria-hidden="true"></div>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="./" aria-label="cloak home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><path d="M16 2C8.8 2 4 8.4 4 16.2V30h5.2c.4-4.6 3-8.2 6.8-8.2s6.4 3.6 6.8 8.2H28V16.2C28 8.4 23.2 2 16 2Z" fill="url(#lg)"/><path d="M16 9.5c-3.6 0-6 3-6 6.6 0 1.3.3 2.4.9 3.4 1.4-1.2 3.1-1.9 5.1-1.9s3.7.7 5.1 1.9c.6-1 .9-2.1.9-3.4 0-3.6-2.4-6.6-6-6.6Z" fill="#000"/></svg>
+      cloak
+    </a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    <nav class="nav" id="nav" aria-label="Main">
+      <a href="network.html">Network</a>
+      <a href="messaging.html" aria-current="page">Messaging</a>
+      <a href="agents.html">Agent tools</a>
+      <a href="code.html">cloak code</a>
+      <a href="system-vpn.html">System VPN</a>
+      <a href="desktop.html">Desktop</a>
+      <a href="security.html">Security</a>
+      <a href="libraries.html">Libraries</a>
+      <a href="install.html">Install</a>
+      <a class="btn btn-quiet btn-sm" href="https://github.com/super-msv/cloak-rs">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<section class="page-hero">
+  <canvas class="scene" aria-hidden="true"></canvas>
+  <div class="wrap">
+    <span class="kicker">cloak send · chat · msg</span>
+    <h1 data-decode><span class="neon-c">Only the two of you.</span> <span class="neon-m">Not even the relay.</span></h1>
+    <p class="lede">Files, folders, messages, chats and ports, end to end encrypted, with a short code or to the contacts you've paired with, even when they're offline. Nothing to sign up for. The relay in the middle passes ciphertext, and over your VPN or Tor it doesn't see your address either.</p>
+  </div>
+</section>
+
+<nav class="toc" aria-label="On this page"><div class="wrap"><b>On this page</b>
+  <a href="#code">With a code</a><a href="#contacts">Contacts</a><a href="#offline">Offline</a><a href="#groups">Groups</a><a href="#more">Share, seal, devices</a><a href="#network">Tor by default</a><a href="#trust">Forward secrecy</a><a href="#metadata">Metadata</a><a href="#relay">The relay</a>
+</div></nav>
+
+<section class="band" id="code">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">With a code</span>
+      <h2 data-decode>A short code. <em>Nothing to sign up for.</em></h2>
+      <p class="lede">The code turns into a strong key with SPAKE2: each try is one guess at the words, and a wrong code doesn't end the transfer: up to 3 tries per code, so a typo can be fixed and a stranger trying codes has 3 chances in about 1.7 million.</p>
+    </div>
+    <div class="bento">
+      <div class="panel c3"><span class="tag">cloak send · cloak receive</span><h3>A file, a folder, a stream</h3><p>Send a file, a folder, or stdin with <code>-</code>. The other side is asked before anything is saved, and the checksum is verified. Interrupted? Send it again and it continues where it stopped.</p>
+<pre class="snippet"><span class="p">$</span> cloak send report.pdf
+Sending report.pdf (2.4 MB). On the other computer, run:
+
+    cloak receive 7-otter-tulip
+
+<span class="p">$</span> cloak receive 7-otter-tulip
+Receive report.pdf (2.4 MB)? [Y/n]
+Received report.pdf, checksum verified.</pre></div>
+      <div class="panel c3"><span class="tag">cloak chat</span><h3>Chat, live</h3><p>One side prints a code, the other joins with it. Type lines to each other until one of you presses Ctrl-D. The command line keeps no history.</p>
+<pre class="snippet"><span class="p">$</span> cloak chat
+Starting a chat. The other person runs:
+
+    cloak chat 4-otter-tulip
+
+<span class="p">$</span> cloak chat 4-otter-tulip   <span class="c"># on the other computer</span></pre></div>
+      <div class="panel c6" id="files"><span class="tag">received files</span><h3>Marked as downloaded</h3><p>What you receive is written to a temporary file and only gets its name once the checksum matches. Existing files are never overwritten, and names that would escape the folder are refused. New in 0.8: received files carry your system's "downloaded from the internet" mark (Mark of the Web on Windows, the quarantine flag on macOS), so the system warns before running them. The desktop app only opens pictures, sound, video, text, PDFs and office documents; anything else is shown in its folder.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="contacts">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">cloak pair</span>
+      <h2 data-decode>Pair once. <em>No more codes.</em></h2>
+    </div>
+    <div class="prose">
+      <p>Both screens show the same safety number, eight groups of five digits. Compare it once, in person or on a call, to rule out anyone in the middle.</p>
+<pre class="snippet"><span class="p">$</span> cloak pair --name sam
+<span class="p">$</span> cloak pair 3-cedar-robin --name alex   <span class="c"># sam</span>
+
+<span class="p">$</span> cloak send plans.pdf --to sam
+<span class="p">$</span> cloak receive --from alex              <span class="c"># sam</span>
+<span class="p">$</span> cloak chat sam
+<span class="p">$</span> cloak contacts                         <span class="c"># names and safety numbers</span></pre>
+      <p>Later meetings need both keys to find each other on the relay and to get through the handshake, so nobody else can join or pose as either of you.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="offline">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">Mailboxes</span>
+      <h2 data-decode>When they're offline, <em>it waits for them.</em></h2>
+      <p class="lede">If a contact isn't online, what you send waits in their mailbox on the relay, and the command returns. Up to 32 MB an item, kept 7 days.</p>
+    </div>
+    <div class="bento">
+      <div class="panel c3"><span class="tag">cloak message</span><h3>Leave it, collect it</h3><p><code>cloak chat sam</code> works the same way: type away, and it goes live when they join. <code>--wait</code> waits for them instead of leaving it.</p>
+<pre class="snippet"><span class="p">$</span> cloak send plans.pdf --to sam
+<span class="p">$</span> cloak message sam <span class="s">"plans are in"</span>   <span class="c"># or: cloak msg</span>
+
+<span class="c"># sam, later</span>
+<span class="p">$</span> cloak receive               <span class="c"># from every contact and group</span>
+<span class="p">$</span> cloak chat alex             <span class="c"># waiting messages first</span></pre></div>
+      <div class="panel c3"><span class="tag">cloak receive --watch</span><h3>As it arrives</h3><p>Keep it running and messages and files show up the moment they land: the relay says so, nothing polls. <code>--notify</code> adds desktop notifications that say who, never what.</p>
+<pre class="snippet"><span class="p">$</span> cloak receive --watch --notify</pre></div>
+      <div class="panel c6"><span class="tag">best effort</span><h3>Mailboxes are best effort</h3><p>A mailbox holds up to 64 MB or 100 items; when one, or the relay, runs out of room, the oldest items go first. Each sending device numbers what it leaves you, so an item the relay drops or holds back shows up as "some messages may be missing". For anything that matters, send it live with <code>--wait</code>.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="groups">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">cloak group</span>
+      <h2 data-decode>Groups, <em>offline members included.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> cloak group new team sam jo
+<span class="p">$</span> cloak msg @team <span class="s">"standup in 5"</span>
+<span class="p">$</span> cloak send notes.pdf --to @team
+<span class="p">$</span> cloak chat @team
+<span class="p">$</span> cloak group remove team jo     <span class="c"># new keys: jo can't read what comes next</span></pre>
+      <ul>
+        <li><strong>Everyone signs what they send</strong> (Ed25519), and each member's key is bound to them, so nobody in the group can pose as another or claim someone else's posts. Group posts are signed, so they aren't deniable.</li>
+        <li><strong>Each message has its own key</strong> from a ratchet, deleted once read. Each device makes itself new group keys every week (or 500 posts), so someone who stole a member's keys stops reading that device's new posts.</li>
+        <li><strong>Removing someone</strong> gives the group new keys.</li>
+        <li><strong>Members someone else added</strong> show as "sam (via alex)" until you pair with them yourself.</li>
+        <li>Up to 50 members.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="more">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">And more</span>
+      <h2 data-decode>Ports, sealed files, <em>your other devices.</em></h2>
+    </div>
+    <div class="bento">
+      <div class="panel c3" id="share"><span class="tag">cloak share</span><h3>Share a port</h3><p>Show someone your dev server, or let them into SSH, without opening anything to the internet. They get it on their own localhost; only that one port is reachable.</p>
+<pre class="snippet"><span class="p">$</span> cloak share 3000 --to sam
+<span class="p">$</span> cloak receive --from alex   <span class="c"># sam: http://localhost:3000</span></pre></div>
+      <div class="panel c3" id="seal"><span class="tag">cloak seal · cloak open</span><h3>Seal a file, send it any way</h3><p>For email, a USB stick or a shared folder: only the contacts you name (or whoever has the passphrase) can open it. Sealed files are standard <a href="https://age-encryption.org">age</a> files. Post-quantum (ML-KEM-768 with X25519) once every recipient's post-quantum key is known.</p>
+<pre class="snippet"><span class="p">$</span> cloak seal taxes.pdf --to sam    <span class="c"># taxes.pdf.age</span>
+<span class="p">$</span> cloak open taxes.pdf.age         <span class="c"># sam</span></pre></div>
+      <div class="panel c3" id="devices"><span class="tag">cloak devices</span><h3>Your other devices</h3><p>Link a second computer to be you on both. What's left for you reaches every linked device. New in 0.8: <code>list</code> shows them, and <code>remove</code> unlinks one, so contacts stop sending to it. It still holds your identity key, so for a lost or stolen device that isn't enough on its own.</p>
+<pre class="snippet"><span class="p">$</span> cloak devices link            <span class="c"># prints a code</span>
+<span class="p">$</span> cloak devices link 5-ivory-plume   <span class="c"># the new one</span>
+<span class="p">$</span> cloak devices list
+<span class="p">$</span> cloak devices remove ID</pre></div>
+      <div class="panel c3" id="backup"><span class="tag">cloak backup · cloak restore</span><h3>Backups</h3><p>Your identity, contacts and groups in one file, encrypted with a passphrase. Keep it as safe as the device: with the passphrase, it is you. A restored device makes itself new group keys before its next post.</p>
+<pre class="snippet"><span class="p">$</span> cloak backup cloak.backup
+<span class="p">$</span> cloak restore cloak.backup   <span class="c"># on the new computer</span></pre></div>
+      <div class="panel c6"><span class="tag">cloak contacts timer</span><h3>Disappearing messages</h3><p>Set how long messages last with a contact or group, for both of you: <code>cloak contacts timer sam 1d</code>, <code>cloak group timer team 1w</code>. They're deleted from the desktop app's history when due. A courtesy between people who trust each other, not a defence: it doesn't reach screenshots or copies.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="network">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">New in 0.8</span>
+      <h2 data-decode>No VPN? <em>Then Tor.</em></h2>
+      <p class="lede">The relay never sees your address unless you say it may.</p>
+    </div>
+    <div class="prose">
+      <ul>
+        <li><strong>With a VPN set up</strong>, messaging reaches the relay through it.</li>
+        <li><strong>With no VPN</strong>, it goes over Tor, on its own. The first time takes a little longer while Tor starts.</li>
+        <li><strong>Directly, only when you ask</strong>: <code>--direct</code> on any messaging command, or <code>CLOAK_SEND_DIRECT=1</code>. The relay then sees your address, never your content. If Tor can't connect, the command fails, and its error names this option; it never quietly goes direct.</li>
+        <li><strong>Each mailbox and channel on its own exit</strong>: a VPN server or Tor circuit of its own, so the relay can't tie your contacts together by the address they're collected from.</li>
+        <li><strong>Less timing to go on</strong>: mail is checked at random times, in random order; fetches wait a random 3 to 60 seconds after a notification (an open chat, a second or three); and the switch to each day's new mailbox names happens at a random time.</li>
+        <li><strong>The desktop app</strong> has the same choices in Settings: "Connect to the relay directly when no VPN is set up" (off), and "Never connect without your VPN" (no Tor, no direct: it stays offline).</li>
+      </ul>
+<pre class="snippet"><span class="p">$</span> cloak doctor
+ok    no VPN set up: messaging reaches the relay over Tor, each mailbox on its own
+      circuits (--direct or CLOAK_SEND_DIRECT=1 connects directly)</pre>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="trust">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Forward secrecy</span>
+      <h2 data-decode>A key stolen later <em>reads nothing old.</em></h2>
+    </div>
+    <div class="prose">
+      <ul>
+        <li><strong>Prekeys.</strong> What you leave a contact goes to one-time keys their devices left for you, with ML-KEM-768 mixed in, and each is deleted once the item is collected. A key stolen later can't read a recording.</li>
+        <li><strong>When there are none</strong> (a device that hasn't checked for mail in over a week, or one being linked), items also go to the long-term key: no forward secrecy, not post-quantum. A sender keeps using the last weekly prekey until it expires, so the relay can't take forward secrecy away by deleting prekeys. After that, <code>cloak send --to</code> and <code>cloak msg</code> warn, and <code>--require-fs</code> refuses to send.</li>
+        <li><strong>Marked when it matters.</strong> <code>cloak receive</code> marks such items "not forward secret"; the desktop app shows an open lock.</li>
+        <li><strong>Verified senders.</strong> An item that came through your prekeys can only have come from the sender. One that only your long-term key opens could also have been made by someone who stole your identity key: it's marked "sender unverified". Once a device has had prekeys out for a contact for about 8 days, it refuses such items, so a stolen identity key alone can't pose as a contact to a device in regular use.</li>
+        <li><strong>Deniable one to one.</strong> Your contact knows you sent it, but can't prove it to anyone else.</li>
+        <li><strong>How many devices you have</strong> is hidden: every item carries the same number of key slots.</li>
+      </ul>
+<pre class="snippet"><span class="p">$</span> cloak msg sam <span class="s">"the key is in the usual place"</span> --require-fs</pre>
+      <p>The full design, every construction and what the relay sees: <a href="security.html#messaging">security</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="metadata">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">New in 0.8</span>
+      <h2 data-decode>Less about you <em>in every message.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> cloak send --to sam holiday.jpg
+holiday.jpg: removed description, camera, author, GPS position, XMP metadata, colour profile, comment
+(from a copy: your file is unchanged. --keep-metadata sends it as it is.)
+<span class="p">$</span> cloak send --pad backup.tar         <span class="c"># its exact size doesn't show</span>
+<span class="p">$</span> cloak chat sam --cover              <span class="c"># when you type doesn't show</span>
+<span class="p">$</span> cloak identity rotate              <span class="c"># a new key; contacts keep trusting you</span></pre>
+      <ul>
+        <li><strong>Metadata stripped</strong> from photos, PDFs and office files (GPS position, camera, author, company, editing times), from a copy that's checked to still open. The command says what went; <code>--keep-metadata</code> sends them as they are. Audio, video, HEIC and TIFF metadata is reported, not removed.</li>
+        <li><strong>Padding</strong>: every live frame is one of eight sizes, mailbox items Padmé sizes, and <code>--pad</code> pads a whole file.</li>
+        <li><strong>Cover traffic</strong> in a live chat (<code>--cover</code>, or the desktop app's setting): dummy frames at random moments, so the relay sees the same stream whether you type or not. It doesn't hide that you're in a chat, or with whom, and costs about 1 MB an hour.</li>
+        <li><strong>A new identity key</strong> without pairing again, after a device is lost: <code>cloak identity rotate</code>.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="relay">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">The relay</span>
+      <h2 data-decode>Ours, free. <em>Or your own.</em></h2>
+    </div>
+    <div class="mon-notes" style="margin-top:0">
+      <div><b>Ciphertext only</b>The relay only ever sees encrypted, padded bytes: live frames to one of eight sizes, items to Padmé sizes. It can't read, change or forge anything.</div>
+      <div><b>Private mailboxes</b>A mailbox's name comes from the two contacts' shared secret and changes every day, so only they can find it. Channels between contacts are 256-bit names too.</div>
+      <div><b>The hosted relay</b><code>relay.cloak-rs.com</code> is free to use. It keeps nothing about who connects, not even a hash of the address; under load it asks for a proof of work, which cloak does without you noticing.</div>
+      <div><b>Your own</b>Run <code>cloak relay</code> and point clients at it with <code>--relay ws://host:port</code> or <code>CLOAK_RELAY</code>. A relay on your own machine is reached directly.</div>
+      <div><b>In your programs</b><code>cloak.send()</code>, <code>cloak.inbox()</code> and <code>cloak.Chat</code> in Python, and the <a href="libraries.html#send">cloak-send</a> crate in Rust.</div>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise">
+  <div class="wrap pager">
+    <a href="network.html"><small>Back</small><b>The private network</b></a>
+    <a class="next" href="agents.html"><small>Next</small><b>Agent tools</b></a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div><b>Use it</b><a href="network.html">Browse privately</a><a href="agents.html#web">Fetch and search</a><a href="messaging.html">Messages and files</a><a href="code.html">cloak code</a><a href="agents.html">Agent tools</a><a href="system-vpn.html">System VPN and kill switch</a><a href="system-vpn.html#stuck">Internet blocked?</a><a href="desktop.html">The desktop app</a></div>
+      <div><b>Build with it</b><a href="libraries.html">Rust and Python</a><a href="install.html">Install</a><a href="https://github.com/super-msv/cloak-rs/blob/main/CHANGELOG.md">Changelog</a></div>
+      <div><b>Trust it</b><a href="security.html">Security and threat model</a><a href="canary.txt">Warrant canary</a><a href="pubkey.txt">Signing key</a><a href="install.html#verify">Check a download</a><a href="https://github.com/super-msv/cloak-rs">Source code</a></div>
+      <div><b>Read more</b><a href="https://github.com/super-msv/cloak-rs/blob/main/docs/README.md">Documentation</a><a href="https://crates.io/crates/cloak-cli">crates.io</a><a href="https://pypi.org/project/cloak-requests/">PyPI</a><a href="llms.txt">llms.txt</a><a href="llms-full.txt">llms-full.txt</a></div>
+    </div>
+    <span>cloak · open source under the MIT license · no analytics, no cookies, nothing loaded from anyone else</span>
+  </div>
+</footer>
+
+<script src="main.js" defer></script>
+<script src="scenes/messaging.js" defer></script>
+</body>
+</html>

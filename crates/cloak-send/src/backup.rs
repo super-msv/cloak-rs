@@ -13,9 +13,14 @@
 //!   the passphrase can read what was sent to those prekeys while they
 //!   were in use, as anyone with your device could. Keep it as safe as the
 //!   device.
+//! - Contacts' one-time prekeys it had taken aren't used after a restore
+//!   (they may have been used since the backup, and an item to a used one
+//!   couldn't be read): fresh ones are taken.
 //! - This device's numbering of what it sends (`sent.json`) isn't kept: a
 //!   restored device numbers afresh, which recipients take in their
-//!   stride.
+//!   stride. Its group chains, which would be behind, are replaced: it
+//!   makes itself new sender keys in each group, sent to the members
+//!   before its next post.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -34,6 +39,9 @@ pub const FILES: &[&str] = &[
     "prekeys.json",
     "seen.json",
     "timers.json",
+    // Key changes (see `crate::rotate`): who wasn't told yet, contacts'
+    // old keys.
+    "rotations.json",
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -49,7 +57,9 @@ struct Bundle {
 /// What a backup holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
+    /// How many contacts.
     pub contacts: usize,
+    /// How many groups.
     pub groups: usize,
     /// The identity is linked to other devices.
     pub linked: bool,
@@ -77,9 +87,126 @@ fn summary(bundle: &Bundle) -> Summary {
     }
 }
 
+/// The strength a backup's passphrase needs, in bits (see
+/// [`passphrase_bits`]). Anyone with the file can try passphrases offline
+/// as fast as their hardware does scrypt.
+pub const MIN_PASSPHRASE_BITS: f64 = 45.0;
+
+/// Common passwords and words in them: each counts as one guess from a
+/// short list, not as its letters.
+const COMMON: &[&str] = &[
+    "password",
+    "passw0rd",
+    "qwertyuiop",
+    "qwerty",
+    "azerty",
+    "asdfgh",
+    "zxcvbn",
+    "letmein",
+    "welcome",
+    "iloveyou",
+    "admin",
+    "monkey",
+    "dragon",
+    "sunshine",
+    "football",
+    "baseball",
+    "princess",
+    "master",
+    "shadow",
+    "login",
+    "abc123",
+    "starwars",
+    "trustno1",
+    "secret",
+    "hello",
+    "freedom",
+    "whatever",
+    "cloak",
+    "backup",
+    "passphrase",
+    "changeme",
+    "default",
+];
+
+/// About how many bits of guessing a passphrase takes, roughly as zxcvbn
+/// counts: each character from the alphabet of the kinds it uses
+/// (lowercase, uppercase, digits, others), but a character that repeats
+/// the one before or continues a run (`aaa`, `abc`, `321`) a bit each, a
+/// common password or word from a short list a few bits, and the whole
+/// repeated (`abcabc`) as once plus the count.
+pub fn passphrase_bits(p: &str) -> f64 {
+    let chars: Vec<char> = p.chars().collect();
+    let n = chars.len();
+    // A shorter piece over and over.
+    for unit in 1..=n / 2 {
+        if n.is_multiple_of(unit) && chars.chunks(unit).all(|c| c == &chars[..unit]) {
+            let once: String = chars[..unit].iter().collect();
+            return passphrase_bits(&once) + ((n / unit) as f64).log2();
+        }
+    }
+    let lower = p.to_lowercase();
+    let mut rest = lower.clone();
+    let mut words = 0;
+    for w in COMMON {
+        while let Some(i) = rest.find(w) {
+            rest.replace_range(i..i + w.len(), "\u{1}");
+            words += 1;
+        }
+    }
+    let kept: Vec<char> = rest.chars().collect();
+    let orig: Vec<char> = p.chars().collect();
+    // The alphabet: from the characters as typed (case counts).
+    let mut pool = 0u32;
+    if orig.iter().any(|c| c.is_lowercase()) {
+        pool += 26;
+    }
+    if orig.iter().any(|c| c.is_uppercase()) {
+        pool += 26;
+    }
+    if orig.iter().any(|c| c.is_ascii_digit()) {
+        pool += 10;
+    }
+    if orig.iter().any(|c| !c.is_alphanumeric()) {
+        pool += 33;
+    }
+    let per = f64::from(pool.max(10)).log2();
+    let mut bits = f64::from(words) * (COMMON.len() as f64).log2();
+    let mut prev: Option<char> = None;
+    for &c in &kept {
+        if c == '\u{1}' {
+            prev = None;
+            continue;
+        }
+        let run = prev.is_some_and(|q| {
+            let d = c as i64 - q as i64;
+            d.abs() <= 1
+        });
+        bits += if run { 1.0 } else { per };
+        prev = Some(c);
+    }
+    bits
+}
+
+/// Whether `p` is strong enough for a backup ([`MIN_PASSPHRASE_BITS`]);
+/// if not, what to do.
+pub fn check_passphrase(p: &str) -> Result<(), String> {
+    let bits = passphrase_bits(p);
+    if bits >= MIN_PASSPHRASE_BITS {
+        return Ok(());
+    }
+    Err(format!(
+        "that passphrase is too easy to guess (about {bits:.0} bits; a backup needs \
+         {MIN_PASSPHRASE_BITS:.0}): anyone with the file can try passphrases as fast as they \
+         like. Use four or more random words, or 12 or more characters mixing letters, digits \
+         and symbols"
+    ))
+}
+
 /// Writes a backup of the contacts folder `dir` to `out`, encrypted with
-/// `passphrase`.
+/// `passphrase` (strong enough: [`check_passphrase`]).
 pub fn write(dir: &Path, passphrase: &str, out: &mut dyn Write) -> Result<Summary, String> {
+    check_passphrase(passphrase)?;
     let mut files = BTreeMap::new();
     for name in FILES {
         let path = dir.join(name);
@@ -171,6 +298,15 @@ pub fn restore(
     }
     // A fresh numbering of what this device sends.
     let _ = std::fs::remove_file(dir.join("sent.json"));
+    // Contacts' one-time prekeys taken before the backup may have been
+    // used since.
+    if bundle.files.contains_key("prekeys.json") {
+        crate::prekey::after_restore(dir)?;
+    }
+    // New group keys: the chains in the backup are behind.
+    if bundle.files.contains_key("groups.json") {
+        crate::group::renew_all(dir)?;
+    }
     Ok(summary(&bundle))
 }
 
@@ -184,10 +320,49 @@ mod tests {
         d
     }
 
+    /// Easy passphrases are refused for a backup, with what to use; random
+    /// words or mixed characters pass.
+    #[test]
+    fn backup_passphrases_need_strength() {
+        for weak in [
+            "pw",
+            "hunter2",
+            "password123456",
+            "Password1!",
+            "aaaaaaaaaaaaaaaaaaaa",
+            "abcabcabcabcabcabc",
+            "1234567890123",
+            "qwertyuiop",
+            "letmein letmein",
+            "a long passphrase",
+        ] {
+            let e = check_passphrase(weak).unwrap_err();
+            assert!(
+                e.contains("too easy") && e.contains("random words"),
+                "{weak}: {e}"
+            );
+        }
+        for strong in [
+            "correct horse battery staple",
+            "Tr0ub4dor&3x",
+            "vqkzmrtpwle",
+        ] {
+            assert!(
+                check_passphrase(strong).is_ok(),
+                "{strong}: {:.0}",
+                passphrase_bits(strong)
+            );
+        }
+        let from = dir("weak");
+        Identity::load_or_create(&from).unwrap();
+        let e = write(&from, "hunter2", &mut Vec::new()).unwrap_err();
+        assert!(e.contains("too easy"), "{e}");
+    }
+
     #[test]
     fn back_up_and_restore() {
         let (from, to) = (dir("from"), dir("to"));
-        assert!(write(&from, "pw", &mut Vec::new()).is_err());
+        assert!(write(&from, "correct horse battery", &mut Vec::new()).is_err());
         let me = Identity::load_or_create(&from).unwrap();
         let mut contacts = crate::contacts::Contacts::load(&from).unwrap();
         contacts.add(crate::contacts::Contact {
@@ -224,5 +399,23 @@ mod tests {
         let mut sealed = Vec::new();
         crate::seal::seal_with_passphrase("pw", &mut &b"{}"[..], &mut sealed).unwrap();
         assert!(restore(&dir("x"), "pw", &mut &sealed[..], false).is_err());
+    }
+
+    /// A restored device's group chains would be behind (its posts refused
+    /// as already read): it makes itself new keys instead.
+    #[test]
+    fn restore_renews_group_keys() {
+        let (from, to) = (dir("groups-from"), dir("groups-to"));
+        let me = Identity::load_or_create(&from).unwrap();
+        crate::group::save_test_group(&from, &me);
+        let before = crate::group::my_senders(&from);
+        assert_eq!(before[0].1, 5);
+        let mut file = Vec::new();
+        write(&from, "correct horse battery", &mut file).unwrap();
+        restore(&to, "correct horse battery", &mut &file[..], false).unwrap();
+        let after = crate::group::my_senders(&to);
+        assert_eq!(after.len(), 1);
+        assert_ne!(after[0].0, before[0].0);
+        assert_eq!((after[0].1, after[0].2), (0, true));
     }
 }

@@ -1,7 +1,32 @@
 // Puts the preview in a given state: index.html#chat, #group, #code, ...
 "use strict";
 
+// The kill switch blocking the internet (the banner).
+function blockedMock(kind) {
+  // What the real app sees: held, the VPN is off; can't connect, it runs
+  // with its profiles in error. The relay can't be reached either way.
+  const why = "no server answered: handshake timed out (mullvad, 3 tries)";
+  if (kind === "held") window.MOCK_VPN = "off"; else window.MOCK_VPN_ERROR = why;
+  S.ov.status = { route: "offline", note: "", vpn_ready: true };
+  window.MOCK_BLOCKED = {
+    kind, why: kind === "held" ? null : "no server answered: handshake timed out (mullvad, 3 tries)", platform: "linux",
+    commands: [["Start the VPN", "sudo cloak up"], ["Turn the kill switch off (traffic then goes out directly)", "sudo cloak down"],
+      ...(kind === "held" ? [] : [["See what's wrong", "sudo cloak status"]]),
+      ["Everything about it, offline", "cloak help kill-switch"],
+      ["If cloak itself won't run", "sudo nft delete table inet cloak_vpn"], ["If cloak itself won't run", "sudo umount /etc/resolv.conf"],
+      ["If cloak itself won't run", "sudo systemctl disable --now cloak-vpn.service cloak-vpn-killswitch.service"]],
+    help_file: "/etc/cloak/KILL-SWITCH-HELP.txt",
+  };
+  vpnPoll().then(blockedCheck);
+}
+
 const SCENES = {
+  "kill-switch": () => blockedMock("held"),
+  "kill-switch-chat": () => { blockedMock("not-connected"); openConv("g:team"); },
+  "kill-switch-daylight": () => { applyTheme("daylight"); blockedMock("held"); setTimeout(() => vpnView(), 100); },
+  "kill-switch-contrast": () => { applyTheme("contrast"); blockedMock("not-connected"); },
+  "kill-switch-lift": () => { blockedMock("held"); setTimeout(() => liftSheet(), 200); },
+  "kill-switch-commands": () => { blockedMock("held"); setTimeout(() => commandsSheet(), 200); },
   direct: () => { S.ov.status = { route: "direct", note: "", vpn_ready: false }; renderRoute(S.ov.status); setTimeout(() => settingsSheet(), 100); },
   cyberwave: () => { applyTheme("cyberwave"); openConv("g:team"); setTimeout(() => openThread("draftmsg"), 300); },
   "cyberwave-home": () => applyTheme("cyberwave"),
