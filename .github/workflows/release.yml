@@ -187,7 +187,7 @@ jobs:
             tar -C dist --uid 0 --gid 0 --numeric-owner -cf - cloak | gzip -9n > ${{ matrix.file }}
           fi
       - name: Hand over
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.rebuild && 'rebuild' || 'release' }}-${{ matrix.target }}
           path: ${{ matrix.rebuild && 'elsewhere/to/check/paths/' || '' }}${{ matrix.file }}
@@ -203,7 +203,7 @@ jobs:
     permissions: {}
     steps:
       - name: Collect
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "*-x86_64-unknown-linux-gnu"
           path: out
@@ -290,7 +290,7 @@ jobs:
           done
           [ -n "$(ls out)" ] || { echo "nothing was built"; exit 1; }
       - name: Hand over
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-desktop-${{ matrix.name }}
           path: out/*
@@ -309,7 +309,7 @@ jobs:
       attestations: write # store the attestations
     steps:
       - name: Collect
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: dist
