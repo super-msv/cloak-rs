@@ -463,6 +463,12 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// How many tokens `model`'s context holds, as the provider lists it
+    /// (`None`: it doesn't say).
+    async fn window(&self, _model: &str) -> Option<u64> {
+        None
+    }
+
     /// The model a subagent (`agent`, started for `description`) uses
     /// when it inherits this one, if that isn't this one itself: the
     /// scripted model gives agents scripts of their own.

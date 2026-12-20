@@ -257,6 +257,13 @@ struct RunArgs {
     #[arg(long)]
     safe_mode: bool,
 
+    /// After untrusted content (web pages, search results, MCP answers),
+    /// don't ask before risky actions or odd outgoing data: for runs
+    /// nobody watches. Like `untrusted = "allow"` in code.toml; `/taint
+    /// on` turns the questions back on.
+    #[arg(long)]
+    trust_untrusted: bool,
+
     /// Load the plugin in this folder (Claude Code's layout) for this
     /// session. Its hooks, MCP servers and commands still ask first.
     /// Repeat for more.
@@ -1339,6 +1346,7 @@ fn run_main(args: Vec<OsString>, self_prefix: &[&str]) -> i32 {
         agents: run.agents.clone(),
         agent: run.agent.clone(),
         safe_mode: run.safe_mode,
+        trust_untrusted: run.trust_untrusted,
         offline: run.offline,
         plugin_dirs: run.plugin_dir.clone(),
         direct_commands: cli.direct_commands,

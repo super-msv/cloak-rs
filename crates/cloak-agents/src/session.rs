@@ -117,6 +117,7 @@ pub struct Session {
     agent: String,
     parent: Option<Arc<Session>>,
     state: Mutex<State>,
+    trusting: std::sync::atomic::AtomicBool,
 }
 
 impl Session {
@@ -127,6 +128,7 @@ impl Session {
             agent: agent.to_string(),
             parent: None,
             state: Mutex::default(),
+            trusting: Default::default(),
         }
     }
 
@@ -198,6 +200,33 @@ impl Session {
     pub fn tainted(&self) -> Option<Taint> {
         let own = self.state.lock().unwrap().taint.clone();
         own.or_else(|| self.parent.as_ref().and_then(|p| p.tainted()))
+    }
+
+    /// Whether taint is only recorded, not acted on: the guard doesn't ask
+    /// before odd data goes out after untrusted content, and a host (a
+    /// coding agent) may let risky actions run as if it weren't read.
+    /// Off by default; for runs nobody watches, at the user's choice. A
+    /// subagent's session follows its parent's.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use cloak_agents::Session;
+    ///
+    /// let parent = Arc::new(Session::new("code"));
+    /// let child = Session::child(&parent, "code/explore");
+    /// assert!(!child.trusting());
+    /// parent.set_trusting(true);
+    /// assert!(child.trusting());
+    /// ```
+    pub fn trusting(&self) -> bool {
+        self.trusting.load(std::sync::atomic::Ordering::Relaxed)
+            || self.parent.as_ref().is_some_and(|p| p.trusting())
+    }
+
+    /// Turns [`Session::trusting`] on or off.
+    pub fn set_trusting(&self, yes: bool) {
+        self.trusting
+            .store(yes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Every source of untrusted content read so far, oldest first (each

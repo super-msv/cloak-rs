@@ -3,6 +3,26 @@
 What changed in each release of cloak, newest first. Every crate, the
 Python package and the desktop app share one version number.
 
+## 0.8.1 (2026-12-19)
+
+### Added
+
+- **cloak code:** reading a web page no longer has to stop an unattended
+  run. `untrusted = "allow"` in code.toml, `--trust-untrusted`, or
+  `/taint off` in a session keeps the taint recorded (`/taint` shows it)
+  but stops it making risky actions, the exfiltration guard and messages
+  ask; `/taint on` brings the questions back. The default is unchanged,
+  and a project's settings can't turn it off.
+
+### Fixed
+
+- **cloak code:** OpenRouter models now get their real context window
+  from OpenRouter's model list (1M tokens for DeepSeek, for example)
+  instead of a 32k default, so the context meter no longer shows hundreds
+  of percent full and compaction waits until it's needed. The list is
+  fetched through your VPN without your API key; `context_window` in
+  `[providers.openrouter]` still overrides it.
+
 ## 0.8.0 (2026-12-19)
 
 cloak becomes a set of privacy and security tools on one private network:

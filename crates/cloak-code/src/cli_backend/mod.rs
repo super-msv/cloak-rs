@@ -517,7 +517,7 @@ pub async fn approve(
         risky,
         protected,
     };
-    let verdict = permissions::explain(host.mode(), &host.rules_now(), host.is_tainted(), &call);
+    let verdict = permissions::explain(host.mode(), &host.rules_now(), host.taint_asks(), &call);
     match verdict.decision {
         Decision::Allow => Answer::Yes,
         Decision::Deny(why) => Answer::No(Some(why)),

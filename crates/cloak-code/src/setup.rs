@@ -502,6 +502,10 @@ pub async fn build(o: Options) -> Result<App, String> {
         // Its decisions stay in the session (/audit), not on disk.
         policy_egress = policy_egress.without_log();
     }
+    // `untrusted = "allow"`: taint is recorded, nothing asks for it.
+    policy_egress
+        .session()
+        .set_trusting(config.untrusted == config::Untrusted::Allow);
 
     // The proxy and the sandbox.
     let egress = Arc::new(AuditLog::default());
@@ -1263,7 +1267,14 @@ pub async fn build(o: Options) -> Result<App, String> {
         system_prompt(&root, &sandbox, &host),
         output_style.as_ref(),
     ));
-    let window = pconf.context_window.unwrap_or(default_window(kind));
+    let mut window = pconf.context_window.unwrap_or(default_window(kind));
+    // The model's own, where the provider lists it (OpenRouter).
+    if pconf.context_window.is_none()
+        && let Backend::Model(p) = &backend
+        && let Some(w) = p.window(&session.model).await
+    {
+        window = w;
+    }
     // A session carried on keeps its placeholders and its record.
     *host.placeholders.lock().unwrap() = session.placeholders.clone();
     *host.sent.lock().unwrap() = session.sent.clone();
@@ -1635,6 +1646,10 @@ impl App {
             .or(pconf.model.clone())
             .unwrap_or_else(|| "default".into());
         if let Some(w) = pconf.context_window {
+            self.agent.window = w;
+        } else if let Backend::Model(p) = &self.agent.backend
+            && let Some(w) = p.window(&self.agent.session.model).await
+        {
             self.agent.window = w;
         } else if let Some(k) = pconf.kind {
             self.agent.window = default_window(k);

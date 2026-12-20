@@ -382,7 +382,7 @@ pub fn test(host: &ToolHost, action: &str) -> Result<String, String> {
         protected,
     };
     let mode = host.mode();
-    let w = permissions::explain(mode, &host.rules_now(), host.is_tainted(), &call);
+    let w = permissions::explain(mode, &host.rules_now(), host.taint_asks(), &call);
     let rules = host.rules.lock().unwrap();
     let by = |r: &Option<(List, Rule)>| match r {
         Some((l, r)) => format!(

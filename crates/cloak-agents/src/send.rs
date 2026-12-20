@@ -178,7 +178,9 @@ pub async fn send(ctx: &Context, to: &Recipient, what: Payload<'_>) -> Result<Se
             ),
         ));
     }
-    if let Some(t) = egress.session().tainted() {
+    if let Some(t) = egress.session().tainted()
+        && !egress.session().trusting()
+    {
         let what = match what {
             Payload::Text(t) => format!("this message: \"{}\"", crate::store::truncate(t, 400)),
             Payload::File(p) => format!("the file {}", p.display()),

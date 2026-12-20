@@ -1,7 +1,7 @@
 [package]
 name = "cloak-desktop"
 description = "cloak's desktop app: end-to-end encrypted messages, files, groups and port sharing"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/super-msv/cloak-rs"
@@ -16,9 +16,9 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 chacha20poly1305 = "0.10.1"
 clap = { version = "4", features = ["derive", "env"] }
-cloak-reqwest = { version = "0.8.0", path = "../crates/cloak-reqwest", features = ["cli"] }
-cloak-send = { version = "0.8.0", path = "../crates/cloak-send", default-features = false, features = ["tor"] }
-cloak-vpn = { version = "0.8.0", path = "../crates/cloak-vpn" }
+cloak-reqwest = { version = "0.8.1", path = "../crates/cloak-reqwest", features = ["cli"] }
+cloak-send = { version = "0.8.1", path = "../crates/cloak-send", default-features = false, features = ["tor"] }
+cloak-vpn = { version = "0.8.1", path = "../crates/cloak-vpn" }
 futures-util = "0.3"
 hkdf = "0.13.0"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }

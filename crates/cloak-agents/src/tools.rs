@@ -209,7 +209,10 @@ fn egress_check() -> Spec {
                         guard::describe(&f)
                     )),
                     Some(Severity::Ask)
-                        if s.tainted().is_some() && !s.seen_host(&host) && !s.was_given(&a.url) =>
+                        if s.tainted().is_some()
+                            && !s.trusting()
+                            && !s.seen_host(&host)
+                            && !s.was_given(&a.url) =>
                     {
                         json!({
                             "decision": "ask",

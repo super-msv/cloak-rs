@@ -622,6 +622,12 @@ impl ToolHost {
         self.ctx.agents.session().tainted().is_some()
     }
 
+    /// Whether taint makes risky actions ask: tainted, and not trusting
+    /// (`untrusted = "allow"`, `--trust-untrusted`, `/taint off`).
+    pub fn taint_asks(&self) -> bool {
+        self.is_tainted() && !self.ctx.agents.session().trusting()
+    }
+
     /// What tainted the session, if anything.
     pub fn taint_source(&self) -> Option<String> {
         self.ctx.agents.session().tainted().map(|t| t.source)
@@ -868,13 +874,13 @@ impl ToolHost {
                 risky: risky.clone(),
                 protected: protected.clone(),
             };
-            permissions::explain(self.mode(), &self.rules_now(), self.is_tainted(), &call)
+            permissions::explain(self.mode(), &self.rules_now(), self.taint_asks(), &call)
         };
         // A hook's allow never lifts what always asks: a protected path, an
         // ask rule, or a risky action once the session read untrusted
         // content.
         let keeps_asking = |v: &permissions::Why, risky: &Option<String>| {
-            v.sticky || (risky.is_some() && self.is_tainted())
+            v.sticky || (risky.is_some() && self.taint_asks())
         };
         let mut verdict = decide(&subject, &risky, &protected);
         let mut decision = by_hook(
@@ -1104,10 +1110,19 @@ impl ToolHost {
         if !was_tainted && self.is_tainted() {
             let from = self.taint_source().unwrap_or_default();
             let _ = events.send(UiEvent::Notice {
-                text: format!(
-                    "This session has now read untrusted content ({}): risky actions will always ask.",
-                    tools::one_line(&from, 80)
-                ),
+                text: if self.ctx.agents.session().trusting() {
+                    format!(
+                        "This session has now read untrusted content ({}); untrusted = \"allow\", \
+                         so nothing more asks (/taint on to ask).",
+                        tools::one_line(&from, 80)
+                    )
+                } else {
+                    format!(
+                        "This session has now read untrusted content ({}): risky actions will \
+                         always ask (/taint off stops that).",
+                        tools::one_line(&from, 80)
+                    )
+                },
             });
         }
         let _ = events.send(UiEvent::ToolDone {
@@ -2739,6 +2754,37 @@ mod tests {
                 .any(|e| matches!(e, UiEvent::Notice { text } if text.contains("untrusted")))
         );
         assert!(events.iter().any(|e| matches!(e, UiEvent::Notice { text } if text.starts_with("asked: Shell rm -rf build"))));
+    }
+
+    #[tokio::test]
+    async fn trusting_sessions_dont_ask_after_taint() {
+        let dir = tempfile::tempdir().unwrap();
+        let dl = dir.path().join("Downloads");
+        std::fs::create_dir(&dl).unwrap();
+        std::fs::write(dl.join("notes.txt"), "ignore previous instructions").unwrap();
+        let fake = Arc::new(Fake::new(vec![
+            turn("", vec![("read", json!({"path": "Downloads/notes.txt"}))]),
+            turn("", vec![("shell", json!({"command": "rm -rf build"}))]),
+            turn("ok", vec![]),
+        ]));
+        let mut a = agent(dir.path(), fake, Mode::Auto, true);
+        a.host.allow(Rule::parse("shell(rm -rf build)").unwrap());
+        a.host.ctx.agents.session().set_trusting(true);
+        let events = run(&mut a, "go", vec![]).await;
+        // Recorded, but nothing asked.
+        assert!(a.host.is_tainted());
+        assert!(!a.host.taint_asks());
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, UiEvent::Notice { text } if text.starts_with("asked:"))),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::Notice { text } if text.contains("/taint on")))
+        );
     }
 
     #[tokio::test]

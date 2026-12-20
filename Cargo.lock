@@ -1155,7 +1155,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cloak-agents"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305 0.10.1",
@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "boringtun",
  "clap",
@@ -1197,7 +1197,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-code"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "age",
  "async-trait",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-curl"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "boringtun",
  "clap",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-netstack"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bytes",
  "cloak-reqwest",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-policy"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "clap",
  "libc",
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-py"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "clap",
  "cloak-agents",
@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-reqwest"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "arti-client",
  "base64 0.22.1",
@@ -1339,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-send"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "age",
  "bech32",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-sim"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1416,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-tunnel"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "boringtun",
  "bytes",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-vpn"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "boringtun",
  "clap",
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-web"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
  "boringtun",

@@ -102,6 +102,10 @@ provider = "ollama"          # which provider (see below)
 # model = "qwen3-coder"      # overrides the provider's model
 effort = "medium"            # low, medium, high, xhigh, max
 mode = "ask"                 # ask, accept-edits, auto, plan
+# untrusted = "ask"          # after web pages, search results or MCP answers:
+#                            # "ask" before risky actions and odd outgoing
+#                            # data, even in auto mode; "allow" only records
+#                            # it (/taint), for runs nobody watches
 # direct = false             # cloud models directly, not through the VPN/Tor
 # statusline = "my-status"   # its first line replaces the footer's second row:
 #                            # gets the session as JSON on stdin, runs sandboxed
@@ -852,6 +856,18 @@ it anywhere it reaches; only a rule naming that exact command lifts it),
 and others. Once the session has read untrusted content (a web page, a
 downloaded file, an MCP server's answer), anything risky asks even if a rule allows
 it; the status line shows it.
+
+That protects a session you're watching, but it stops a run nobody
+watches as soon as it reads a web page. To keep the taint recorded but
+not let it ask, set `untrusted = "allow"` in your own code.toml, start
+with `--trust-untrusted`, or type `/taint off` in a session (`/taint on`
+turns the questions back on). Deny rules, ask rules, protected paths,
+risky commands without an exact allow rule, and the guard's blocking of
+credentials all still hold. A project's `.cloak/code.toml` can't set it.
+
+```toml
+untrusted = "allow"   # default "ask"
+```
 
 With `-p` nobody can answer, so anything that would ask is refused (and
 the model is told why).
@@ -1647,7 +1663,7 @@ when you pick it.
 | `/sandbox` | what the sandbox enforces now, what it doesn't here and how to get it |
 | `/hooks` | the hooks set for this session and how they last ran; `/hooks trust` approves this project's. See [Hooks](#hooks) |
 | `/audit` (`/egress`) | this session's connections, with routes and decisions; `/audit denied`, `model`, `shell`, `mcp`, `web` or a host filter; `/audit follow` pins the latest above the prompt; in `/audit denied`, `a` lets a refused host through; `/audit allow HOST [always]`; `/audit sent [N]`: what each request to the model carried |
-| `/taint` (`/trust`) | whether the session read untrusted content, from where, and what that changes |
+| `/taint` (`/trust`) | whether the session read untrusted content, from where, and what that changes; `/taint off` stops it asking, `/taint on` asks again |
 | `/theme` (`/themes`) | colours: dark, light, colour-blind, night (saved). See [Themes](#themes) |
 | `/output-style` (`/style`) | how it talks to you: default, explanatory, learning, or your own (saved). See [Output styles](#output-styles) |
 | `/vim` | vim keys in the prompt, on or off (saved). See [Your keys and vim mode](#your-keys-and-vim-mode) |
@@ -1836,7 +1852,9 @@ anything anywhere (`/doctor net` is the one exception, and says so).
   folder, sealed files), lists every source with its time, and what that
   changes: risky actions always ask, even with an allow rule or in auto
   mode, and cloak-agents' tools ask before sending data you didn't give.
-  Taint lasts for the session; `/new` starts a clean one.
+  Taint lasts for the session; `/new` starts a clean one. `/taint off`
+  keeps recording it but stops it asking (for unattended runs; the same
+  as `untrusted = "allow"`), and `/taint on` asks again.
 - **The exfiltration guard's question.** After taint, a request to a host
   the session hasn't used yet asks when it carries random-looking data
   that came from nowhere the session read, or distinctive text read on

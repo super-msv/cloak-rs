@@ -325,6 +325,21 @@ impl Provider for OpenAi {
         &self.name
     }
 
+    /// OpenRouter lists each model's `context_length` (at `/models`).
+    async fn window(&self, model: &str) -> Option<u64> {
+        if !self.base_url.contains("openrouter.ai") {
+            return None;
+        }
+        let url = format!("{}/models", self.base_url);
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.transport.get(&url, &self.headers, 16 << 20),
+        )
+        .await
+        .ok()??;
+        context_length(&serde_json::from_slice(&body).ok()?, model)
+    }
+
     async fn send(
         &self,
         request: &Request<'_>,
@@ -341,8 +356,44 @@ impl Provider for OpenAi {
     }
 }
 
+/// `model`'s context length in a `/models` list (OpenRouter's
+/// `context_length`, or vLLM's `max_model_len`).
+fn context_length(list: &Value, model: &str) -> Option<u64> {
+    let m = list["data"]
+        .as_array()?
+        .iter()
+        .find(|m| m["id"].as_str() == Some(model))?;
+    m["context_length"]
+        .as_u64()
+        .or_else(|| m["max_model_len"].as_u64())
+        .or_else(|| {
+            m.pointer("/top_provider/context_length")
+                .and_then(Value::as_u64)
+        })
+        .filter(|n| *n > 0)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn context_lengths_from_the_model_list() {
+        let list = json!({"data": [
+            {"id": "deepseek/deepseek-v4", "context_length": 1_048_576},
+            {"id": "local", "max_model_len": 32768},
+            {"id": "nested", "top_provider": {"context_length": 65536}},
+            {"id": "zero", "context_length": 0},
+        ]});
+        assert_eq!(
+            context_length(&list, "deepseek/deepseek-v4"),
+            Some(1_048_576)
+        );
+        assert_eq!(context_length(&list, "local"), Some(32768));
+        assert_eq!(context_length(&list, "nested"), Some(65536));
+        assert_eq!(context_length(&list, "zero"), None);
+        assert_eq!(context_length(&list, "missing"), None);
+        assert_eq!(context_length(&json!({}), "x"), None);
+    }
     use super::*;
     use crate::model::ToolSpec;
     use crate::model::transport::Recorded;

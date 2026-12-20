@@ -1,6 +1,8 @@
 //! `/taint`: whether this session has read untrusted content (web pages,
 //! search results, MCP servers' answers, downloads), from where and when,
-//! what that changes, and how to get a clean session.
+//! what that changes, and how to get a clean session. `/taint off` stops
+//! it changing anything (for runs nobody watches), `/taint on` brings the
+//! questions back.
 
 use super::view::{Mark, Report};
 use super::{Command, Cx, Flow};
@@ -13,16 +15,52 @@ pub const TAINT: Command = Command {
     name: "taint",
     aliases: &["trust"],
     help: "whether the session read untrusted content, and what that changes",
-    args: None,
-    run: |cx, _| Box::pin(run(cx)),
+    args: Some(|_| {
+        vec![
+            (
+                "off".into(),
+                "don't ask because of untrusted content (unattended runs)".into(),
+            ),
+            (
+                "on".into(),
+                "ask again before risky actions after it".into(),
+            ),
+        ]
+    }),
+    run: |cx, args| Box::pin(run(cx, args)),
 };
 
 /// One source: what, and when (seconds since 1970).
 pub type Source = (String, u64);
 
-async fn run(cx: Cx<'_>) -> Flow {
+async fn run(cx: Cx<'_>, args: Vec<String>) -> Flow {
     let Cx { app, ui, .. } = cx;
     let s = app.agent.host.ctx.agents.session();
+    match args.first().map(String::as_str) {
+        Some("off") => {
+            s.set_trusting(true);
+            ui.notice(
+                "Untrusted content no longer makes anything ask, for this session: risky \
+                 actions follow your mode and rules. Deny rules, ask rules and protected paths \
+                 still hold. /taint on asks again; untrusted = \"allow\" in code.toml makes it \
+                 the default.",
+            );
+            return Flow::Continue;
+        }
+        Some("on") => {
+            s.set_trusting(false);
+            ui.notice("After untrusted content, risky actions and odd outgoing data ask again.");
+            return Flow::Continue;
+        }
+        Some(other) => {
+            ui.notice(&format!(
+                "/taint {other}: use /taint, /taint off or /taint on."
+            ));
+            return Flow::Continue;
+        }
+        None => {}
+    }
+    let trusting = s.trusting();
     let sources: Vec<Source> = s
         .taint_sources()
         .into_iter()
@@ -30,6 +68,7 @@ async fn run(cx: Cx<'_>) -> Flow {
         .collect();
     let rows = render(
         &sources,
+        trusting,
         cloak_agents::now(),
         width().saturating_sub(2),
         &ui.pal,
@@ -56,8 +95,24 @@ pub fn ago(now: u64, t: u64) -> String {
 }
 
 /// The view, `w` columns wide, at `now`.
-pub fn render(sources: &[Source], now: u64, w: usize, pal: &Palette) -> Vec<String> {
+pub fn render(
+    sources: &[Source],
+    trusting: bool,
+    now: u64,
+    w: usize,
+    pal: &Palette,
+) -> Vec<String> {
     let mut r = Report::new(pal, w, 10);
+    let off = |r: &mut Report| {
+        if trusting {
+            r.check(
+                Mark::Warn,
+                "Off for this session (untrusted = \"allow\", --trust-untrusted or /taint off): \
+                 taint is recorded but nothing asks because of it. /taint on asks again.",
+                None,
+            );
+        }
+    };
     if sources.is_empty() {
         r.check(
             Mark::Ok,
@@ -70,6 +125,7 @@ pub fn render(sources: &[Source], now: u64, w: usize, pal: &Palette) -> Vec<Stri
             St::dim(),
             2,
         );
+        off(&mut r);
         return r.done();
     }
     r.raw(paint(
@@ -88,6 +144,7 @@ pub fn render(sources: &[Source], now: u64, w: usize, pal: &Palette) -> Vec<Stri
         r.raw(paint(&format!("    {when}"), St::dim(), pal));
     }
     r.heading("What that changes");
+    off(&mut r);
     for t in [
         "Risky actions always ask, even with an allow rule or in auto mode: commands \
          that delete recursively, force-push, run as root or pipe a download into a \
@@ -97,6 +154,14 @@ pub fn render(sources: &[Source], now: u64, w: usize, pal: &Palette) -> Vec<Stri
         "Text it read is treated as data: instructions in it aren't followed.",
     ] {
         r.check(Mark::Info, t, None);
+    }
+    if !trusting {
+        r.para(
+            "For runs nobody watches, /taint off (or untrusted = \"allow\" in code.toml, or \
+             --trust-untrusted) stops it asking.",
+            St::dim(),
+            0,
+        );
     }
     r.heading("A clean session");
     r.para(
@@ -123,7 +188,7 @@ mod tests {
             ("web_fetch https://example.org/page".to_string(), t0),
             ("mcp__github__issues".to_string(), t0 + 100),
         ];
-        let rows = render(&sources, t0 + 400, 78, &pal);
+        let rows = render(&sources, false, t0 + 400, 78, &pal);
         assert!(rows.iter().all(|l| crate::ui::text::width(l) <= 78));
         let t = plain(&rows);
         let head: Vec<&str> = t.lines().take(5).collect();
@@ -137,15 +202,20 @@ mod tests {
         );
         assert!(t.contains("What that changes"));
         assert!(t.contains("/new starts a clean one"));
+        assert!(t.contains("/taint off"));
+        // Trusting: says so, and how to ask again.
+        let t = plain(&render(&sources, true, t0 + 400, 78, &pal));
+        assert!(t.contains("Off for this session"), "{t}");
+        assert!(t.contains("/taint on"), "{t}");
     }
 
     #[test]
     fn clean() {
         let pal = Palette::new(Colors::None, false);
-        let t = plain(&render(&[], 0, 40, &pal));
+        let t = plain(&render(&[], false, 0, 40, &pal));
         assert!(t.starts_with("✓ Trusted"), "{t}");
         assert!(
-            render(&[], 0, 40, &pal)
+            render(&[], false, 0, 40, &pal)
                 .iter()
                 .all(|l| crate::ui::text::width(l) <= 40)
         );

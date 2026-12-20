@@ -71,30 +71,47 @@ fn model_requests_dont_name_cloak() {
     // Waits a minute at most: if the program never asks, the test fails
     // instead of hanging.
     l.set_nonblocking(true).unwrap();
+    // Every request is answered with an error; the chat request (a POST)
+    // ends the wait. Before it may come a GET of the model list (for the
+    // context window), which must be just as quiet.
     let got = std::thread::spawn(move || {
         let start = std::time::Instant::now();
-        let mut s = loop {
-            match l.accept() {
-                Ok((s, _)) => break s,
+        let mut heads = Vec::new();
+        loop {
+            let mut s = match l.accept() {
+                Ok((s, _)) => s,
                 Err(_) if start.elapsed() < std::time::Duration::from_secs(60) => {
-                    std::thread::sleep(std::time::Duration::from_millis(50))
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
                 }
-                Err(e) => return format!("no request came: {e}"),
+                Err(e) => {
+                    heads.push(format!("no request came: {e}"));
+                    return heads;
+                }
+            };
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
             }
-        };
-        s.set_nonblocking(false).unwrap();
-        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .unwrap();
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            match s.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            let _ = s.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+            let all = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+            // The headers (the body, the system prompt, may well say cloak).
+            let head = all.split("\r\n\r\n").next().unwrap().to_string();
+            let post = head.starts_with("post ");
+            heads.push(head);
+            if post {
+                return heads;
             }
         }
-        let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n");
-        String::from_utf8_lossy(&buf).to_ascii_lowercase()
     });
     std::fs::write(
         e.config.join("code.toml"),
@@ -105,19 +122,21 @@ fn model_requests_dont_name_cloak() {
     )
     .unwrap();
     let out = run(&e, &["-p", "hi"], &[]);
-    let all = got.join().unwrap();
+    let heads = got.join().unwrap();
     assert!(
-        !all.starts_with("no request came"),
-        "{all}; the program said: {}",
+        heads.last().is_some_and(|h| h.starts_with("post ")),
+        "{heads:?}; the program said: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // The headers (the body, the system prompt, may well say cloak).
-    let head = all.split("\r\n\r\n").next().unwrap().to_string();
-    assert!(head.starts_with("post "), "{head}");
-    for h in ["x-title", "http-referer", "user-agent"] {
-        assert!(!head.contains(&format!("\r\n{h}:")), "{h} sent: {head}");
+    for head in &heads {
+        for h in ["x-title", "http-referer", "user-agent", "authorization"] {
+            if h == "authorization" && head.starts_with("post ") {
+                continue;
+            }
+            assert!(!head.contains(&format!("\r\n{h}:")), "{h} sent: {head}");
+        }
+        assert!(!head.contains("cloak"), "{head}");
     }
-    assert!(!head.contains("cloak"), "{head}");
 }
 
 /// `--debug-file` says its log is plain text, and with `--ephemeral`

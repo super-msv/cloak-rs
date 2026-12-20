@@ -84,6 +84,17 @@ pub trait Transport: Send + Sync {
 
     /// How requests travel, for the status line ("local", "VPN", "Tor"...).
     fn route_label(&self) -> String;
+
+    /// GETs `url`: its body, up to `limit` bytes (`None`: it failed, or
+    /// this transport doesn't GET).
+    async fn get(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _limit: usize,
+    ) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// HTTP over a [`Route`].
@@ -232,6 +243,59 @@ pub fn chain(e: &dyn std::error::Error) -> String {
 
 #[async_trait::async_trait]
 impl Transport for HttpTransport {
+    async fn get(&self, url: &str, headers: &[(String, String)], limit: usize) -> Option<Vec<u8>> {
+        let permit = match &self.meter {
+            Some(m) => Some(m.permit_as("GET", url, &self.route).ok()?),
+            None => None,
+        };
+        let fail = |p: Option<Permit>, n: u64, why: &str| {
+            if let Some(p) = p {
+                p.fail(n, why);
+            }
+        };
+        let client = match self.route.client().await {
+            Ok(c) => c,
+            Err(e) => {
+                fail(permit, 0, &e);
+                return None;
+            }
+        };
+        let mut req = client.get(url);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let mut resp = match req.send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                fail(permit, 0, &format!("HTTP {}", r.status().as_u16()));
+                return None;
+            }
+            Err(e) => {
+                fail(permit, 0, &chain(&e));
+                return None;
+            }
+        };
+        let mut body = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(b)) if body.len() + b.len() <= limit => body.extend_from_slice(&b),
+                Ok(Some(_)) => {
+                    fail(permit, body.len() as u64, "too big");
+                    return None;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    fail(permit, body.len() as u64, &chain(&e));
+                    return None;
+                }
+            }
+        }
+        if let Some(p) = permit {
+            p.finish(body.len() as u64);
+        }
+        Some(body)
+    }
+
     async fn post(
         &self,
         url: &str,

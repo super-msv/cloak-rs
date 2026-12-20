@@ -543,6 +543,21 @@ impl SessionsConfig {
     }
 }
 
+/// What reading untrusted content (web pages, search results, MCP
+/// servers' answers) changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Untrusted {
+    /// Risky actions ask, even in auto mode, and the exfiltration guard
+    /// asks before odd data goes to a new host.
+    #[default]
+    Ask,
+    /// Taint is recorded (`/taint` shows it) but changes nothing: for
+    /// unattended runs. Deny rules, ask rules and protected paths still
+    /// hold, and the guard still blocks credentials.
+    Allow,
+}
+
 /// Everything in `code.toml`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -619,6 +634,11 @@ pub struct Config {
     /// instruction files). Set from the command line only.
     #[serde(skip)]
     pub safe_mode: bool,
+    /// What reading untrusted content changes: `ask` (risky actions and
+    /// odd outgoing data ask) or `allow` (only recorded, for runs nobody
+    /// watches). Only your own code.toml or `--trust-untrusted` sets it.
+    #[serde(default)]
+    pub untrusted: Untrusted,
     /// Memory.
     #[serde(default)]
     pub memory: MemoryConfig,
@@ -1330,6 +1350,10 @@ provider = "ollama"          # which provider to use (see [providers] below)
 # model = "qwen3-coder"      # overrides the provider's model
 effort = "medium"            # low, medium, high, xhigh, max
 mode = "ask"                 # ask, accept-edits, auto, plan
+# untrusted = "ask"          # after web pages, search results or MCP answers:
+#                            # "ask" before risky actions and odd outgoing
+#                            # data, even in auto mode; "allow" only records
+#                            # it (/taint), for runs nobody watches
 # direct = false             # cloud models directly, not through the VPN/Tor
 # statusline = "my-status"   # its first line replaces the footer's second row:
 #                            # gets the session as JSON on stdin, runs sandboxed

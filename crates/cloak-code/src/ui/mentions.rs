@@ -155,7 +155,7 @@ pub fn explain(host: &ToolHost, path: &Path) -> (permissions::Why, String) {
         risky,
         protected,
     };
-    let w = permissions::explain(host.mode(), &host.rules_now(), host.is_tainted(), &call);
+    let w = permissions::explain(host.mode(), &host.rules_now(), host.taint_asks(), &call);
     (w, subject)
 }
 

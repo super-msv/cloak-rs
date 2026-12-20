@@ -46,6 +46,8 @@ pub struct Flags {
     pub agent: Option<String>,
     /// `--safe-mode`.
     pub safe_mode: bool,
+    /// `--trust-untrusted`.
+    pub trust_untrusted: bool,
     /// `--offline`.
     pub offline: bool,
     /// `--plugin-dir`: plugin folders loaded for this session.
@@ -306,6 +308,9 @@ pub fn load_config(user: &Path, cwd: &Path, f: &Flags) -> Result<(Config, Vec<St
         (config, warnings)
     };
     config.safe_mode = f.safe_mode;
+    if f.trust_untrusted {
+        config.untrusted = config::Untrusted::Allow;
+    }
     if f.offline {
         config.offline = true;
     }
