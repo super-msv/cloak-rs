@@ -19,12 +19,15 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crossterm::cursor::{Hide, MoveToColumn, MoveUp, Show};
+use crossterm::cursor::{Hide, MoveTo, MoveToColumn, MoveUp, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use crossterm::terminal::{self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
+use crossterm::terminal::{
+    self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen,
+    LeaveAlternateScreen,
+};
 
 use super::text;
 
@@ -128,8 +131,15 @@ fn enter(enhanced: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The alternate screen is up (a full-screen view): whatever ends or
+/// suspends the session leaves it first, so the scrollback comes back.
+static ALT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn leave(enhanced: bool) {
     let mut out = std::io::stdout();
+    if ALT.swap(false, Ordering::SeqCst) {
+        let _ = crossterm::execute!(out, LeaveAlternateScreen);
+    }
     if enhanced {
         let _ = crossterm::execute!(out, PopKeyboardEnhancementFlags);
     }
@@ -204,6 +214,9 @@ pub struct Screen {
     /// What's drawn, to draw again after printing above it.
     frame: Vec<String>,
     frame_cursor: Option<(usize, usize)>,
+    /// A full-screen view is up (the alternate screen): what's printed
+    /// meanwhile waits here, printed into the scrollback when it closes.
+    full: Option<Vec<String>>,
 }
 
 impl Screen {
@@ -223,7 +236,72 @@ impl Screen {
             drawn_at: 0,
             frame: Vec::new(),
             frame_cursor: None,
+            full: None,
         }
+    }
+
+    /// Whether a full-screen view is up.
+    pub fn is_full(&self) -> bool {
+        self.full.is_some()
+    }
+
+    /// Draws `rows` over the whole screen (the alternate one, entered the
+    /// first time: the session's scrollback and bottom area wait under
+    /// it, untouched), the cursor hidden.
+    pub fn draw_full(&mut self, rows: &[String]) {
+        if !self.fancy {
+            return;
+        }
+        let mut buf = Vec::new();
+        if self.full.is_none() {
+            self.clear(&mut buf, size().0);
+            self.full = Some(Vec::new());
+        }
+        // Entered again after something left it (an editor, ctrl+z).
+        if !ALT.swap(true, Ordering::SeqCst) {
+            let _ = crossterm::queue!(buf, EnterAlternateScreen);
+        }
+        let (w, h) = size();
+        let _ = crossterm::queue!(buf, BeginSynchronizedUpdate, Hide, MoveTo(0, 0));
+        let shown: Vec<String> = rows
+            .iter()
+            .take(h)
+            .map(|r| {
+                let r = cloak_reqwest::safe::styled(r).into_owned();
+                if text::width(&r) >= w {
+                    text::truncate(&text::strip_ansi(&r), w.saturating_sub(1))
+                } else {
+                    r
+                }
+            })
+            .collect();
+        for (i, r) in shown.iter().enumerate() {
+            let _ = crossterm::queue!(buf, MoveTo(0, i as u16), Clear(ClearType::CurrentLine));
+            buf.extend_from_slice(r.as_bytes());
+        }
+        let _ = crossterm::queue!(
+            buf,
+            MoveTo(0, shown.len() as u16),
+            Clear(ClearType::FromCursorDown),
+            EndSynchronizedUpdate
+        );
+        let _ = self.out.write_all(&buf);
+        let _ = self.out.flush();
+    }
+
+    /// Closes the full-screen view: back to the session as it was, then
+    /// what was printed meanwhile.
+    pub fn leave_full(&mut self) {
+        let Some(held) = self.full.take() else {
+            return;
+        };
+        if ALT.swap(false, Ordering::SeqCst) {
+            let _ = crossterm::execute!(self.out, LeaveAlternateScreen, Show);
+        }
+        self.widths.clear();
+        self.frame.clear();
+        self.frame_cursor = None;
+        self.print(&held);
     }
 
     /// A screen writing into a buffer, and the buffer: for tests.
@@ -272,6 +350,10 @@ impl Screen {
         if lines.is_empty() {
             return;
         }
+        if let Some(held) = &mut self.full {
+            held.extend_from_slice(lines);
+            return;
+        }
         let mut buf = Vec::new();
         if self.fancy {
             let _ = crossterm::queue!(buf, BeginSynchronizedUpdate, Hide);
@@ -298,6 +380,7 @@ impl Screen {
         if !self.fancy {
             return;
         }
+        self.leave_full();
         let mut buf = Vec::new();
         let _ = crossterm::queue!(buf, BeginSynchronizedUpdate, Hide);
         self.clear(&mut buf, size().0);
@@ -359,7 +442,7 @@ impl Screen {
 
     /// Clears the bottom area and forgets it.
     pub fn take_down(&mut self) {
-        if !self.fancy {
+        if !self.fancy || self.full.is_some() {
             return;
         }
         let mut buf = Vec::new();
@@ -375,5 +458,34 @@ impl Screen {
     /// cleared, or the shell drew over it).
     pub fn forget(&mut self) {
         self.widths.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A full-screen view: the alternate screen, what's printed meanwhile
+    /// held, and printed into the scrollback once it closes.
+    #[test]
+    fn full_screen_holds_prints() {
+        fix_size(Some((40, 10)));
+        let (mut s, out) = Screen::capture(true);
+        s.draw(vec!["prompt".into()], None);
+        s.draw_full(&["⎿ explore · running".into(), "  reading".into()]);
+        assert!(s.is_full());
+        s.print(&["the main agent said".into()]);
+        let during = out.text();
+        assert!(during.contains("\x1b[?1049h"), "{during:?}");
+        assert!(during.contains("explore"));
+        assert!(!during.contains("the main agent said"));
+        s.draw(vec!["prompt".into()], None);
+        assert!(!s.is_full());
+        let after = out.text();
+        let left = after
+            .find("\x1b[?1049l")
+            .expect("left the alternate screen");
+        assert!(after[left..].contains("the main agent said"), "{after:?}");
+        fix_size(None);
     }
 }

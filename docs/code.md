@@ -106,6 +106,11 @@ mode = "ask"                 # ask, accept-edits, auto, plan
 #                            # "ask" before risky actions and odd outgoing
 #                            # data, even in auto mode; "allow" only records
 #                            # it (/taint), for runs nobody watches
+# ask_timeout = "5m"         # a permission question nobody answers counts as
+#                            # "no" after this, and the run carries on
+#                            # (unset: waits)
+# question_timeout = "30m"   # the model's own questions: unanswered, left to
+#                            # its judgment after this (unset: waits)
 # direct = false             # cloud models directly, not through the VPN/Tor
 # statusline = "my-status"   # its first line replaces the footer's second row:
 #                            # gets the session as JSON on stdin, runs sandboxed
@@ -869,6 +874,17 @@ credentials all still hold. A project's `.cloak/code.toml` can't set it.
 untrusted = "allow"   # default "ask"
 ```
 
+A question can also stop a run nobody watches. With `ask_timeout = "5m"`
+in your code.toml (or `--ask-timeout 5m`), a permission question left
+unanswered that long counts as "no": the model is told nobody answered
+in time and carries on without it, and the transcript shows `✗ No: no
+answer within 5m`. The model's own questions to you (its multiple
+choice, a plan waiting for approval) are apart: they wait however long
+it takes unless you set `question_timeout` (or `--question-timeout`),
+after which a question is left to the model's judgment and a plan stays
+a plan. While a question is up, a line under it counts down. Unset (the
+default), both wait for you. A project's settings can't set either.
+
 With `-p` nobody can answer, so anything that would ask is refused (and
 the model is told why).
 
@@ -1584,12 +1600,15 @@ true of `-p` text output too (JSON output is exact, escaped by JSON).
   allow the exact rule shown for this session) or `n`; the third choice
   asks what it should do instead.
 - After each turn, one line sums it up: how long it took, the tools run,
-  tokens in (how many came from the prompt cache) and out, what it cost,
+  new tokens in, then (+ cached) how many more were read from the prompt
+  cache (each request sends the conversation again, mostly from the
+  cache, so this grows fast and isn't the context's size: `context N%`
+  in the footer is), tokens out, what it cost,
   the route, the bytes sent to the model's provider and how many secret
   values were redacted from tool output:
 
   ```text
-  ✓ 41s · 5 tools · ↑ 18.2k (12k cached) ↓ 1.4k · ≈$0.031 · VPN ch · 412 KB sent to anthropic · 0 redacted
+  ✓ 41s · 5 tools · ↑ 6.2k (+12k cached) ↓ 1.4k · ≈$0.031 · VPN ch · 412 KB sent to anthropic · 0 redacted
   ```
 
   The cost comes from a price table bundled with cloak-code (Anthropic's and Google's Gemini APIs for now; nothing is fetched), and isn't shown for models it
@@ -2807,10 +2826,12 @@ false` waits for your next message instead). The model waits for one
 They're listed under the prompt, with running commands, as above:
 finished ones stay for half a minute, `/agents` lists the whole session's.
 ↓ on an empty prompt (or `/agents`) puts the keys on the list. Enter
-opens a live view of one above the prompt, the way `attach` shows a
+opens a live view of one over the whole screen, the way `attach` shows a
 background session: its task, its words as they stream, each tool call
 and the start of its result; ↑↓ and pgup/pgdn scroll (it follows the end
-until you scroll up), `s` stops it, esc goes back. A row says when a
+until you scroll up), `s` stops it, esc goes back to the session as it
+was (what the main agent printed meanwhile follows). A question for you
+comes first: the view steps aside while it's up. A row says when a
 model has sent nothing for a while (`no reply for 90s`), so an agent
 waiting its turn at a local server that serves one request at a time
 looks different from one that's stuck.

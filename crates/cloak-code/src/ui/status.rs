@@ -50,8 +50,12 @@ pub struct Facts {
     /// Where older turns are summarized on their own, in percent (None:
     /// never, or not known): the context part warns before it.
     pub compact_pct: Option<u64>,
-    /// Input tokens so far (cache reads included).
+    /// Input tokens so far, summed over every request (cache reads
+    /// included): what's billed, not how full the context is.
     pub tokens_in: u64,
+    /// Of those, read from the provider's cache: every request sends the
+    /// conversation again, so this grows fastest.
+    pub tokens_cached: u64,
     /// Output tokens so far.
     pub tokens_out: u64,
     /// What the session cost so far, if known.
@@ -260,8 +264,15 @@ fn tokens(f: &Facts, pal: &Palette) -> Option<String> {
             Some(c) if c > 0.0 => format!(" {}", prices::label(Some(c))),
             _ => String::new(),
         };
+        // The conversation goes again with each request, mostly from the
+        // cache: shown apart, so ↑ isn't read as the context's size.
+        let cached = match f.tokens_cached {
+            0 => String::new(),
+            c => format!(" (+{} cached)", short(c)),
+        };
+        let fresh = f.tokens_in.saturating_sub(f.tokens_cached);
         text::paint(
-            &format!("↑{} ↓{}{cost}", short(f.tokens_in), short(f.tokens_out)),
+            &format!("↑{}{cached} ↓{}{cost}", short(fresh), short(f.tokens_out)),
             St::dim(),
             pal,
         )
@@ -392,6 +403,7 @@ impl Facts {
                 .compact_at(crate::agent::COMPACT_AT)
                 .map(|f| (f * 100.0).round() as u64),
             tokens_in: u.input + u.cache_read + u.cache_write,
+            tokens_cached: u.cache_read,
             tokens_out: u.output,
             cost: None,
             effort: a.effort.map(|e| e.as_str().to_string()),
@@ -424,6 +436,19 @@ mod tests {
 
     fn plain() -> Palette {
         Palette::new(Colors::None, false)
+    }
+
+    #[test]
+    fn cache_reads_show_apart() {
+        let f = Facts {
+            tokens_in: 32_000_000,
+            tokens_cached: 31_000_000,
+            tokens_out: 20_000,
+            cost: None,
+            ..facts()
+        };
+        let t = tokens(&f, &plain()).unwrap();
+        assert_eq!(t, "↑1M (+31M cached) ↓20k");
     }
 
     #[test]

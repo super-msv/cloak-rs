@@ -5,8 +5,9 @@
 //! for the model`, `streaming`, `running Grep x`, `no reply for 90s`),
 //! its time, tool calls, tokens and route; finished ones stay a little
 //! while, `/agents` lists them all. ↓ on an empty prompt moves the keys
-//! into the list: enter opens a live view of one (its transcript as it
-//! comes, as `attach` shows a background session), `s` stops it, `b`
+//! into the list: enter opens a live view of one, over the whole screen
+//! (its transcript as it comes, as `attach` shows a background session;
+//! esc goes back to the session as it was), `s` stops it, `b`
 //! sends a foreground agent to the background. Ctrl+b during a turn
 //! sends the foreground agents and commands there.
 //!
@@ -1145,6 +1146,11 @@ fn send_back(ui: &mut Ui, t: &Target) {
     ui.editor.hint = Some(said);
 }
 
+/// The live view's text rows: the whole screen less its title and keys.
+pub fn watch_room() -> usize {
+    super::term::size().1.saturating_sub(2).max(4)
+}
+
 /// A key for the list or the live view. Returns whether it took it (else
 /// the editor gets it). ↓ on an empty prompt moves the keys into the
 /// list.
@@ -1153,7 +1159,7 @@ pub fn key(ui: &mut Ui, k: &KeyEvent) -> bool {
         return false;
     }
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-    let room = super::viewer::room();
+    let room = watch_room();
     if let Some(w) = &mut ui.agents.watch {
         if ctrl {
             return false;

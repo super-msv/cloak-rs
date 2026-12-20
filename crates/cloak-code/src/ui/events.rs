@@ -575,6 +575,7 @@ pub fn show(ui: &mut Ui, mut ev: UiEvent) {
                 (None, None) => Permission::new(&ask.rule),
             };
             ui.overlay = Overlay::Ask(Box::new(ask), p);
+            ui.asked_at = Some(std::time::Instant::now());
             ui.spinner = None;
         }
         UiEvent::Question(q) => {
@@ -592,6 +593,7 @@ pub fn show(ui: &mut Ui, mut ev: UiEvent) {
             window,
         } => {
             ui.facts.tokens_in = total.input + total.cache_read + total.cache_write;
+            ui.facts.tokens_cached = total.cache_read;
             ui.facts.tokens_out = total.output;
             ui.facts.context_pct = (context * 100).checked_div(window).unwrap_or(0);
             // The model it's under (the claude CLI says only once it runs).
@@ -1094,6 +1096,76 @@ mod tests {
             assert!(text::width(l) <= 50, "{l}");
         }
         super::super::term::fix_size(None);
+    }
+
+    /// `ask_timeout`: a question nobody answers counts as no, saying why,
+    /// and the next one waiting comes up with its own clock.
+    #[test]
+    fn unanswered_questions_time_out_as_no() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ui, out) = Ui::for_test(host(dir.path()), false);
+        ui.ask_timeout = Some(std::time::Duration::from_secs(300));
+        let ask = |tx| {
+            UiEvent::Ask(Ask {
+                tool: "shell".into(),
+                summary: "Shell rm -rf build".into(),
+                reason: "deletes recursively".into(),
+                preview: None,
+                detail: None,
+                rule: "shell(rm -rf build)".into(),
+                egress: None,
+                host: None,
+                reply: tx,
+            })
+        };
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        show(&mut ui, ask(tx));
+        show(&mut ui, ask(tx2));
+        // Not yet.
+        ui.expire_question();
+        assert!(rx.try_recv().is_err());
+        // Five minutes on.
+        ui.asked_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(301));
+        ui.expire_question();
+        let Ok(Answer::No(Some(why))) = rx.try_recv() else {
+            panic!("not answered no");
+        };
+        assert!(why.contains("no answer within 5m"), "{why}");
+        assert!(out.text().contains("✗ No: no answer within 5m"));
+        // The second is up, its clock just started.
+        assert!(matches!(ui.overlay, Overlay::Ask(..)));
+        ui.expire_question();
+        assert!(rx2.try_recv().is_err());
+    }
+
+    /// The model's own questions have their own timeout: `ask_timeout`
+    /// alone leaves them waiting.
+    #[test]
+    fn the_models_questions_wait_apart() {
+        use crate::tools::interact::{Purpose, Question, Reply};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ui, _out) = Ui::for_test(host(dir.path()), false);
+        ui.ask_timeout = Some(std::time::Duration::from_secs(300));
+        let q = |tx| Question {
+            purpose: Purpose::Ask,
+            title: "Which?".into(),
+            body: None,
+            choices: Vec::new(),
+            other: None,
+            reply: tx,
+        };
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        show(&mut ui, UiEvent::Question(q(tx)));
+        ui.asked_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(3600));
+        ui.expire_question();
+        assert!(rx.try_recv().is_err(), "ask_timeout doesn't cover it");
+        ui.question_timeout = Some(std::time::Duration::from_secs(1800));
+        ui.expire_question();
+        let Ok(Reply::Typed(t)) = rx.try_recv() else {
+            panic!("not left to its judgment");
+        };
+        assert!(t.contains("judgment"), "{t}");
     }
 
     /// Through the event: no mode, rules, taint or sandbox lines, the

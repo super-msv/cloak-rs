@@ -209,7 +209,14 @@ mod sandboxed {
             .await
             .unwrap();
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        // The sandbox's own warnings (a nearly full disk) aren't the
+        // command's.
+        for line in String::from_utf8_lossy(&out.stderr).lines() {
+            if !line.starts_with("cloak-code sandbox: warning") {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
         (out.status.code().unwrap_or(-1), text)
     }
 

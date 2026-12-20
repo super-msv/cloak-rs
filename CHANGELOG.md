@@ -3,6 +3,29 @@
 What changed in each release of cloak, newest first. Every crate, the
 Python package and the desktop app share one version number.
 
+## 0.8.2 (2026-12-19)
+
+- **cloak code:** `ask_timeout = "5m"` in code.toml (or `--ask-timeout
+  5m`): a question nobody answers in that long counts as "no", and the
+  run carries on without it, so a blocker in the middle of the night
+  doesn't stall an unattended run. A countdown shows under the question.
+  Off by default. The model's own questions (and plan approvals) have
+  their own `question_timeout` (`--question-timeout`), also off: set
+  only `ask_timeout`, and they still wait for you.
+- **cloak code:** the codex CLI's standalone install (`~/.local/bin/codex`
+  linking into `~/.codex/packages/…`) starts again: the CLI runs by its
+  real path, with its package's files readable in its sandbox.
+- **cloak code:** a subagent's live view (enter on it in the list) takes
+  the whole screen instead of a small panel above the prompt; esc brings
+  the session back as it was.
+- **cloak code:** the footer and the line after each turn show input
+  read from the prompt cache apart (`↑ 6.2k (+12k cached)`): every
+  request sends the conversation again, so the cached count grows fast
+  and was easy to mistake for the context's size.
+- **cloak-web:** a connection that takes as long as the whole request
+  is reported as a timeout, not a network error (a request's connect
+  limit only applies when it's shorter than the request's own).
+
 ## 0.8.1 (2026-12-19)
 
 ### Added

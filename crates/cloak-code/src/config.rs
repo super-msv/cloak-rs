@@ -558,6 +558,40 @@ pub enum Untrusted {
     Allow,
 }
 
+/// A length of time (`5m`, `90s`, `1h`; a bare number is seconds), in
+/// seconds.
+pub fn parse_secs(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    let (num, unit) = t
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or((t, ""), |i| t.split_at(i));
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("`{text}` isn't a length of time (like 90s, 5m, 1h)"))?;
+    let unit = match unit.trim() {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        _ => return Err(format!("`{text}`: use s, m or h")),
+    };
+    Ok(n.saturating_mul(unit))
+}
+
+/// [`parse_secs`] for serde: a string, or a number of seconds.
+fn duration_secs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Text {
+        Secs(u64),
+        Words(String),
+    }
+    match Option::<Text>::deserialize(d)? {
+        None => Ok(None),
+        Some(Text::Secs(n)) => Ok(Some(n)),
+        Some(Text::Words(w)) => parse_secs(&w).map(Some).map_err(serde::de::Error::custom),
+    }
+}
+
 /// Everything in `code.toml`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -639,6 +673,18 @@ pub struct Config {
     /// watches). Only your own code.toml or `--trust-untrusted` sets it.
     #[serde(default)]
     pub untrusted: Untrusted,
+    /// How long a permission question waits for you before it counts as "no" (`5m`,
+    /// `1h`): the run carries on without what it asked for. Unset: it
+    /// waits until you answer. Only your own code.toml or
+    /// `--ask-timeout` sets it.
+    #[serde(default, deserialize_with = "duration_secs")]
+    pub ask_timeout: Option<u64>,
+    /// The same for the model's own questions to you (and a plan waiting
+    /// for approval), apart: unset, they wait however long it takes,
+    /// whatever `ask_timeout` says. One timed out is left to the model's
+    /// judgment (a plan stays a plan).
+    #[serde(default, deserialize_with = "duration_secs")]
+    pub question_timeout: Option<u64>,
     /// Memory.
     #[serde(default)]
     pub memory: MemoryConfig,
@@ -1354,6 +1400,11 @@ mode = "ask"                 # ask, accept-edits, auto, plan
 #                            # "ask" before risky actions and odd outgoing
 #                            # data, even in auto mode; "allow" only records
 #                            # it (/taint), for runs nobody watches
+# ask_timeout = "5m"         # a permission question nobody answers counts as
+#                            # "no" after this, and the run carries on
+#                            # (unset: waits)
+# question_timeout = "30m"   # the model's own questions: unanswered, left to
+#                            # its judgment after this (unset: waits)
 # direct = false             # cloud models directly, not through the VPN/Tor
 # statusline = "my-status"   # its first line replaces the footer's second row:
 #                            # gets the session as JSON on stdin, runs sandboxed
@@ -1578,6 +1629,42 @@ mod tests {
         assert!(parse("[ui]\nagents = \"above\"\n").unwrap().ui.agents == AgentsLayout::Above);
         assert!(parse("[ui]\nagents = \"sideways\"\n").is_err());
         assert_eq!(parse("").unwrap().ui.agents, AgentsLayout::Below);
+    }
+
+    #[test]
+    fn ask_timeout_and_untrusted() {
+        assert_eq!(
+            parse("ask_timeout = \"5m\"\n").unwrap().ask_timeout,
+            Some(300)
+        );
+        assert_eq!(parse("ask_timeout = 90\n").unwrap().ask_timeout, Some(90));
+        assert_eq!(
+            parse("ask_timeout = \"1h\"\n").unwrap().ask_timeout,
+            Some(3600)
+        );
+        assert!(parse("ask_timeout = \"soon\"\n").is_err());
+        assert_eq!(parse("").unwrap().ask_timeout, None);
+        assert_eq!(
+            parse("question_timeout = \"30m\"\n")
+                .unwrap()
+                .question_timeout,
+            Some(1800)
+        );
+        assert_eq!(
+            parse("ask_timeout = \"5m\"\n").unwrap().question_timeout,
+            None
+        );
+        assert_eq!(
+            parse("untrusted = \"allow\"\n").unwrap().untrusted,
+            Untrusted::Allow
+        );
+        assert_eq!(parse("").unwrap().untrusted, Untrusted::Ask);
+        // A project can't set either.
+        let mut c = Config::default();
+        let w = apply_project(&mut c, "untrusted = \"allow\"\nask_timeout = \"1m\"\n").unwrap();
+        assert_eq!(c.untrusted, Untrusted::Ask);
+        assert_eq!(c.ask_timeout, None);
+        assert_eq!(w.len(), 2);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! ([`TurnSummary`]):
 //!
 //! ```text
-//! ✓ 41s · 5 tools · ↑ 18.2k (12k cached) ↓ 1.4k · ≈$0.031 · VPN ch · 412 KB sent to anthropic · 0 redacted
+//! ✓ 41s · 5 tools · ↑ 6.2k (+12k cached) ↓ 1.4k · ≈$0.031 · VPN ch · 412 KB sent to anthropic · 0 redacted
 //! ```
 //!
 //! Costs come from the bundled price table ([`crate::model::prices`]);
@@ -186,13 +186,17 @@ impl TurnSummary {
         let input = u.input + u.cache_read + u.cache_write;
         if input + u.output > 0 {
             let cached = if u.cache_read > 0 {
-                format!(" ({} cached)", short(u.cache_read))
+                format!(" (+{} cached)", short(u.cache_read))
             } else {
                 String::new()
             };
             parts.push((
                 8,
-                dim(&format!("↑ {}{cached} ↓ {}", short(input), short(u.output))),
+                dim(&format!(
+                    "↑ {}{cached} ↓ {}",
+                    short(input - u.cache_read),
+                    short(u.output)
+                )),
             ));
         }
         if let Some(c) = self.reported {
@@ -265,13 +269,13 @@ mod tests {
         let s = summary();
         assert_eq!(
             s.line(&p, 200),
-            "✓ 41s · 5 tools · ↑ 18.2k (12k cached) ↓ 1.4k · ≈$0.031 · VPN ch · 412 KB sent to anthropic · 0 redacted"
+            "✓ 41s · 5 tools · ↑ 6.2k (+12k cached) ↓ 1.4k · ≈$0.031 · VPN ch · 412 KB sent to anthropic · 0 redacted"
         );
         // Narrow: bytes, tools, redactions go first; the time and the
         // route stay.
         assert_eq!(
             s.line(&p, 60),
-            "✓ 41s · ↑ 18.2k (12k cached) ↓ 1.4k · ≈$0.031 · VPN ch"
+            "✓ 41s · ↑ 6.2k (+12k cached) ↓ 1.4k · ≈$0.031 · VPN ch"
         );
         assert_eq!(s.line(&p, 20), "✓ 41s · VPN ch");
         for w in 5..200 {
@@ -291,7 +295,7 @@ mod tests {
         s.redactions = 2;
         assert_eq!(
             s.line(&p, 200),
-            "◼ 41s · 5 tools · ↑ 18.2k (12k cached) ↓ 1.4k · $0.012 by the CLI's count · direct · 2.4 MB to and from claude-cli · 2 redacted"
+            "◼ 41s · 5 tools · ↑ 6.2k (+12k cached) ↓ 1.4k · $0.012 by the CLI's count · direct · 2.4 MB to and from claude-cli · 2 redacted"
         );
         // In colour, the direct route is in the warning colour.
         let c = Palette::new(Colors::True, false);

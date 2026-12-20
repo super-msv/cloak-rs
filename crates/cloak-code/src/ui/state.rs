@@ -200,6 +200,12 @@ pub struct Ui {
     /// Permission questions waiting for the one shown (subagents running
     /// side by side can ask at once).
     pub asks: Vec<Ask>,
+    /// `ask_timeout`: how long a question waits before it counts as no.
+    pub ask_timeout: Option<Duration>,
+    /// `question_timeout`: the same for the model's own questions.
+    pub question_timeout: Option<Duration>,
+    /// When the question shown came up.
+    pub asked_at: Option<std::time::Instant>,
     /// The to-do list is shown in full (ctrl+t), not only its count.
     pub show_todos: bool,
     /// A turn (or something like one) is running.
@@ -390,6 +396,9 @@ impl Ui {
             host,
             overlay: Overlay::None,
             asks: Vec::new(),
+            ask_timeout: None,
+            question_timeout: None,
+            asked_at: None,
             show_todos: true,
             in_turn: false,
             history: None,

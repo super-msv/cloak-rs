@@ -154,6 +154,17 @@ pub async fn run(mut app: App, first: Option<String>) -> Result<(), String> {
         host: app.agent.host.clone(),
         overlay: Overlay::None,
         asks: Vec::new(),
+        ask_timeout: app
+            .config
+            .ask_timeout
+            .filter(|s| *s > 0)
+            .map(std::time::Duration::from_secs),
+        question_timeout: app
+            .config
+            .question_timeout
+            .filter(|s| *s > 0)
+            .map(std::time::Duration::from_secs),
+        asked_at: None,
         show_todos: true,
         in_turn: false,
         history,
@@ -336,7 +347,10 @@ pub async fn run(mut app: App, first: Option<String>) -> Result<(), String> {
             // (Not while you're typing: it waits for the prompt to be sent
             // or cleared.)
             let due = autorun::due(&ui).filter(|_| ui.editor.buf.is_empty());
-            let countdown = ui.auto.looping.is_some() && !ui.plain();
+            // A /loop's clock, or a question's ask_timeout, ticks.
+            let countdown = (ui.auto.looping.is_some() && !ui.plain())
+                || ((ui.ask_timeout.is_some() || ui.question_timeout.is_some())
+                    && !matches!(ui.overlay, Overlay::None));
             // Spinners and clocks in the agents list move.
             let animate = agents_view::animating(&ui) && !ui.plain();
             let next = tokio::select! {

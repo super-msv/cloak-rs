@@ -48,6 +48,10 @@ pub struct Flags {
     pub safe_mode: bool,
     /// `--trust-untrusted`.
     pub trust_untrusted: bool,
+    /// `--ask-timeout`, in seconds.
+    pub ask_timeout: Option<u64>,
+    /// `--question-timeout`, in seconds.
+    pub question_timeout: Option<u64>,
     /// `--offline`.
     pub offline: bool,
     /// `--plugin-dir`: plugin folders loaded for this session.
@@ -99,6 +103,9 @@ const OWN_KEYS: &[&str] = &[
     "statusline",
     "paste_chip_lines",
     "offline",
+    "untrusted",
+    "ask_timeout",
+    "question_timeout",
 ];
 
 /// `--settings`: a code.toml-like table, and warnings for what it
@@ -310,6 +317,12 @@ pub fn load_config(user: &Path, cwd: &Path, f: &Flags) -> Result<(Config, Vec<St
     config.safe_mode = f.safe_mode;
     if f.trust_untrusted {
         config.untrusted = config::Untrusted::Allow;
+    }
+    if f.ask_timeout.is_some() {
+        config.ask_timeout = f.ask_timeout;
+    }
+    if f.question_timeout.is_some() {
+        config.question_timeout = f.question_timeout;
     }
     if f.offline {
         config.offline = true;

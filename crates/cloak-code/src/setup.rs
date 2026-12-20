@@ -913,6 +913,10 @@ pub async fn build(o: Options) -> Result<App, String> {
         )
     } else if let Some(spec) = cli_spec {
         let exe = cli_backend::find(spec, pconf.path.as_deref())?;
+        // Run by its real path: a link on the way (`~/.local/bin/codex` to
+        // `~/.codex/packages/standalone/current/…`) may not exist in its
+        // sandbox, which shows only the program's own folders.
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
         // Its traffic: through the proxy, so through the VPN or Tor.
         let plan = network.plan()?;
         let route = crate::net::plan_label(&plan);
@@ -1051,6 +1055,11 @@ pub async fn build(o: Options) -> Result<App, String> {
         cpolicy
             .home_readable
             .extend(crate::external::program_dirs(&exe));
+        // A packaged install's files beside its `bin` (Codex's standalone
+        // package: `codex-resources`, `codex-path`).
+        cpolicy
+            .home_readable
+            .extend(crate::external::package_root(&exe));
         // Even unsandboxed, it gets the policy's clean environment with the
         // proxy in it: never a silent direct connection.
         let csandbox = Arc::new(Sandbox::with_level(

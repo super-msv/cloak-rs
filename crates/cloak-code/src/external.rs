@@ -175,6 +175,20 @@ pub fn program_dirs(program: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
+/// The package a program was installed in, when it marks itself as one
+/// (Codex's standalone install: `…/releases/VERSION/bin/codex`, with
+/// `codex-package.json` in `…/releases/VERSION`): its files beside `bin`
+/// are the program's too.
+pub fn package_root(program: &Path) -> Option<PathBuf> {
+    const MARKS: &[&str] = &["codex-package.json"];
+    let real = std::fs::canonicalize(program).ok()?;
+    real.ancestors()
+        .skip(1)
+        .take(3)
+        .find(|d| MARKS.iter().any(|m| d.join(m).is_file()))
+        .map(Path::to_path_buf)
+}
+
 /// A folder only this user can open.
 pub fn private_dir(p: &Path) -> Result<(), String> {
     #[allow(unused_mut)] // set only on Unix
@@ -195,6 +209,25 @@ mod tests {
         assert!(which("surely-not-a-program-here").is_none());
         let dirs = program_dirs(Path::new("/bin/sh"));
         assert!(dirs.iter().any(|d| d == Path::new("/bin")) || cfg!(windows));
+        assert_eq!(package_root(Path::new("/bin/sh")), None);
+    }
+
+    /// Codex's standalone package, reached through links: its folder.
+    #[cfg(unix)]
+    #[test]
+    fn finds_a_packages_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let rel = d.path().join("packages/standalone/releases/1.0/");
+        std::fs::create_dir_all(rel.join("bin")).unwrap();
+        std::fs::create_dir_all(rel.join("codex-resources")).unwrap();
+        std::fs::write(rel.join("codex-package.json"), "{}").unwrap();
+        std::fs::write(rel.join("bin/codex"), "").unwrap();
+        let current = d.path().join("packages/standalone/current");
+        std::os::unix::fs::symlink(&rel, &current).unwrap();
+        let link = d.path().join("codex");
+        std::os::unix::fs::symlink(current.join("bin/codex"), &link).unwrap();
+        let root = package_root(&link).unwrap();
+        assert_eq!(root, std::fs::canonicalize(&rel).unwrap());
     }
 
     #[cfg(unix)]

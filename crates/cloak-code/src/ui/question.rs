@@ -326,6 +326,7 @@ pub fn show(ui: &mut Ui, q: Question) {
     }
     let c = Choices::new(&q);
     ui.overlay = Overlay::Question(Box::new(q), c);
+    ui.asked_at = Some(std::time::Instant::now());
     ui.spinner = None;
 }
 

@@ -264,6 +264,18 @@ struct RunArgs {
     #[arg(long)]
     trust_untrusted: bool,
 
+    /// A permission question nobody answers in this long (`5m`, `1h`)
+    /// counts as "no", and the run carries on without it. Like
+    /// `ask_timeout` in code.toml.
+    #[arg(long, value_name = "TIME", value_parser = crate::config::parse_secs)]
+    ask_timeout: Option<u64>,
+
+    /// The model's own questions (and plan approvals): unanswered this
+    /// long, left to its judgment. Unset, they wait. Like
+    /// `question_timeout` in code.toml.
+    #[arg(long, value_name = "TIME", value_parser = crate::config::parse_secs)]
+    question_timeout: Option<u64>,
+
     /// Load the plugin in this folder (Claude Code's layout) for this
     /// session. Its hooks, MCP servers and commands still ask first.
     /// Repeat for more.
@@ -1347,6 +1359,8 @@ fn run_main(args: Vec<OsString>, self_prefix: &[&str]) -> i32 {
         agent: run.agent.clone(),
         safe_mode: run.safe_mode,
         trust_untrusted: run.trust_untrusted,
+        ask_timeout: run.ask_timeout,
+        question_timeout: run.question_timeout,
         offline: run.offline,
         plugin_dirs: run.plugin_dir.clone(),
         direct_commands: cli.direct_commands,

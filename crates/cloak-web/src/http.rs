@@ -344,14 +344,18 @@ impl Http {
             .basic_auth(&user, &pass);
         // No overall timeout here: `send` has one, which says it was a
         // timeout (reqwest's would read as a network error).
-        let http = reqwest::Client::builder()
+        // A connection gets 30s at most; under that, `send`'s own limit
+        // covers it (two equal limits race, and a connect timeout would read
+        // as a network error).
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(timeout.min(Duration::from_secs(30)))
             .user_agent(CHROME_UA)
             .no_proxy()
-            .proxy(proxy)
-            .build()
-            .map_err(|e| Error::Config(e.to_string()))?;
+            .proxy(proxy);
+        if timeout > CONNECT_LIMIT {
+            builder = builder.connect_timeout(CONNECT_LIMIT);
+        }
+        let http = builder.build().map_err(|e| Error::Config(e.to_string()))?;
         Ok(Client::Plain(http))
     }
 }
@@ -521,6 +525,10 @@ fn push_capped(body: &mut Vec<u8>, chunk: &[u8], max: usize) -> bool {
 /// failed (through the proxy: the VPN, Tor, or the direct connection), as
 /// opposed to the site's answer.
 pub(crate) const CONNECT_FAILED: &str = "couldn't connect: ";
+
+/// The longest a connection may take when the request's own limit is
+/// longer.
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 
 /// A sending error in one line, saying so when it was the connection.
 fn sending(connect: bool, e: impl std::error::Error) -> String {
