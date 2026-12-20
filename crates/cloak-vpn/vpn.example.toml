@@ -36,6 +36,9 @@ lists = ["ads", "threats"]
 allow = []
 deny = []
 refresh_hours = 24
+# Lists are downloaded through the VPN. With no VPN profile connected (say,
+# default = "direct"), they wait, unless this lets them come directly.
+# download_direct = false
 
 [dns]
 # How the system is pointed at cloak's DNS: "auto", "resolved",
@@ -43,6 +46,10 @@ refresh_hours = 24
 mode = "auto"
 # Servers for resolving "direct" connections' names (default: the system's).
 # direct_servers = ["192.168.1.1"]
+# cloak's own lookups before the VPN is up (providers' APIs, server names):
+# DNS over HTTPS to these resolvers, at built-in addresses (the default), or
+# ["system"] for plain DNS to the direct servers.
+# bootstrap = ["quad9", "mullvad", "cloudflare"]
 
 # VPN profiles take the cloak tools' options, without the dashes:
 # country, provider, strategy, sticky, ivpn_multihop, mullvad_owned_only…
@@ -51,7 +58,23 @@ mode = "auto"
 
 [profiles.swiss]
 country = ["ch"]
-strategy = "sticky"
+# Each site keeps its server until it has been unused for 10 minutes.
+sticky = 600
+
+# Apps: one app's route, before every rule. Matched by its path, its id
+# ("flatpak:ID", "snap:NAME", "bundle:ID") or its contents (sha256), so a
+# blocked app stays blocked when renamed or copied; a "direct" one must be
+# the very program (path or id, and its sha256 if given). `cloak app`
+# adds them at runtime and records the hash.
+[[app]]
+name = "firefox"
+path = "/usr/bin/firefox"
+route = "swiss"
+
+# [[app]]
+# name = "spotify"
+# id = "flatpak:com.spotify.Client"
+# route = "block"
 
 # Rules: the first that matches decides. Every condition given must match.
 # Conditions: hosts, programs, users, units (systemd), ips, ports.

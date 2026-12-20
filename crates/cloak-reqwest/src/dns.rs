@@ -23,8 +23,13 @@ pub enum Answer {
     ServerError(u8),
 }
 
-/// A recursive query for `name`. `None` if the name isn't valid in DNS.
+/// A recursive query for `name`. `None` if the name isn't valid in DNS,
+/// or is a Tor onion address (see [`crate::onion`]): no query for one is
+/// ever built, whichever resolver it was meant for.
 pub fn query(id: u16, name: &str, qtype: u16) -> Option<Vec<u8>> {
+    if crate::onion::is_onion(name) {
+        return None;
+    }
     let name = name.strip_suffix('.').unwrap_or(name);
     let mut msg = Vec::with_capacity(name.len() + 18);
     msg.extend_from_slice(&id.to_be_bytes());

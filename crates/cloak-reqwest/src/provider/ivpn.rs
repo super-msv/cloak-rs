@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::Deserialize;
 
-use super::{BoxFuture, Provider, country_matches};
+use super::{BoxFuture, Fetch, Provider, country_matches};
 use crate::{Endpoint, Error, Key, Result, WireGuard};
 
 const SERVERS_URL: &str = "https://api.ivpn.net/v5/servers.json";
@@ -13,6 +13,18 @@ const SERVERS_URL: &str = "https://api.ivpn.net/v5/servers.json";
 /// or upload the public half of your own key; IVPN then shows the internal IP
 /// address assigned to that key. The server list is fetched from IVPN's
 /// public API.
+///
+/// # Examples
+///
+/// ```
+/// # fn run() -> cloak_reqwest::Result<()> {
+/// use cloak_reqwest::provider::Ivpn;
+///
+/// let key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+/// // Every two-country route, entering in the US.
+/// let ivpn = Ivpn::new(key, "172.16.1.2")?.preshared_key(key)?.multihop().entry_country("US");
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Ivpn {
     private_key: Key,
@@ -115,6 +127,7 @@ impl Ivpn {
                         mtu: 1420,
                         keepalive: Some(25),
                         obfuscation: Default::default(),
+                        quantum: Default::default(),
                     },
                 });
             }
@@ -162,6 +175,7 @@ impl Ivpn {
                         mtu: 1420,
                         keepalive: Some(25),
                         obfuscation: Default::default(),
+                        quantum: Default::default(),
                     },
                 });
             }
@@ -171,15 +185,13 @@ impl Ivpn {
 }
 
 impl Provider for Ivpn {
-    fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+    fn name(&self) -> Option<&str> {
+        Some("ivpn")
+    }
+
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
         Box::pin(async move {
-            let list: ServerList = http
-                .get(SERVERS_URL)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let list: ServerList = fetch.json("ivpn", SERVERS_URL).await?;
             Ok(self.endpoints_from(list))
         })
     }
@@ -273,7 +285,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn fetches_live_server_list() {
-        let http = reqwest::Client::new();
+        let http = Fetch::direct(None).unwrap();
         let single = Ivpn::new(KEY, "172.27.1.2").unwrap();
         let endpoints = single.endpoints(&http).await.unwrap();
         assert!(endpoints.len() > 50, "{}", endpoints.len());

@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+/// A reaction to a message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reaction {
     /// The message's ID (its mailbox header's).
@@ -12,6 +13,7 @@ pub struct Reaction {
 }
 
 impl Reaction {
+    /// Checks `emoji` (one emoji, or empty to take a reaction back).
     pub fn new(to: &str, emoji: &str) -> Result<Reaction, String> {
         let r = Reaction {
             to: to.to_string(),
@@ -36,6 +38,7 @@ impl Reaction {
         id_ok && emoji_ok
     }
 
+    /// As sent (JSON).
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("json")
     }

@@ -42,6 +42,7 @@ pub struct Setting {
 }
 
 impl Setting {
+    /// As sent (JSON).
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("json")
     }
@@ -106,6 +107,17 @@ pub(crate) fn set(dir: &Path, scope: &str, secs: u64, at: u64) -> bool {
     all.insert(scope.to_string(), Kept { secs, at });
     save(dir, &all);
     old.secs != secs
+}
+
+/// Moves a conversation's timer to a new scope (a contact's key changed,
+/// see [`crate::rotate`]).
+pub(crate) fn rename(dir: &Path, old: &str, new: &str) {
+    let _lock = TIMERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load(dir);
+    if let Some(k) = all.remove(old) {
+        all.entry(new.to_string()).or_insert(k);
+        save(dir, &all);
+    }
 }
 
 /// Forgets a conversation's timer (a contact or group gone).

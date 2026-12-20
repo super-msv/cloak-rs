@@ -2,6 +2,8 @@
 
 use clap::Args;
 
+/// The blocking options of `cloak run` and `cloak socks` (`--block`,
+/// `--block-list`, `--allow`, `--deny`), for clap.
 #[derive(Args, Debug, Clone, Default)]
 pub struct BlockArgs {
     /// Block lookups of domains on these lists: `default` (ads, trackers,
@@ -39,6 +41,7 @@ pub struct BlockArgs {
 }
 
 impl BlockArgs {
+    /// Whether any blocking was asked for.
     pub fn enabled(&self) -> bool {
         !self.block.is_empty() || !self.block_host.is_empty()
     }

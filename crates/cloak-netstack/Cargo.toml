@@ -3,12 +3,17 @@ name = "cloak-netstack"
 description = "Userspace TCP/IP stack on a TUN device that hands each connection to a handler (shared by cloak-tunnel and cloak-vpn)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-readme.workspace = true
+readme = "README.md"
 keywords.workspace = true
 categories = ["network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 bytes = "1"

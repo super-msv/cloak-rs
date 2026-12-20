@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Route names with a fixed meaning; anything else names a VPN profile.
 pub const DIRECT: &str = "direct";
+/// The route name that drops a connection.
 pub const BLOCK: &str = "block";
 
 /// One `[[rule]]`. Every condition given must match (and any one value of a
@@ -43,17 +44,23 @@ pub struct RuleConfig {
     pub route: String,
 }
 
+/// A user in a rule: a numeric uid or a user name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum UserRef {
+    /// A numeric user ID.
     Uid(u32),
+    /// A user name, looked up when the rule is compiled.
     Name(String),
 }
 
+/// A port in a rule: one port, or a range such as `"8000-8999"`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PortRef {
+    /// One port.
     Port(u16),
+    /// A range, `"low-high"`, both included.
     Range(String),
 }
 
@@ -62,20 +69,32 @@ pub enum PortRef {
 pub struct Subject {
     /// The host name it was looked up by (None for a connection to an IP).
     pub host: Option<String>,
+    /// The address it goes to, when known.
     pub ip: Option<Ipv4Addr>,
+    /// The destination port.
     pub port: u16,
+    /// The process that opened it, when known (only looked up if a rule needs it).
     pub owner: Option<Owner>,
 }
 
 /// The process that opened a connection.
 #[derive(Debug, Default, Clone)]
 pub struct Owner {
+    /// The process's user ID.
     pub uid: u32,
+    /// The process ID, if it could be found.
     pub pid: Option<u32>,
     /// Full path of the executable.
     pub exe: Option<String>,
     /// The systemd unit from its cgroup, e.g. `app-firefox-1234.scope`.
     pub unit: Option<String>,
+    /// The SHA-256 of its executable, in hex (looked up only when an app
+    /// rule needs it).
+    pub sha256: Option<String>,
+    /// The app it belongs to, when its sandbox or bundle says:
+    /// `flatpak:org.mozilla.firefox`, `snap:firefox` (Linux) or
+    /// `bundle:org.mozilla.firefox` (macOS).
+    pub app_id: Option<String>,
 }
 
 impl Owner {
@@ -118,12 +137,16 @@ impl Owner {
 /// Where a connection goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
+    /// Through the VPN, with this profile's settings (`"vpn"` is the default one).
     Profile(String),
+    /// Directly, outside the VPN, from your real address.
     Direct,
+    /// Dropped.
     Block,
 }
 
 impl Route {
+    /// `"direct"` and `"block"` are themselves; any other name is a profile.
     pub fn parse(name: &str) -> Route {
         match name {
             DIRECT => Route::Direct,
@@ -132,6 +155,7 @@ impl Route {
         }
     }
 
+    /// The name it was parsed from.
     pub fn name(&self) -> &str {
         match self {
             Route::Profile(p) => p,
@@ -144,6 +168,7 @@ impl Route {
 /// A rule ready for matching.
 #[derive(Debug, Clone)]
 pub struct Rule {
+    /// How the rule is named in logs and the monitor.
     pub label: String,
     hosts: Vec<String>,
     programs: Vec<String>,
@@ -151,10 +176,125 @@ pub struct Rule {
     units: Vec<String>,
     nets: Vec<(u32, u32)>,
     ports: Vec<(u16, u16)>,
+    app: Option<AppMatch>,
+    /// Where matching connections go.
     pub route: Route,
 }
 
+/// One app, as `cloak-vpn app` keeps it (and `[[app]]` in vpn.toml): where
+/// its connections go, and how it's recognised.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppConfig {
+    /// What it's called in lists, logs and the monitor.
+    pub name: String,
+    /// Its executable's full path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The SHA-256 of the executable when it was added, in hex: a renamed
+    /// or copied binary is still recognised, and a direct app whose binary
+    /// was swapped no longer goes direct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// The app's id: `flatpak:ID`, `snap:NAME` or `bundle:ID`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Where its connections go: a profile, "direct" or "block".
+    pub route: String,
+}
+
+impl AppConfig {
+    /// Checks it says how to recognise the app.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("an app needs a name".into());
+        }
+        if self.path.is_none() && self.id.is_none() && self.sha256.is_none() {
+            return Err(format!(
+                "app `{}`: give its path, its id (flatpak:…, snap:…, bundle:…) or its sha256",
+                self.name
+            ));
+        }
+        if let Some(h) = &self.sha256
+            && (h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(format!("app `{}`: sha256 must be 64 hex digits", self.name));
+        }
+        if let Some(id) = &self.id {
+            let ok = ["flatpak:", "snap:", "bundle:"]
+                .iter()
+                .any(|p| id.strip_prefix(p).is_some_and(|rest| !rest.is_empty()));
+            if !ok {
+                return Err(format!(
+                    "app `{}`: id `{id}` must start with flatpak:, snap: or bundle:",
+                    self.name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How an app rule recognises a process.
+#[derive(Debug, Clone)]
+struct AppMatch {
+    path: Option<String>,
+    sha256: Option<String>,
+    id: Option<String>,
+}
+
+/// Which of an app's marks a process carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppMarks {
+    /// The same executable path.
+    pub path: bool,
+    /// The same app id (flatpak, snap, bundle).
+    pub id: bool,
+    /// The same executable, byte for byte.
+    pub hash: bool,
+    /// The app has a hash on record, and this process's executable isn't
+    /// known to be that one.
+    pub hash_differs: bool,
+}
+
+impl AppMatch {
+    fn marks(&self, owner: &Owner) -> AppMarks {
+        let fold = cfg!(any(windows, target_os = "macos"));
+        let same = |a: &str, b: &str| {
+            if fold {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        };
+        let hash = match (&self.sha256, &owner.sha256) {
+            (Some(want), Some(got)) => Some(want.eq_ignore_ascii_case(got)),
+            _ => None,
+        };
+        AppMarks {
+            path: matches!((&self.path, &owner.exe), (Some(p), Some(e)) if same(p, e)),
+            id: matches!((&self.id, &owner.app_id), (Some(a), Some(b)) if a == b),
+            hash: hash == Some(true),
+            hash_differs: self.sha256.is_some() && hash != Some(true),
+        }
+    }
+
+    /// Blocked and VPN apps are recognised by any mark: a renamed or copied
+    /// binary is still the app. Direct apps (around the VPN, an explicit
+    /// opt-in) need their path or id, and the very binary that was opted
+    /// in when its hash was recorded.
+    fn matches(&self, owner: &Owner, route: &Route) -> bool {
+        let m = self.marks(owner);
+        match route {
+            Route::Direct => (m.path || m.id) && !m.hash_differs,
+            _ => m.path || m.id || m.hash,
+        }
+    }
+}
+
 impl Rule {
+    /// Checks and compiles the `index`th rule of a config (user names are
+    /// looked up here).
     pub fn compile(index: usize, r: &RuleConfig) -> Result<Rule, String> {
         let label = r
             .name
@@ -183,21 +323,56 @@ impl Rule {
                 .map(port_range)
                 .collect::<Result<_, _>>()
                 .map_err(err)?,
+            app: None,
             route: Route::parse(&r.route),
             label,
         })
     }
 
+    /// Compiles an app's entry, labelled `app NAME`; it's tried like any
+    /// rule.
+    pub fn from_app(a: &AppConfig) -> Result<Rule, String> {
+        a.validate()?;
+        Ok(Rule {
+            label: format!("app {}", a.name),
+            hosts: Vec::new(),
+            programs: Vec::new(),
+            uids: Vec::new(),
+            units: Vec::new(),
+            nets: Vec::new(),
+            ports: Vec::new(),
+            app: Some(AppMatch {
+                path: a.path.clone(),
+                sha256: a.sha256.as_ref().map(|h| h.to_ascii_lowercase()),
+                id: a.id.clone(),
+            }),
+            route: Route::parse(&a.route),
+        })
+    }
+
+    /// Which of this app rule's marks `owner` carries (`None` for other
+    /// rules): for lists that say an app changed since it was added.
+    pub fn app_marks(&self, owner: &Owner) -> Option<AppMarks> {
+        self.app.as_ref().map(|a| a.marks(owner))
+    }
+
+    /// Whether matching needs the executable's hash.
+    pub fn needs_hash(&self) -> bool {
+        self.app.as_ref().is_some_and(|a| a.sha256.is_some())
+    }
+
     /// Whether matching needs the owning process's executable or unit
     /// (expensive to find), not just its uid.
     pub fn needs_process(&self) -> bool {
-        !self.programs.is_empty() || !self.units.is_empty()
+        !self.programs.is_empty() || !self.units.is_empty() || self.app.is_some()
     }
 
+    /// Whether matching needs to know which process opened the connection.
     pub fn needs_owner(&self) -> bool {
         self.needs_process() || !self.uids.is_empty()
     }
 
+    /// Whether a connection matches every condition the rule has.
     pub fn matches(&self, s: &Subject) -> bool {
         if !self.hosts.is_empty() {
             let Some(host) = &s.host else { return false };
@@ -234,6 +409,11 @@ impl Rule {
                 if !self.units.iter().any(|p| glob(p, unit)) {
                     return false;
                 }
+            }
+            if let Some(app) = &self.app
+                && !app.matches(owner, &self.route)
+            {
+                return false;
             }
         }
         true
@@ -457,6 +637,7 @@ mod tests {
                 pid: Some(1),
                 exe: Some(exe.into()),
                 unit: Some(unit.into()),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -469,6 +650,127 @@ mod tests {
         )));
         assert!(r[2].matches(&owner("/x", "y", 1234)));
         assert!(!r[2].matches(&owner("/x", "y", 1000)));
+    }
+
+    fn app(route: &str, path: Option<&str>, hash: Option<&str>, id: Option<&str>) -> Rule {
+        Rule::from_app(&AppConfig {
+            name: "firefox".into(),
+            path: path.map(Into::into),
+            sha256: hash.map(Into::into),
+            id: id.map(Into::into),
+            route: route.into(),
+        })
+        .unwrap()
+    }
+
+    fn process(exe: &str, hash: Option<&str>, id: Option<&str>) -> Subject {
+        Subject {
+            host: Some("example.com".into()),
+            port: 443,
+            owner: Some(Owner {
+                uid: 1000,
+                pid: Some(7),
+                exe: Some(exe.into()),
+                sha256: hash.map(Into::into),
+                app_id: id.map(Into::into),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    const FF: &str = "/usr/lib/firefox/firefox";
+    const H1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const H2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    #[test]
+    fn blocked_apps_by_path_hash_or_id() {
+        let r = app("block", Some(FF), Some(H1), None);
+        assert_eq!(r.label, "app firefox");
+        assert!(r.needs_process() && r.needs_hash());
+        assert!(r.matches(&process(FF, Some(H1), None)));
+        // Renamed or copied: the same bytes.
+        assert!(r.matches(&process("/tmp/notfirefox", Some(H1), None)));
+        // Updated in place: the same path.
+        assert!(r.matches(&process(FF, Some(H2), None)));
+        assert!(!r.matches(&process("/usr/bin/curl", Some(H2), None)));
+        let flatpak = app("block", None, None, Some("flatpak:org.mozilla.firefox"));
+        assert!(flatpak.matches(&process(
+            "/app/lib/firefox/firefox",
+            None,
+            Some("flatpak:org.mozilla.firefox")
+        )));
+        assert!(!flatpak.matches(&process(
+            "/app/lib/firefox/firefox",
+            None,
+            Some("flatpak:org.example.Other")
+        )));
+        // Unknown owner: nothing to match.
+        assert!(!r.matches(&host("example.com")));
+    }
+
+    #[test]
+    fn direct_apps_need_the_very_binary_opted_in() {
+        let r = app("direct", Some(FF), Some(H1), None);
+        assert_eq!(r.route, Route::Direct);
+        assert!(r.matches(&process(FF, Some(H1), None)));
+        // A copy elsewhere isn't opted in.
+        assert!(!r.matches(&process("/tmp/firefox", Some(H1), None)));
+        // Something else put in its place isn't either.
+        assert!(!r.matches(&process(FF, Some(H2), None)));
+        // Nor one whose hash couldn't be read.
+        assert!(!r.matches(&process(FF, None, None)));
+        // Without a recorded hash, the path decides.
+        let r = app("direct", Some(FF), None, None);
+        assert!(r.matches(&process(FF, None, None)));
+        let vpn = app("ch", Some(FF), Some(H1), None);
+        assert!(vpn.matches(&process("/tmp/renamed", Some(H1), None)));
+    }
+
+    #[test]
+    fn app_marks_say_what_changed() {
+        let r = app("direct", Some(FF), Some(H1), None);
+        let Subject { owner: Some(o), .. } = process(FF, Some(H2), None) else {
+            unreachable!()
+        };
+        let m = r.app_marks(&o).unwrap();
+        assert!(m.path && !m.hash && m.hash_differs);
+        assert!(
+            rules("[[rule]]\nroute = \"direct\"")[0]
+                .app_marks(&o)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn app_entries_are_checked_and_round_trip() {
+        let a = AppConfig {
+            name: "steam".into(),
+            path: Some("/usr/bin/steam".into()),
+            sha256: Some(H1.into()),
+            id: Some("flatpak:com.valvesoftware.Steam".into()),
+            route: "direct".into(),
+        };
+        let text = toml::to_string(&a).unwrap();
+        assert_eq!(toml::from_str::<AppConfig>(&text).unwrap(), a);
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::from_str::<AppConfig>(&json).unwrap(), a);
+        let bad = |f: &dyn Fn(&mut AppConfig)| {
+            let mut b = a.clone();
+            f(&mut b);
+            b.validate().unwrap_err()
+        };
+        assert!(bad(&|b| b.name.clear()).contains("name"));
+        assert!(bad(&|b| b.sha256 = Some("xyz".into())).contains("64 hex"));
+        assert!(bad(&|b| b.id = Some("org.x".into())).contains("flatpak:"));
+        assert!(
+            bad(&|b| {
+                b.path = None;
+                b.sha256 = None;
+                b.id = None
+            })
+            .contains("give its path")
+        );
     }
 
     #[test]

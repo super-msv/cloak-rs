@@ -155,8 +155,10 @@ async fn impersonates_a_browser() {
 
     let o = cloak_curl(&dir, &["--impersonate", "none", &echo]).await;
     assert!(o.status.success(), "{o:?}");
+    // Never the program's own name: a browser's User-Agent.
     assert!(
-        stdout(&o).contains("user-agent: cloak-curl/"),
+        stdout(&o).contains("user-agent: Mozilla/5.0 (Windows NT 10.0")
+            && !stdout(&o).contains("cloak-curl/"),
         "{}",
         stdout(&o)
     );
@@ -226,4 +228,22 @@ async fn no_vpn_configured_is_an_error() {
         .unwrap();
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("no VPN configured"));
+}
+
+/// An onion address over the VPN fails before anything connects, with
+/// curl's "couldn't resolve" code and how to reach it.
+#[tokio::test]
+async fn onion_addresses_need_tor() {
+    let server = fake_server("onion-curl").await;
+    let configs = write_configs(&[server]);
+    let onion = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion";
+    for url in [
+        format!("http://{onion}/"),
+        format!("{}.", onion.to_uppercase()),
+    ] {
+        let o = cloak_curl(&configs, &["-sS", &url]).await;
+        assert_eq!(o.status.code(), Some(6), "{o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("--tor") && err.contains("onion"), "{err}");
+    }
 }

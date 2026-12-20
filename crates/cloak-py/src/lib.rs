@@ -14,7 +14,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use tokio::runtime::Runtime;
 
+mod agents;
 mod send;
+mod web;
 
 create_exception!(
     _cloak,
@@ -69,6 +71,13 @@ create_exception!(
     RequestError,
     CloakError,
     "Any other failure of a request."
+);
+
+create_exception!(
+    _cloak,
+    RefusedUrl,
+    RequestError,
+    "The URL was refused: not http or https, or on this machine or a private network."
 );
 
 /// The VPN options, parsed exactly like the command-line tools' options.
@@ -182,8 +191,9 @@ impl Pool {
             });
         }
 
+        // A browser's, never this package's name and version.
         let user_agent =
-            user_agent.unwrap_or_else(|| format!("cloak-requests/{}", env!("CARGO_PKG_VERSION")));
+            user_agent.unwrap_or_else(|| cloak_reqwest::persona::BROWSER_UA.to_string());
         let client = |follow: bool, cookies: bool| -> PyResult<Http> {
             let proxy = reqwest::Proxy::all(format!("socks5h://{}", server.addr()))
                 .map_err(|e| CloakError::new_err(e.to_string()))?
@@ -442,6 +452,7 @@ fn _cloak(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Response>()?;
     m.add_function(wrap_pyfunction!(load_env_files, m)?)?;
     m.add_class::<send::Chat>()?;
+    m.add_class::<web::Web>()?;
     m.add_function(wrap_pyfunction!(send::e2e_send, m)?)?;
     m.add_function(wrap_pyfunction!(send::e2e_receive, m)?)?;
     m.add_function(wrap_pyfunction!(send::e2e_pair, m)?)?;
@@ -452,7 +463,9 @@ fn _cloak(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(send::e2e_message, m)?)?;
     m.add_function(wrap_pyfunction!(send::e2e_seal, m)?)?;
     m.add_function(wrap_pyfunction!(send::e2e_unseal, m)?)?;
+    m.add_function(wrap_pyfunction!(send::e2e_strip, m)?)?;
     m.add_function(wrap_pyfunction!(send::e2e_inbox, m)?)?;
+    agents::register(m)?;
     for (name, error) in [
         ("CloakError", py.get_type::<CloakError>()),
         ("ConfigError", py.get_type::<ConfigError>()),
@@ -463,6 +476,7 @@ fn _cloak(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("DestinationTimeout", py.get_type::<DestinationTimeout>()),
         ("Timeout", py.get_type::<Timeout>()),
         ("RequestError", py.get_type::<RequestError>()),
+        ("RefusedUrl", py.get_type::<RefusedUrl>()),
     ] {
         m.add(name, error)?;
     }

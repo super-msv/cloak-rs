@@ -1,9 +1,9 @@
 //! The Windows kill switch, in the Windows Filtering Platform: what may
 //! leave the computer other than through cloak's adapter.
 //!
-//! The filters belong to a dynamic WFP session, so Windows removes them
-//! when cloak exits, even if it crashes (the adapter and its routes go at
-//! the same time, so the network then works as before).
+//! The filters are persistent, in a persistent sublayer, as Mullvad's are:
+//! if cloak crashes they stay, and so does the block (across restarts
+//! too), until cloak starts again or `cloak down` removes them.
 //!
 //! In cloak's sublayer the heaviest matching filter decides:
 //!
@@ -26,9 +26,17 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows_sys::core::GUID;
 
-const SUBLAYER: GUID = GUID::from_u128(0x6c0a_7e1d_2b5f_4c3a_9e8d_c10a_c10a_0001);
+const SUBLAYER: GUID = GUID::from_u128(super::WFP_SUBLAYER);
 
-/// An open WFP session holding cloak's filters. Dropping it removes them.
+// The unblock script (crate::rescue) reads filters by these offsets.
+const _: () = {
+    assert!(
+        std::mem::offset_of!(FWPM_FILTER0, subLayerKey) == crate::rescue::FILTER_SUBLAYER_OFFSET
+    );
+    assert!(std::mem::offset_of!(FWPM_FILTER0, filterId) == crate::rescue::FILTER_ID_OFFSET);
+};
+
+/// An open WFP session, for changing cloak's filters. They outlive it.
 pub struct Firewall {
     engine: HANDLE,
 }
@@ -155,6 +163,7 @@ impl Firewall {
         let mut filter = FWPM_FILTER0 {
             layerKey: layer,
             subLayerKey: SUBLAYER,
+            flags: FWPM_FILTER_FLAG_PERSISTENT,
             numFilterConditions: raw.len() as u32,
             filterCondition: if raw.is_empty() {
                 ptr::null_mut()
@@ -180,13 +189,9 @@ impl Firewall {
     }
 }
 
-/// Sets up the kill switch (`kill_switch`) and the IPv6 block
-/// (`block_ipv6`) for adapter `luid`.
-pub fn start(luid: u64, kill_switch: bool, block_ipv6: bool) -> io::Result<Firewall> {
-    let mut session = FWPM_SESSION0 {
-        flags: FWPM_SESSION_FLAG_DYNAMIC,
-        ..Default::default()
-    };
+/// Opens a (non-dynamic) session with the filtering engine.
+fn open() -> io::Result<Firewall> {
+    let mut session = FWPM_SESSION0::default();
     let mut session_name = wide("cloak-vpn");
     session.displayData.name = session_name.as_mut_ptr();
     let mut engine: HANDLE = ptr::null_mut();
@@ -194,19 +199,19 @@ pub fn start(luid: u64, kill_switch: bool, block_ipv6: bool) -> io::Result<Firew
     check("opening the firewall", unsafe {
         FwpmEngineOpen0(ptr::null(), u32::MAX, ptr::null(), &session, &mut engine)
     })?;
-    let fw = Firewall { engine };
+    Ok(Firewall { engine })
+}
 
+/// Runs `f` in one transaction: all of it happens, or none.
+fn transaction(fw: &Firewall, f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     // SAFETY: plain call on our engine.
     check("starting a firewall transaction", unsafe {
         FwpmTransactionBegin0(fw.engine, 0)
     })?;
-    match fill(&fw, luid, kill_switch, block_ipv6) {
-        Ok(()) => {
-            check("committing the firewall rules", unsafe {
-                FwpmTransactionCommit0(fw.engine)
-            })?;
-            Ok(fw)
-        }
+    match f() {
+        Ok(()) => check("committing the firewall rules", unsafe {
+            FwpmTransactionCommit0(fw.engine)
+        }),
         Err(e) => {
             unsafe { FwpmTransactionAbort0(fw.engine) };
             Err(e)
@@ -214,10 +219,92 @@ pub fn start(luid: u64, kill_switch: bool, block_ipv6: bool) -> io::Result<Firew
     }
 }
 
+/// Sets up the kill switch (`kill_switch`) and the IPv6 block
+/// (`block_ipv6`) for adapter `luid` (0: none yet), replacing what an
+/// earlier run left, at once.
+pub fn start(luid: u64, kill_switch: bool, block_ipv6: bool) -> io::Result<Firewall> {
+    let fw = open()?;
+    transaction(&fw, || {
+        clear(&fw)?;
+        fill(&fw, luid, kill_switch, block_ipv6)
+    })?;
+    Ok(fw)
+}
+
+/// Removes cloak's filters and sublayer, whichever run made them.
+pub fn remove() -> io::Result<()> {
+    let fw = open()?;
+    transaction(&fw, || clear(&fw))
+}
+
+/// How many of cloak's filters are in place.
+pub fn filters_in_place() -> io::Result<usize> {
+    let fw = open()?;
+    ours(&fw).map(|ids| ids.len())
+}
+
+/// Deletes every filter in cloak's sublayer, then the sublayer.
+fn clear(fw: &Firewall) -> io::Result<()> {
+    let ids = ours(fw)?;
+    for id in ids {
+        // SAFETY: plain call on our engine.
+        check("removing a firewall filter", unsafe {
+            FwpmFilterDeleteById0(fw.engine, id)
+        })?;
+    }
+    // SAFETY: a valid key. Not there (nothing to remove) is fine.
+    let r = unsafe { FwpmSubLayerDeleteByKey0(fw.engine, &SUBLAYER) };
+    if r == windows_sys::Win32::Foundation::FWP_E_SUBLAYER_NOT_FOUND as u32 {
+        return Ok(());
+    }
+    check("removing the firewall sublayer", r)
+}
+
+/// The ids of the filters in cloak's sublayer.
+fn ours(fw: &Firewall) -> io::Result<Vec<u64>> {
+    let mut ids = Vec::new();
+    let mut handle: HANDLE = ptr::null_mut();
+    // SAFETY: no template lists every filter; the handle is closed below.
+    check("listing firewall filters", unsafe {
+        FwpmFilterCreateEnumHandle0(fw.engine, ptr::null(), &mut handle)
+    })?;
+    loop {
+        let mut entries: *mut *mut FWPM_FILTER0 = ptr::null_mut();
+        let mut n = 0u32;
+        // SAFETY: valid out pointers; the array is freed below.
+        let r = unsafe { FwpmFilterEnum0(fw.engine, handle, 256, &mut entries, &mut n) };
+        if r != 0 {
+            unsafe { FwpmFilterDestroyEnumHandle0(fw.engine, handle) };
+            return check("listing firewall filters", r).map(|()| ids);
+        }
+        if n > 0 {
+            // SAFETY: the call returned `n` valid filter pointers.
+            let filters = unsafe { std::slice::from_raw_parts(entries, n as usize) };
+            for &f in filters {
+                // SAFETY: each points to a filter WFP allocated.
+                let f = unsafe { &*f };
+                let k = f.subLayerKey;
+                let s = SUBLAYER;
+                if (k.data1, k.data2, k.data3, k.data4) == (s.data1, s.data2, s.data3, s.data4) {
+                    ids.push(f.filterId);
+                }
+            }
+        }
+        // SAFETY: allocated by FwpmFilterEnum0.
+        unsafe { FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast()) };
+        if n < 256 {
+            break;
+        }
+    }
+    unsafe { FwpmFilterDestroyEnumHandle0(fw.engine, handle) };
+    Ok(ids)
+}
+
 fn fill(fw: &Firewall, luid: u64, kill_switch: bool, block_ipv6: bool) -> io::Result<()> {
     let mut sublayer_name = wide("cloak-vpn kill switch");
     let mut sublayer = FWPM_SUBLAYER0 {
         subLayerKey: SUBLAYER,
+        flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
         weight: u16::MAX,
         ..Default::default()
     };
@@ -252,7 +339,9 @@ fn fill(fw: &Firewall, luid: u64, kill_switch: bool, block_ipv6: bool) -> io::Re
                 continue;
             }
             fw.add(layer, "cloak itself", 15, true, vec![me()])?;
-            fw.add(layer, "cloak's adapter", 14, true, vec![adapter()])?;
+            if luid != 0 {
+                fw.add(layer, "cloak's adapter", 14, true, vec![adapter()])?;
+            }
             fw.add(layer, "block", 0, false, Vec::new())?;
         }
         if kill_switch {

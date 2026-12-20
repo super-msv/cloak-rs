@@ -69,7 +69,7 @@
     },
   ].map((c) => ({ ...c, timer: timers[c.id] || 0, last: (history[c.id] || []).slice(-1)[0] || null })).filter(() => !window.MOCK_EMPTY);
 
-  const settings = { relay: "wss://relay.cloak-rs.com", vpn: true, notify: true, history: true, downloads: null, theme: window.MOCK_THEME || "night", tray: true };
+  const settings = { relay: "wss://relay.cloak-rs.com", vpn: true, notify: true, history: true, downloads: null, theme: window.MOCK_THEME || "night", tray: true, keep_metadata: false };
   const providers = [
     ["mullvad", "Mullvad", "conf", "no"], ["proton", "Proton VPN", "conf", "no"], ["ivpn", "IVPN", "conf", "optional"],
     ["nordvpn", "NordVPN", "token", "no"], ["surfshark", "Surfshark", "conf", "no"], ["windscribe", "Windscribe", "conf", "required"],
@@ -78,6 +78,8 @@
     obfuscate: id === "mullvad" ? ["tcp", "port"] : id === "ivpn" || id === "windscribe" ? ["port"] : [],
     how: id === "mullvad" ? "Log in at https://mullvad.net/en/account/wireguard-config, generate a key,\npick any server and download the configuration file." : "Download a WireGuard config for any server." }));
   const vpnState = () => window.MOCK_VPN || "on";
+  // Running, but its VPN can't connect.
+  const failing = () => ({ ...status, profiles: status.profiles.map((p) => ({ ...p, endpoints: 0, countries: [], error: window.MOCK_VPN_ERROR })) });
   const status = {
     uptime: 4230, default: "default", rules: 2, vpn_paused: null, blocking: true, blocking_paused: null, blocked_domains: 148213,
     lists: [{ name: "ads", domains: 120000 }, { name: "trackers", domains: 28213 }],
@@ -113,7 +115,7 @@
       downloads: "/home/you/Downloads", version: "0.7.0", history_key: "keychain",
     }),
     vpn_info: () => ({
-      platform: "linux", state: vpnState() === "none" ? "off" : vpnState(), status: vpnState() === "on" ? status : null, providers,
+      platform: "linux", state: vpnState() === "none" ? "off" : vpnState(), status: vpnState() === "on" ? (window.MOCK_VPN_ERROR ? failing() : status) : null, providers,
       configured: vpnState() === "none" ? [] : window.MOCK_CONFIGURED || [["mullvad", "Mullvad"]], credentials_dir: "/home/you/.config/cloak", config_path: "/etc/cloak/vpn.toml", note: "",
     }),
     vpn_watch: ({ on }) => {
@@ -122,6 +124,7 @@
       setTimeout(() => emit("vpn-events", Array.from({ length: 40 }, (_, i) => fakeEvent(i, t0 - (40 - i) * 1300))), 50);
     },
     vpn_request: () => ({ ok: true, text: "", data: null }),
+    vpn_blocked: () => window.MOCK_BLOCKED || null,
     vpn_settings: () => ({ ...status, off: true, changed: true, lists: status.lists.map((l) => ({ name: l.name, domains: null })), advanced: {}, block_ipv6: status.block_ipv6, kill_switch: status.kill_switch, udp: status.udp }),
     vpn_settings_change: () => "saved",
     vpn_options: () => ({ ...(window.MOCK_OPTIONS || { entry: null, obfuscate: null }) }),

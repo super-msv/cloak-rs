@@ -9,13 +9,17 @@ use crate::rules::{host_matches, normalize_pattern};
 
 /// A named, maintained list.
 pub struct Preset {
+    /// Its short name, as used in `block.lists` (e.g. `"ads"`).
     pub name: &'static str,
+    /// One line on what it blocks.
     pub description: &'static str,
+    /// Where it's downloaded from.
     pub url: &'static str,
 }
 
 macro_rules! presets {
     ($($name:literal, $base:ident, $file:literal, $desc:literal;)*) => {
+        /// The built-in lists, by name.
         pub const PRESETS: &[Preset] = &[$(Preset {
             name: $name,
             description: $desc,
@@ -102,14 +106,18 @@ pub const GROUPS: &[(&str, &[&str], &str)] = &[
 /// Where a list comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
+    /// Downloaded from this URL (and cached).
     Url(String),
+    /// Read from this file.
     File(PathBuf),
 }
 
 /// A list to load: its label (preset name, URL or path) and source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct List {
+    /// How the list is named in messages: its preset name, URL or path.
     pub label: String,
+    /// Where it comes from.
     pub source: Source,
 }
 
@@ -253,6 +261,7 @@ impl Blocklist {
         self.domains.len()
     }
 
+    /// Whether no domain is blocked.
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty()
     }
@@ -266,23 +275,51 @@ impl Blocklist {
     }
 }
 
+/// The folder a user's cloak caches live in (blocklists, VPN server lists,
+/// each in a subfolder): `$CLOAK_CACHE_DIR`, else
+/// `$XDG_CACHE_HOME/cloak`, else `~/.cache/cloak` (on Windows,
+/// `%LOCALAPPDATA%\cloak`). `None` with none of these set.
+pub fn cache_root() -> Option<PathBuf> {
+    root_from(cfg!(windows), |v| std::env::var_os(v))
+}
+
+/// [`cache_root`] from the environment `var`.
+fn root_from(windows: bool, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let base = |name: &str| var(name).filter(|d| !d.is_empty()).map(PathBuf::from);
+    base("CLOAK_CACHE_DIR").or_else(|| {
+        // Windows has no HOME: its local app data folder.
+        windows
+            .then(|| base("LOCALAPPDATA"))
+            .flatten()
+            .or_else(|| base("XDG_CACHE_HOME"))
+            .or_else(|| base("HOME").map(|h| h.join(".cache")))
+            .map(|d| d.join("cloak"))
+    })
+}
+
+/// Where a user's lists are cached, from the environment (`var`): in
+/// [`cache_root`], else the temp folder.
+fn user_dir(windows: bool, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    root_from(windows, var)
+        .unwrap_or_else(|| std::env::temp_dir().join("cloak"))
+        .join("blocklists")
+}
+
 /// How lists are cached on disk.
 pub struct Cache {
+    /// The folder downloaded lists are kept in.
     pub dir: PathBuf,
     /// Downloaded lists older than this are fetched again.
     pub max_age: Duration,
 }
 
 impl Cache {
-    /// `$XDG_CACHE_HOME/cloak/blocklists` or `~/.cache/cloak/blocklists`.
+    /// `blocklists` in [`cache_root`]: `$CLOAK_CACHE_DIR/blocklists`, else
+    /// `$XDG_CACHE_HOME/cloak/blocklists` or `~/.cache/cloak/blocklists`
+    /// (on Windows, `%LOCALAPPDATA%\cloak\blocklists`).
     pub fn user_default() -> Cache {
-        let base = std::env::var_os("XDG_CACHE_HOME")
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-            .unwrap_or_else(std::env::temp_dir);
         Cache {
-            dir: base.join("cloak/blocklists"),
+            dir: user_dir(cfg!(windows), |v| std::env::var_os(v)),
             max_age: Duration::from_secs(24 * 3600),
         }
     }
@@ -316,7 +353,9 @@ impl Cache {
 
 /// The result of loading lists.
 pub struct Loaded {
+    /// Every domain from the lists that loaded.
     pub blocklist: Blocklist,
+    /// One line for each list that couldn't be loaded (the rest still are).
     pub warnings: Vec<String>,
     /// Lists that weren't available, or are out of date, and need a download.
     pub stale: usize,
@@ -469,12 +508,15 @@ async fn download(client: &reqwest::Client, url: &str) -> Result<String, String>
 /// Blocklists plus your own allow and deny patterns.
 #[derive(Default)]
 pub struct Filter {
+    /// The blocklists.
     pub lists: std::sync::Arc<Blocklist>,
     allow: Vec<String>,
     deny: Vec<String>,
 }
 
 impl Filter {
+    /// Blocks what `lists` has, except `allow`ed hosts (and their subdomains),
+    /// plus `deny`ed ones.
     pub fn new(lists: std::sync::Arc<Blocklist>, allow: &[String], deny: &[String]) -> Filter {
         Filter {
             lists,
@@ -496,6 +538,7 @@ impl Filter {
         self.lists.lookup(&host).map(str::to_string)
     }
 
+    /// Whether nothing would be blocked.
     pub fn is_empty(&self) -> bool {
         self.deny.is_empty() && self.lists.is_empty()
     }
@@ -579,6 +622,56 @@ mod tests {
         for p in PRESETS {
             assert!(p.url.starts_with("https://"), "{}", p.name);
         }
+    }
+
+    #[test]
+    fn user_cache_folders() {
+        let env = |vars: &'static [(&str, &str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        let windows = &[("LOCALAPPDATA", "C:\\Users\\a\\AppData\\Local")][..];
+        assert_eq!(
+            user_dir(true, env(windows)),
+            Path::new("C:\\Users\\a\\AppData\\Local")
+                .join("cloak")
+                .join("blocklists")
+        );
+        let unix = &[("HOME", "/home/a"), ("LOCALAPPDATA", "/ignored")][..];
+        assert_eq!(
+            user_dir(false, env(unix)),
+            Path::new("/home/a/.cache/cloak/blocklists")
+        );
+        let xdg = &[("HOME", "/home/a"), ("XDG_CACHE_HOME", "/c")][..];
+        assert_eq!(user_dir(false, env(xdg)), Path::new("/c/cloak/blocklists"));
+        assert_eq!(
+            user_dir(true, env(&[])),
+            std::env::temp_dir().join("cloak").join("blocklists")
+        );
+        // CLOAK_CACHE_DIR wins everywhere, as for the server lists.
+        let set = &[
+            ("CLOAK_CACHE_DIR", "/mine"),
+            ("HOME", "/home/a"),
+            ("XDG_CACHE_HOME", "/c"),
+            ("LOCALAPPDATA", "C:\\L"),
+        ][..];
+        for windows in [false, true] {
+            assert_eq!(
+                user_dir(windows, env(set)),
+                Path::new("/mine").join("blocklists")
+            );
+            assert_eq!(root_from(windows, env(set)), Some("/mine".into()));
+        }
+        // Empty is unset.
+        let empty = &[("CLOAK_CACHE_DIR", ""), ("HOME", "/home/a")][..];
+        assert_eq!(
+            root_from(false, env(empty)),
+            Some("/home/a/.cache/cloak".into())
+        );
+        assert_eq!(root_from(false, env(&[])), None);
     }
 
     #[tokio::test]

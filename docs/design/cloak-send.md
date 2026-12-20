@@ -87,7 +87,11 @@ contacts' keys, with both keys, is the input of an HKDF-SHA256 (salt
 `cloak-send pair v1`); each name is its own expansion: `"cloak-send
 channel" ‖ day` for the channel, `"cloak-send mailbox" ‖ from ‖ to ‖ day`
 for a mailbox, `day` being Unix time / 86,400 as 8 bytes, and the prekey
-boxes' names and sealing key (below). The raw Diffie-Hellman output serves
+boxes' names and sealing key (below). Each part of the info, the label
+included, goes in with its length in front (a u32, big-endian), so no two
+different lists of parts give the same input. The channel is the whole
+32-byte output, as 64 hex digits (256 bits: too long to guess or squat;
+codes' channels are short numbers). The raw Diffie-Hellman output serves
 nothing else. Noise (`KK`, `K`, `Kpsk0`) and age use the same X25519 key,
 each with its own Diffie-Hellman and key derivation.
 
@@ -101,20 +105,34 @@ each with its own Diffie-Hellman and key derivation.
   keeps items 7 days) to 2 hours ahead (a fast clock), in a random order.
   A day's mailbox that ended more than 2 hours ago, once emptied (nothing
   left for later), is marked done in `seen.json` and not opened again.
-  Watchers watch today's and move to the next day's a random few minutes
-  after midnight.
-- An item is encrypted with a random content key (XChaCha20-Poly1305),
-  which it carries in one or more slots: one-way Noise handshake messages
-  from the sender's static key to the recipient's, whose payload is the
-  content key. A slot authenticates the sender, and only the recipient
-  can read it. Each slot's first byte says which kind: to one of the
-  recipient's prekeys (below), Noise `Kpsk0`, or to their long-term key
-  alone, Noise `K` (when they have no prekeys, or one of their devices
-  has none). The first chunk is a version byte, the number of slots (at
-  most 9), each slot with its length, then the header (a random ID, the
-  time, what it is, a number, below, and the disappearing-messages
-  timer), encrypted with the content key, nonce 0; then the content in
-  chunks, numbered from 1, and a SHA-256 checksum, as in a live transfer.
+  Watchers start watching the next day's mailbox at a random time in the
+  last 2 hours of the day, and stop watching the old one at a random time
+  in the first 2 hours of the next. Each mailbox (and each contact
+  channel) is reached over its own VPN endpoint or Tor circuit (an
+  isolation key per mailbox and day), so the relay can't link them by
+  address. After the relay says something arrived, a watcher waits a
+  random 3 to 60 seconds before fetching it (a chat on screen: 0 to 3;
+  `CLOAK_SEND_FETCH_DELAY` caps both), so the fetch can't be matched to
+  the watching connection by timing.
+- An item (format v4) is encrypted with a random content key
+  (XChaCha20-Poly1305, AAD `cloak-send item v5`, v4 before 0.8), which it carries in
+  slots: one-way Noise handshake messages (prologue `cloak-send mailbox
+  v4`) from the sender's static key to the recipient's, whose payload is
+  the content key. A slot authenticates the sender, and only the
+  recipient can read it. There are always 9 slots, each 1 + 2 + (1136 +
+  80) bytes: a kind (0 empty, 1 to the long-term key alone, Noise `K`, 2
+  to one of the recipient's prekeys, below, Noise `Kpsk0`), the body's
+  length, and the body, zero-padded. So the relay can't tell how many
+  devices the recipient has (about 11 KB per item). The first chunk is
+  the version byte, a 24-byte nonce and the 9 slots encrypted with
+  XChaCha20-Poly1305 (AAD `cloak-send slots v4`) under HKDF "cloak-send
+  item slots" ‖ from ‖ to of the pair's secret, so the relay sees neither
+  the kinds nor prekey IDs; then the header frame (a random ID, the time,
+  what it is, a number, below, and the disappearing-messages timer),
+  encrypted with the content key, nonce 0; then the content in chunks,
+  numbered from 1, and a SHA-256 checksum, as in a live transfer. Nothing
+  is signed: the recipient can't prove to anyone who sent it
+  (deniable).
 - Prekeys (`prekey.rs`), after Signal's X3DH and PQXDH, simplified for a
   relay of plain mailboxes. Each person leaves, for each contact, prekeys
   in a box only the two of them can find: HKDF of their shared secret,
@@ -134,6 +152,14 @@ each with its own Diffie-Hellman and key derivation.
   weekly prekey; with no weekly one either (that device hasn't been
   online for a week), a slot for the long-term key. It reads the box
   again when it has no kept one-time prekey for some device, or hourly.
+- The sender keeps, per device, `known` (the latest prekey expiry it has
+  seen) and that device's newest weekly prekey until it expires,
+  whatever the box holds later: a relay that deletes prekeys from the box
+  can't make it fall back to the long-term key. When it does fall back,
+  it reports why (`Why`), so `cloak send --to` and `cloak msg` can warn
+  (`--require-fs` refuses). Prekeys also carry a `removed` list: devices
+  the owner unlinked (`cloak devices remove`), which senders stop sending
+  to and whose prekeys they drop.
 - A slot for a prekey `P` holds the prekey's ID, a fresh X25519 key `E`
   and an ML-KEM ciphertext for `P`'s ML-KEM key (all in the Noise
   prologue); its Noise `Kpsk0` PSK is HKDF-SHA256 (salt `cloak-send
@@ -143,6 +169,18 @@ each with its own Diffie-Hellman and key derivation.
   well as the recipient's long-term key; posing as the sender takes the
   sender's key or `P`'s secret; and a quantum computer that breaks every
   X25519 key still needs the ML-KEM secret.
+- A long-term slot has none of that: Noise `K` authenticates by
+  DH(sender, recipient), which the recipient's key computes too, so
+  whoever holds the recipient's long-term key could make one that seems
+  to come from any contact (key-compromise impersonation). The recipient
+  keeps, per sender, `since` (when it started having prekeys out for
+  them) and `covered` (until when they're covered without a break).
+  Items it can open only through a long-term slot are marked
+  `sender_verified: false`, and refused once it has had prekeys out for
+  that sender, unbroken, for longer than the relay keeps items plus
+  slack (`KEEP` + 1 h + 2 h + 1 day, about 8 days): a real sender would
+  have used them. Group changes that came that way are refused after
+  1 h + 2 h + 1 day.
 - The recipient deletes a one-time prekey's secrets as soon as the item
   that used it is gone from the relay (collected, discarded or
   unreadable; not when left for later), and a weekly or unused one's once
@@ -173,7 +211,9 @@ each with its own Diffie-Hellman and key derivation.
   the item is in). The receiver keeps, per sender, scope and stream, the
   highest number seen and the gaps below it (in `seen.json`); a number past
   the next one counts the ones in between as missing until they arrive,
-  and `mailbox::missing` / `group::missing` report the count once (the CLI,
+  and so does a number below the first one seen (a day's mailbox is read
+  in random order), down to the lowest seen; `mailbox::missing` /
+  `group::missing` report the count once (the CLI,
   the chat and the desktop app say "some messages may be missing"). The
   first number seen from a stream is taken as is (a new device, or a
   stream unseen for over a year). Linked devices each have their own
@@ -200,19 +240,30 @@ each with its own Diffie-Hellman and key derivation.
   (`{group, name, epoch, secret, members, sender}`) goes to every member as
   a `Group` item in the one-to-one mailboxes, with the sender's per-epoch
   keys: a 32-byte chain key, with the link it's at, and an Ed25519
-  verifying key. Each member answers with its own keys. Each item a
+  verifying key. Each member answers with its own keys. A device keeps
+  which members it couldn't send its keys to (the relay unreachable) and
+  sends them again before its next item. Each item a
   member sends takes the next link of its chain: the item's message key
   is HKDF-SHA256(chain, "msg") and the chain moves on to HKDF(chain,
   "next") (salt `cloak-send group ratchet`), the old one forgotten.
   Group items are frames `nonce | signature | ciphertext`
-  (XChaCha20-Poly1305), the AAD (`cloak-send group v2`) binding group id,
-  epoch, the sender's ID (the first 8 bytes of its verifying key), the
-  link, item id, frame index and a last flag; the signature covers AAD,
-  nonce and ciphertext, so members can't forge each other. Frame 0 says
-  which sender and link, encrypted with a tag key from the epoch's secret
-  (so the relay doesn't see it); frame 1 is the header (id, time, offer,
-  a number per sender device and group, as above, and the timer); then
-  the content. Readers keep each sender's chain where it got to, and the
+  (XChaCha20-Poly1305), the AAD (`cloak-send group v2`) binding the
+  group id and item id (each length-prefixed), the epoch, the member's
+  key and the sender's full verifying key, the link, frame index and a
+  last flag; the signature (Ed25519) covers AAD, nonce and ciphertext, so
+  members can't forge each other, and group posts aren't deniable. Frame
+  0 is member (32) ‖ verifying key (32) ‖ link (4), encrypted with a tag
+  key from the epoch's secret (so the relay doesn't see it); frame 1 is
+  the header (id, time, offer, a number per sender device and group, as
+  above, and the timer); then the content.
+- Each sender key is bound to its member: `SenderKey.bind` is an Ed25519
+  signature over `cloak-send group sender v1` ‖ SHA-256(the epoch's secret) ‖
+  epoch ‖ member, and readers keep one verifying key per member, so no
+  member can claim another's posts. Each device makes itself new sender
+  keys after 7 days or 500 links, and on restoring a backup, and sends
+  them to the members before its next post; readers drop replaced keys
+  after 16 days. Someone who stole a member's group keys stops reading
+  that device's posts at the next rotation. Readers keep each sender's chain where it got to, and the
   message keys of links skipped over (up to 1,000, at most 2,000 ahead)
   until those items arrive; a key is deleted once its item is read (not
   when it's left for later). Items are never deleted by members (each
@@ -220,7 +271,8 @@ each with its own Diffie-Hellman and key derivation.
   device has its own chain and signing key for each epoch; a device keeps
   no copy of its own chain (only of its other devices').
 - Group membership is introduced, not verified: members are listed with
-  who added them. A new group is accepted only from a contact (or your own
+  who added them (`added_by`, for a newly introduced member, is whoever
+  sent the update that introduced them, whatever the update says). A new group is accepted only from a contact (or your own
   linked device), changes only from a current member. Concurrent changes
   resolve to the higher (epoch, secret). Removed members get a notice with
   no secret; a member who leaves sends a leave notice and every remaining
@@ -232,7 +284,8 @@ each with its own Diffie-Hellman and key derivation.
   empty emoji takes a reaction back. Older versions can't read the kind and
   drop the item.
 - Disappearing messages (`timer.rs`): a timer per contact and per group,
-  kept in `timers.json`. Changing it leaves an item of kind `Timer`
+  kept in `timers.json`, changed there only once the change has been left
+  (if leaving fails, neither side changes). Changing it leaves an item of kind `Timer`
   (`{"secs": N}`, 0 for off, 30 seconds to a year) in the conversation,
   which sets it on the other side too (the latest change wins, by its
   time) and shows there as "alex set messages to disappear after 1 day".
@@ -246,7 +299,9 @@ each with its own Diffie-Hellman and key derivation.
   groups, prekeys, seen and timers as one JSON file, sealed with a
   passphrase (age scrypt). `cloak restore` refuses to replace an identity
   without `--force`, writes the identity last, and starts `sent.json`
-  afresh. Restored while the original is still in use, two devices share
+  afresh. It drops the contacts' one-time prekeys the backup held (they
+  may have been used since; their secrets would be gone), so fresh ones
+  are taken from the boxes before the next item. Restored while the original is still in use, two devices share
   every key, prekeys included, and may read and delete each other's
   items: linking (`cloak devices link`) gives each its own.
 - Resuming: offers of files carry `resume: true`. A receiver with an
@@ -286,11 +341,27 @@ each with its own Diffie-Hellman and key derivation.
   hash of its ID (each mailbox's Durable Object is named by that hash).
   `cloak relay` does the same in memory, 1 GB by default (`--storage`).
   Senders are told.
-- Per-client limits on the hosted relay: one more Durable Object per client
-  (`Limiter`, named by a SHA-256 of its address, or its /64 for IPv6; the
-  address itself is never stored, and mailboxes never see it) allows 60
-  connections a minute (in memory), and 512 MB put into and 2 GB fetched
-  from mailboxes a day (in storage, deleted a day after the first byte).
+- No per-client limits, and no per-client key: most users share VPN and
+  Tor exits, so limits by address punish whoever shares an exit with a
+  flooder, who just moves on. Instead (`guard.rs`, the same file in
+  `cloak relay` and the hosted relay): adaptive proof of work under load
+  (HMACed single-use challenges, SHA-256 leading zero bits, difficulty
+  from a global `Load` object that counts requests, bytes, storage and
+  paired channels, with a circuit breaker and a cool-down), limits per
+  mailbox a minute, metered and capped channels, and up to 3 receivers
+  per code channel so a code can't be burned by joining first. See
+  [security.md](../security.md#floods).
+- Padding (`pad.rs`), so the relay can't tell what was sent by its exact
+  size (a reaction from a message, a short message from a long one, how
+  many members a group has): live frames under 1 KiB are padded to a
+  multiple of 256 bytes; mailbox and group items to Padmé sizes (Nikitin
+  et al., 2019: at most about 12% more, few distinct sizes), at least 512
+  bytes.
+- Safety numbers: SHA-256("cloak-send safety number" ‖ lower key ‖ higher
+  key); the first 32 bytes as eight big-endian 4-byte numbers, each mod
+  100,000: eight groups of five digits, about 133 bits. Someone in the
+  middle with a leaked code would need two keys of their own whose numbers
+  collide, about 2^66 tries.
 - Trade-off: prekeys, not a ratchet. Forward secrecy is per item, not per
   message within a conversation, and the long-term key is the fallback when
   there are no prekeys (see below). A ratchet would add state that must
@@ -310,12 +381,23 @@ after 10 minutes, and stores only encrypted mailbox items, for at most 7 days.
 - We host the default relay on Cloudflare Workers, at `relay.cloak-rs.com`,
   on the free plan: past its daily limits it refuses connections until the
   next day rather than costing anything.
-- Anyone can run their own: `cloak relay`, then `cloak send --relay host:port`.
+- Anyone can run their own: `cloak relay`, then `cloak send --relay ws://host:port`
+  (or `wss://` behind a TLS proxy).
   It gives a connection 10 seconds to finish its handshake, and takes at most
   64 at once from one address (a TLS proxy on the same machine only counts
   towards the total) and 4096 in all.
-- Connections to the relay go through the VPN tunnel when one is set up, and
-  directly otherwise, with a one-line note saying so.
+- A connection that goes silent without closing is given up on: the TLS
+  and WebSocket handshakes, and each relay command waiting for its
+  reply, fail after a minute, and the caller tries again as after any
+  other failure.
+- Connections to the relay go through the VPN tunnel when one is set up,
+  over Tor (Arti) when none is (or with `--tor`), and directly only when
+  asked (`--direct`, `CLOAK_SEND_DIRECT`, Python's `direct=True`, the
+  desktop app's setting), or for a relay on this machine
+  (`cloak_send::net::plan`). If Tor can't be reached, the error names the
+  opt-in. If the settings are encrypted and their key isn't available,
+  nothing connects.
+- A channel is a number (codes) or 64 hex digits (contacts).
 
 ## What each party learns
 
@@ -343,8 +425,8 @@ that, in the open:
   back with nothing after them aren't.
 - **Sizes and timing** of every item and every chat message, to within a few
   bytes.
-- **Addresses:** VPN exit addresses when a VPN is set up, and yours when it
-  isn't (the desktop app can refuse to connect without one).
+- **Addresses:** VPN or Tor exit addresses; yours only if you opt in to a
+  direct connection.
 
 ## What's protected, and what isn't
 
@@ -362,14 +444,16 @@ breaks X25519 with a quantum computer:
   let anyone pose as your contacts to you either: forging an item takes
   the sender's key or the prekey's secret.
 - **Mailbox items sent to the long-term key** (the recipient has no
-  prekeys: never collected yet, offline for over a week, a device being
-  linked, or a library identity without a folder; or the relay withheld
-  the prekeys, which it can): no forward secrecy and not post-quantum.
-  An item with a long-term slot as well as prekey slots counts as one:
-  the long-term key alone reads it. Someone who later steals the
-  recipient's key can read those still on the relay or recorded, and
-  could forge items to them. `Collected` says which an item was
-  (`forward_secret`).
+  prekeys: offline for over a week, a device being linked, or a library
+  identity without a folder): no forward secrecy and not post-quantum.
+  The relay can't force this by withholding prekeys from a sender that
+  has seen them (it keeps the last weekly one). An item with a long-term
+  slot as well as prekey slots counts as one: the long-term key alone
+  reads it. Someone who later steals the recipient's key can read those
+  still on the relay or recorded, and could make items that seem to come
+  from a contact; a device in regular use refuses those (above).
+  `Collected` says which an item was (`forward_secret`,
+  `sender_verified`).
 - **What a stolen device holds:** items not yet collected that were sent to
   prekeys it still has (one-time ones until the item is collected, weekly
   ones up to their deletion), and items left for later.
@@ -389,7 +473,9 @@ breaks X25519 with a quantum computer:
   already read or sent. The epoch's secret (which names the mailbox and
   hides who sent each item) is kept while the epoch is read.
 - **Backups** hold every key in the folder, prekeys included: the file
-  and its passphrase read what the device could when it was made.
+  and its passphrase read what the device could when it was made. A
+  restored device makes itself new group keys, sent to the members before
+  its next post.
 - **`cloak seal` files** for contacts whose post-quantum key is known are
   post-quantum (ML-KEM-768 + X25519); otherwise X25519 only. Neither is
   forward secret: the recipient's key opens them whenever.

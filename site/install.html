@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install cloak: downloads, cargo, verify a download · cloak</title>
+<meta name="description" content="Download cloak and the desktop app for Windows, macOS and Linux, or cargo install cloak-cli with nothing but Rust. Check a download with GitHub attestations and Sigstore; builds are reproducible.">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="canonical" href="https://cloak-rs.com/install.html">
+<meta property="og:site_name" content="cloak">
+<meta property="og:title" content="Install cloak: downloads, cargo, verify a download">
+<meta property="og:description" content="Download cloak and the desktop app for Windows, macOS and Linux, or cargo install cloak-cli with nothing but Rust. Check a download with GitHub attestations and Sigstore; builds are reproducible.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://cloak-rs.com/install.html">
+<meta property="og:image" content="https://cloak-rs.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="cloak: every site through a different VPN server. Windows, macOS, Linux.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Install cloak: downloads, cargo, verify a download">
+<meta name="twitter:description" content="Download cloak and the desktop app for Windows, macOS and Linux, or cargo install cloak-cli with nothing but Rust. Check a download with GitHub attestations and Sigstore; builds are reproducible.">
+<meta name="twitter:image" content="https://cloak-rs.com/og.png">
+<meta name="theme-color" content="#05040c">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<script src="boot.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<div class="progress" aria-hidden="true"></div>
+<div class="fx" aria-hidden="true"></div>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="./" aria-label="cloak home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><path d="M16 2C8.8 2 4 8.4 4 16.2V30h5.2c.4-4.6 3-8.2 6.8-8.2s6.4 3.6 6.8 8.2H28V16.2C28 8.4 23.2 2 16 2Z" fill="url(#lg)"/><path d="M16 9.5c-3.6 0-6 3-6 6.6 0 1.3.3 2.4.9 3.4 1.4-1.2 3.1-1.9 5.1-1.9s3.7.7 5.1 1.9c.6-1 .9-2.1.9-3.4 0-3.6-2.4-6.6-6-6.6Z" fill="#000"/></svg>
+      cloak
+    </a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    <nav class="nav" id="nav" aria-label="Main">
+      <a href="network.html">Network</a>
+      <a href="messaging.html">Messaging</a>
+      <a href="agents.html">Agent tools</a>
+      <a href="code.html">cloak code</a>
+      <a href="system-vpn.html">System VPN</a>
+      <a href="desktop.html">Desktop</a>
+      <a href="security.html">Security</a>
+      <a href="libraries.html">Libraries</a>
+      <a href="install.html" aria-current="page">Install</a>
+      <a class="btn btn-quiet btn-sm" href="https://github.com/super-msv/cloak-rs">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<section class="page-hero">
+  <canvas class="scene" aria-hidden="true"></canvas>
+  <div class="wrap">
+    <span class="kicker">Install</span>
+    <h1 data-decode><span class="neon-c">Bring your own VPN.</span> <span class="neon-m">Keep your own keys.</span></h1>
+    <p class="lede">cloak isn't a VPN provider. It uses the WireGuard keys from subscriptions you already have, kept encrypted on your disk. Download it, or build it with nothing but Rust.</p>
+    <div class="cta" style="margin-top:2rem">
+      <div class="install"><span class="p">$</span><code>cargo install cloak-cli</code><button class="copy" data-copy="cargo install cloak-cli">Copy</button></div>
+    </div>
+  </div>
+</section>
+
+<nav class="toc" aria-label="On this page"><div class="wrap"><b>On this page</b>
+  <a href="#download">Download</a><a href="#desktop">Desktop app</a><a href="#cargo">With Cargo</a><a href="#system">Whole system</a><a href="#python">Python</a><a href="#verify">Check a download</a><a href="#source">From source</a><a href="#uninstall">Uninstall</a>
+</div></nav>
+
+<section class="band" id="download">
+  <div class="wrap">
+    <div class="head center">
+      <span class="kicker">Download</span>
+      <h2 data-decode>One program. <em>Every tool.</em></h2>
+      <p class="lede">Unpack it, run <code>cloak setup</code> to add your VPN, then <code>cloak curl</code>, <code>cloak run</code>, or <code>cloak up</code> as root (Administrator on Windows). With Tor and the browser look built in.</p>
+    </div>
+    <div class="tabs">
+      <div class="channel" role="radiogroup" aria-label="Release channel">
+        <button role="radio" aria-checked="true" data-channel="stable">Stable</button>
+        <button role="radio" aria-checked="false" data-channel="nightly">Nightly</button>
+      </div>
+      <div class="downloads" data-base-stable="https://github.com/super-msv/cloak-rs/releases/latest/download/" data-base-nightly="https://github.com/super-msv/cloak-rs/releases/download/nightly/">
+        <a class="dl" data-os="windows" data-file="cloak-windows-x86_64.zip" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-windows-x86_64.zip"><b>Windows</b><small>x86_64 · zip</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+        <a class="dl" data-os="mac" data-file="cloak-macos-arm64.tar.gz" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-macos-arm64.tar.gz"><b>macOS</b><small>Apple silicon</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+        <a class="dl" data-os="mac" data-file="cloak-macos-x86_64.tar.gz" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-macos-x86_64.tar.gz"><b>macOS</b><small>Intel</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+        <a class="dl" data-os="linux" data-file="cloak-linux-x86_64.tar.gz" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-linux-x86_64.tar.gz"><b>Linux</b><small>x86_64</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+        <a class="dl" data-os="linux" data-file="cloak-linux-arm64.tar.gz" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-linux-arm64.tar.gz"><b>Linux</b><small>arm64</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+      </div>
+      <p class="muted center-text" data-note="stable">Stable releases, cut after testing. On macOS it isn't notarized yet, so run <code class="nowrap">xattr -d com.apple.quarantine cloak</code> once.</p>
+      <p class="muted center-text" data-note="nightly" hidden>Built from every change: the newest features and fixes, and sometimes new bugs. <a href="https://github.com/super-msv/cloak-rs/releases/tag/nightly">All nightly files</a>.</p>
+      <h3 class="dl-head" id="desktop">The desktop app</h3>
+      <div class="downloads">
+        <a class="dl" data-os="windows" data-file="cloak-desktop-windows-x86_64-setup.exe" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-desktop-windows-x86_64-setup.exe"><b>Windows</b><small>installer</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+        <a class="dl" data-os="mac" data-file="cloak-desktop-macos-arm64.dmg" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-desktop-macos-arm64.dmg"><b>macOS</b><small>Apple silicon</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+        <a class="dl" data-os="mac" data-file="cloak-desktop-macos-x86_64.dmg" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-desktop-macos-x86_64.dmg"><b>macOS</b><small>Intel</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+        <a class="dl" data-os="linux" data-file="cloak-desktop-linux-x86_64.deb" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-desktop-linux-x86_64.deb"><b>Linux</b><small>deb</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+        <a class="dl" data-os="linux" data-file="cloak-desktop-linux-x86_64.AppImage" href="https://github.com/super-msv/cloak-rs/releases/latest/download/cloak-desktop-linux-x86_64.AppImage"><b>Linux</b><small>AppImage</small><span class="dl-arrow" aria-hidden="true">↓</span></a>
+      </div>
+      <p class="muted center-text"><a href="desktop.html">The desktop app</a>: messages, files and the system-wide VPN in a window. Not signed by Apple or Microsoft yet, so your system may warn about an unknown publisher.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="cargo">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">With Cargo</span>
+      <h2 data-decode>Nothing to install <em>but Rust.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> cargo install cloak-cli
+<span class="p">$</span> cloak setup   <span class="c"># pick your VPN, drag in its WireGuard file</span>
+<span class="p">$</span> cloak curl https://example.com</pre>
+      <ul>
+        <li><strong>Needs only Rust 1.92 or newer</strong> (<a href="https://rustup.rs">rustup</a>): no CMake, Clang, NASM, OpenSSL or pkg-config. Tor is included.</li>
+        <li><strong>The browser look is opt-in</strong>: <code>cargo install cloak-cli -F impersonate</code> needs Rust 1.98, CMake and Clang (and NASM on Windows). The downloads and the Python wheels already have it.</li>
+        <li><code>cloak run</code> is Linux only; elsewhere, the system VPN with a program rule does the same.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="system">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Whole system</span>
+      <h2 data-decode>For <em>every app.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> sudo cargo install --root /usr/local cloak-cli
+<span class="p">$</span> sudo cloak setup             <span class="c"># keys in /etc/cloak, encrypted</span>
+<span class="p">$</span> sudo cloak up
+<span class="p">$</span> sudo cloak service install   <span class="c"># at every boot, with the kill switch from boot</span>
+<span class="c"># Windows: an Administrator terminal; settings in %ProgramData%\cloak</span></pre>
+      <p>With no settings file at all, everything goes through the VPN and ads are blocked. After upgrading cloak, run <code>sudo cloak service install</code> again so the service uses the new version. Read <a href="system-vpn.html#stuck">how to get back online</a> before you need it.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="python">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Python and Rust</span>
+      <h2 data-decode>In <em>your own code.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> pip install cloak-requests
+<span class="p">$</span> cargo add cloak-reqwest</pre>
+      <p>Pre-built Python wheels for Linux, macOS and Windows, with the browser look built in. No Rust needed. <a href="libraries.html">The libraries</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="verify">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Check a download</span>
+      <h2 data-decode>Don't trust the download. <em>Verify it.</em></h2>
+    </div>
+    <div class="prose">
+      <p>Every file on a release page is built on GitHub's runners, with a signed build provenance attestation: which repository, workflow and commit it came from.</p>
+<pre class="snippet"><span class="p">$</span> gh attestation verify cloak-linux-x86_64.tar.gz --repo super-msv/cloak-rs</pre>
+      <p><code>SHA256SUMS</code> lists every file's checksum and is signed with Sigstore, with no long-lived key. Check the file, then the signature. A stable release is signed by the release workflow running for a version tag:</p>
+<pre class="snippet"><span class="p">$</span> sha256sum --ignore-missing -c SHA256SUMS      <span class="c"># macOS: shasum -a 256 -c</span>
+<span class="p">$</span> cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    --certificate-identity-regexp '^https://github\.com/super-msv/cloak-rs/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$'</pre>
+      <p>A nightly is signed by the same workflow running on <code>main</code>:</p>
+<pre class="snippet"><span class="p">$</span> cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    --certificate-identity 'https://github.com/super-msv/cloak-rs/.github/workflows/release.yml@refs/heads/main'</pre>
+      <p id="reproducible"><strong>Reproducible builds.</strong> Each release builds the Linux x86_64 archive twice, on separate runners, in different folders and with different file permissions, and a job checks the two are identical, byte for byte. Locked dependencies, fixed paths, normalized file modes and archive times from the commit make that possible. <code>cloak --version</code> says which channel a binary is from.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="source">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">From source</span>
+      <h2 data-decode>Build it <em>yourself.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> git clone https://github.com/super-msv/cloak-rs
+<span class="p">$</span> cd cloak-rs
+<span class="p">$</span> cargo build --release -p cloak-cli                  <span class="c"># target/release/cloak</span>
+<span class="p">$</span> cargo build --release -p cloak-cli -F impersonate   <span class="c"># as the downloads are</span></pre>
+      <p>The desktop app needs Tauri's command (<code>cargo install tauri-cli</code>) and, on Linux, WebKitGTK; then <code>cd desktop &amp;&amp; cargo tauri build</code>. Everything else: <a href="https://github.com/super-msv/cloak-rs/blob/main/docs/building.md">building.md</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="uninstall">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Uninstall</span>
+      <h2 data-decode>Leave nothing <em>blocked.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> sudo cloak service uninstall   <span class="c"># stops it, removes its copy and the boot block</span>
+<span class="p">$</span> sudo cloak down                <span class="c"># lifts the kill switch, if it's still on</span>
+<span class="p">$</span> cargo uninstall cloak-cli      <span class="c"># or delete the program you downloaded</span></pre>
+      <p>Removing the desktop app with its Linux package or the Windows uninstaller lifts the kill switch for you. On a Mac, turn it off before dragging the app to the Trash. If the <code>cloak</code> command is already gone, the <a href="system-vpn.html#stuck">last-resort commands</a> lift it with your system's own tools.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise">
+  <div class="wrap pager">
+    <a href="libraries.html"><small>Back</small><b>Rust and Python</b></a>
+    <a class="next" href="network.html"><small>Start here</small><b>The private network</b></a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div><b>Use it</b><a href="network.html">Browse privately</a><a href="agents.html#web">Fetch and search</a><a href="messaging.html">Messages and files</a><a href="code.html">cloak code</a><a href="agents.html">Agent tools</a><a href="system-vpn.html">System VPN and kill switch</a><a href="system-vpn.html#stuck">Internet blocked?</a><a href="desktop.html">The desktop app</a></div>
+      <div><b>Build with it</b><a href="libraries.html">Rust and Python</a><a href="install.html">Install</a><a href="https://github.com/super-msv/cloak-rs/blob/main/CHANGELOG.md">Changelog</a></div>
+      <div><b>Trust it</b><a href="security.html">Security and threat model</a><a href="canary.txt">Warrant canary</a><a href="pubkey.txt">Signing key</a><a href="install.html#verify">Check a download</a><a href="https://github.com/super-msv/cloak-rs">Source code</a></div>
+      <div><b>Read more</b><a href="https://github.com/super-msv/cloak-rs/blob/main/docs/README.md">Documentation</a><a href="https://crates.io/crates/cloak-cli">crates.io</a><a href="https://pypi.org/project/cloak-requests/">PyPI</a><a href="llms.txt">llms.txt</a><a href="llms-full.txt">llms-full.txt</a></div>
+    </div>
+    <span>cloak · open source under the MIT license · no analytics, no cookies, nothing loaded from anyone else</span>
+  </div>
+</footer>
+
+<script src="main.js" defer></script>
+<script src="scenes/install.js" defer></script>
+</body>
+</html>

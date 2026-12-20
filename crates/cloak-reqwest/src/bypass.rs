@@ -53,6 +53,7 @@ pub fn set_mark(socket: &impl AsSocket, mark: u32) -> io::Result<()> {
     setsockopt(socket, libc::SOL_SOCKET, libc::SO_MARK, mark as libc::c_int)
 }
 
+/// Sets Linux's `SO_MARK` on a socket: unsupported on this system.
 #[cfg(not(target_os = "linux"))]
 pub fn set_mark(_socket: &impl AsSocket, _mark: u32) -> io::Result<()> {
     Err(io::Error::new(

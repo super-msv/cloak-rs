@@ -16,7 +16,16 @@
 //!    still can't read it. Contacts' sessions ([`Session::establish_known`],
 //!    Noise `KK`) do the same.
 //! 4. Every message after that is a Noise transport message (ChaCha20-
-//!    Poly1305, in order, at most 64 KiB), carrying one [`Frame`].
+//!    Poly1305, in order, at most 64 KiB), carrying one frame, padded to
+//!    one of a few sizes (see [`crate::pad`]).
+//!
+//! Each side says what it can do in its handshake message's payload
+//! (encrypted and authenticated by the handshake, so the relay can neither
+//! read nor change it): [`CAPS`] and a version. A side from before 0.8
+//! sends nothing there, and ignores what it gets: the other side then
+//! sends it nothing it wouldn't understand ([`Kind::Pad`] frames, used for
+//! cover traffic and to pad a transfer's total, only go to a [`VERSION`]
+//! 2 side, which drops them).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,7 +37,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::code::Code;
 use crate::net::Ws;
-use crate::relay::PAIRED;
+use crate::relay::{PAIRED, WAITING};
 
 const NOISE: &str = "Noise_NNpsk0_25519_ChaChaPoly_SHA256";
 /// Ties the key to this protocol and version.
@@ -37,6 +46,26 @@ const SPAKE_ID: &[u8] = b"cloak-send v1";
 const NOISE_MAX: usize = 65_535;
 /// Largest payload in one frame (Noise tag and frame kind taken off).
 pub const FRAME_MAX: usize = NOISE_MAX - 16 - 1 - 2;
+/// What a side puts in its handshake message, followed by its
+/// [`VERSION`].
+pub const CAPS: &[u8] = b"cloak-send caps ";
+/// This side's version of the channel: 2 drops [`Kind::Pad`] frames (cover
+/// traffic). A side that says nothing is 1.
+pub const VERSION: u8 = 2;
+
+fn caps() -> Vec<u8> {
+    let mut c = CAPS.to_vec();
+    c.push(VERSION);
+    c
+}
+
+/// The version the other side said in its handshake payload.
+fn version_in(payload: &[u8]) -> u8 {
+    match payload.strip_prefix(CAPS) {
+        Some([v, ..]) => (*v).max(1),
+        _ => 1,
+    }
+}
 
 /// What went wrong with the channel.
 #[derive(Debug)]
@@ -49,7 +78,12 @@ pub enum Error {
     Unverified,
     /// The other side sent something it shouldn't have.
     Protocol(String),
+    /// The other side stopped answering.
     Timeout,
+    /// The other side left before the session was set up, and the relay
+    /// has the channel waiting for someone else (a code's channel takes a
+    /// few tries, see [`crate::guard::JOINS`]).
+    Unpaired,
 }
 
 impl std::fmt::Display for Error {
@@ -57,7 +91,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::WrongCode => write!(
                 f,
-                "the codes don't match: check it and start again (each code works only once)"
+                "the codes don't match: check it and try again (a code takes 3 tries), or ask for a new one"
             ),
             Error::Gone => write!(f, "the other side disconnected"),
             Error::Unverified => write!(
@@ -66,6 +100,7 @@ impl std::fmt::Display for Error {
             ),
             Error::Protocol(e) => write!(f, "unexpected message from the other side: {e}"),
             Error::Timeout => write!(f, "timed out waiting for the other side"),
+            Error::Unpaired => write!(f, "the other side left before the session was set up"),
         }
     }
 }
@@ -78,7 +113,9 @@ impl std::error::Error for Error {}
 pub enum Kind {
     /// What's being sent (JSON), from the sender.
     Offer = 1,
+    /// The receiver takes the offer.
     Accept = 2,
+    /// The receiver turns it down.
     Decline = 3,
     /// Some of the content.
     Data = 4,
@@ -96,7 +133,9 @@ pub enum Kind {
     Stream = 10,
     /// Where a resumed transfer continues (8 bytes, big-endian).
     Resume = 11,
-    /// Padding in a mailbox item, ignored (see [`crate::pad`]).
+    /// Padding, dropped on arrival: in a mailbox item, after a padded
+    /// transfer, and as cover traffic in a chat (see [`crate::pad`],
+    /// [`crate::cover`]). Only sent to a [`VERSION`] 2 side.
     Pad = 12,
 }
 
@@ -125,12 +164,15 @@ pub struct Session {
     ws: Ws,
     noise: Mutex<snow::TransportState>,
     buf: Vec<u8>,
+    peer: u8,
+    pad_total: bool,
 }
 
 async fn next_binary(ws: &mut Ws) -> Result<Vec<u8>, Error> {
     loop {
         match ws.next().await {
             Some(Ok(Message::Binary(b))) => return Ok(b.to_vec()),
+            Some(Ok(Message::Text(t))) if t.as_str() == WAITING => return Err(Error::Unpaired),
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(Error::Gone),
             Some(Ok(_)) => {}
         }
@@ -163,13 +205,26 @@ impl Session {
     /// Sets up the channel, once paired. `initiator`: the side that opened
     /// the channel (the sender).
     pub async fn establish(mut ws: Ws, code: &Code, initiator: bool) -> Result<Session, Error> {
-        let limit = Duration::from_secs(60);
+        let (noise, peer) =
+            Self::key_exchange(&mut ws, code, initiator, Duration::from_secs(60)).await?;
+        Ok(Session::new(ws, noise, peer))
+    }
+
+    /// The key exchange and Noise handshake of [`establish`](Self::establish),
+    /// leaving the WebSocket with the caller (to try again on it), within
+    /// `limit`.
+    pub(crate) async fn key_exchange(
+        ws: &mut Ws,
+        code: &Code,
+        initiator: bool,
+        limit: Duration,
+    ) -> Result<(snow::TransportState, u8), Error> {
         let setup = async {
             let password = Password::new(code.to_string().as_bytes());
             let (spake, outbound) =
                 Spake2::<Ed25519Group>::start_symmetric(&password, &Identity::new(SPAKE_ID));
-            send_binary(&mut ws, outbound).await?;
-            let inbound = next_binary(&mut ws).await?;
+            send_binary(ws, outbound).await?;
+            let inbound = next_binary(ws).await?;
             let key = spake
                 .finish(&inbound)
                 .map_err(|e| Error::Protocol(format!("key exchange: {e:?}")))?;
@@ -181,39 +236,41 @@ impl Session {
                 .psk(0, &key)
                 .expect("psk slot 0");
             let mut buf = vec![0u8; NOISE_MAX];
-            let noise = if initiator {
+            let (noise, peer) = if initiator {
                 let mut hs = builder.build_initiator().expect("initiator");
-                let n = hs.write_message(&[], &mut buf).expect("first message");
-                send_binary(&mut ws, buf[..n].to_vec()).await?;
-                let reply = next_binary(&mut ws).await.map_err(|e| match e {
+                let n = hs.write_message(&caps(), &mut buf).expect("first message");
+                send_binary(ws, buf[..n].to_vec()).await?;
+                let reply = next_binary(ws).await.map_err(|e| match e {
                     // The receiver hangs up when the codes don't match.
                     Error::Gone => Error::WrongCode,
                     e => e,
                 })?;
-                hs.read_message(&reply, &mut buf)
+                let n = hs
+                    .read_message(&reply, &mut buf)
                     .map_err(|_| Error::WrongCode)?;
-                hs
+                (hs, version_in(&buf[..n]))
             } else {
                 let mut hs = builder.build_responder().expect("responder");
-                let first = next_binary(&mut ws).await?;
-                if hs.read_message(&first, &mut buf).is_err() {
+                let first = next_binary(ws).await?;
+                let Ok(n) = hs.read_message(&first, &mut buf) else {
                     let _ = ws.close(None).await;
                     return Err(Error::WrongCode);
-                }
-                let n = hs.write_message(&[], &mut buf).expect("reply");
-                send_binary(&mut ws, buf[..n].to_vec()).await?;
-                hs
+                };
+                let peer = version_in(&buf[..n]);
+                let n = hs.write_message(&caps(), &mut buf).expect("reply");
+                send_binary(ws, buf[..n].to_vec()).await?;
+                (hs, peer)
             };
-            upgrade(&mut ws, noise, initiator).await
+            Ok::<_, Error>((upgrade(ws, noise, initiator).await?, peer))
         };
-        let noise = tokio::time::timeout(limit, setup)
+        tokio::time::timeout(limit, setup)
             .await
-            .map_err(|_| Error::Timeout)??;
-        Ok(Session {
-            ws,
-            noise: Mutex::new(noise),
-            buf: vec![0u8; NOISE_MAX],
-        })
+            .map_err(|_| Error::Timeout)?
+    }
+
+    /// A session from a finished [`key_exchange`](Self::key_exchange).
+    pub(crate) fn from_parts(ws: Ws, noise: snow::TransportState, peer: u8) -> Session {
+        Session::new(ws, noise, peer)
     }
 
     /// Sets up the channel with a contact, once paired on the relay: a
@@ -226,29 +283,70 @@ impl Session {
         initiator: bool,
     ) -> Result<Session, Error> {
         let setup = async {
-            let hs = handshake_known(&mut ws, me, them, initiator).await?;
-            upgrade(&mut ws, hs, initiator).await
+            let (hs, peer) = handshake_known(&mut ws, me, them, initiator, &caps()).await?;
+            Ok::<_, Error>((upgrade(&mut ws, hs, initiator).await?, peer))
         };
-        let noise = tokio::time::timeout(Duration::from_secs(60), setup)
+        let (noise, peer) = tokio::time::timeout(Duration::from_secs(60), setup)
             .await
             .map_err(|_| Error::Timeout)??;
-        Ok(Session {
+        Ok(Session::new(ws, noise, peer))
+    }
+
+    fn new(ws: Ws, noise: snow::TransportState, peer: u8) -> Session {
+        Session {
             ws,
             noise: Mutex::new(noise),
             buf: vec![0u8; NOISE_MAX],
-        })
+            peer,
+            pad_total: false,
+        }
+    }
+
+    /// The other side's [`VERSION`]: 1 for a side from before 0.8, which
+    /// can't take [`Kind::Pad`] frames (so no cover traffic, and no padded
+    /// total).
+    pub fn peer_version(&self) -> u8 {
+        self.peer
+    }
+
+    /// Pads what [`crate::transfer::send`] sends to a Padmé size in all
+    /// (`cloak send --pad`), if the other side takes it
+    /// ([`peer_version`](Self::peer_version) 2).
+    pub fn pad_total(&mut self, on: bool) {
+        self.pad_total = on;
+    }
+
+    /// Whether the total is padded: asked for, and the other side takes it.
+    pub fn pads_total(&self) -> bool {
+        self.pad_total && self.peer >= 2
     }
 
     /// Sends one frame. `data` is at most [`FRAME_MAX`] bytes.
     pub async fn send(&mut self, kind: Kind, data: &[u8]) -> Result<(), Error> {
-        let out = seal(&self.noise, &mut self.buf, kind, data)?;
+        self.send_padded(kind, data, 0).await
+    }
+
+    /// Sends one frame with `extra` zeros of padding in it, on top of the
+    /// usual (`data` and `extra` together at most [`FRAME_MAX`]).
+    pub async fn send_padded(
+        &mut self,
+        kind: Kind,
+        data: &[u8],
+        extra: usize,
+    ) -> Result<(), Error> {
+        let out = seal(&self.noise, &mut self.buf, kind, data, extra)?;
         send_binary(&mut self.ws, out).await
     }
 
-    /// The next frame.
+    /// The next frame ([`Kind::Pad`] frames are dropped).
     pub async fn recv(&mut self) -> Result<(Kind, Vec<u8>), Error> {
-        let msg = next_binary(&mut self.ws).await?;
-        open(&self.noise, &mut self.buf, &msg)
+        loop {
+            let msg = next_binary(&mut self.ws).await?;
+            match open(&self.noise, &mut self.buf, &msg)? {
+                (Kind::Pad, _) => continue,
+                got => return Ok(got),
+            }
+        }
     }
 
     /// Closes the channel.
@@ -265,6 +363,7 @@ impl Session {
                 sink,
                 noise: noise.clone(),
                 buf: vec![0u8; NOISE_MAX],
+                peer: self.peer,
             },
             SessionRx {
                 stream,
@@ -282,7 +381,8 @@ async fn handshake_known(
     me: &crate::contacts::Identity,
     them: &crate::contacts::PublicKey,
     initiator: bool,
-) -> Result<snow::HandshakeState, Error> {
+    caps: &[u8],
+) -> Result<(snow::HandshakeState, u8), Error> {
     let builder = snow::Builder::new(crate::contacts::KK.parse().expect("valid Noise name"))
         .local_private_key(me.secret())
         .and_then(|b| b.remote_public_key(them))
@@ -291,25 +391,27 @@ async fn handshake_known(
     let mut buf = vec![0u8; NOISE_MAX];
     if initiator {
         let mut hs = builder.build_initiator().expect("initiator");
-        let n = hs.write_message(&[], &mut buf).expect("first message");
+        let n = hs.write_message(caps, &mut buf).expect("first message");
         send_binary(ws, buf[..n].to_vec()).await?;
         let reply = next_binary(ws).await.map_err(|e| match e {
             Error::Gone => Error::Unverified,
             e => e,
         })?;
-        hs.read_message(&reply, &mut buf)
+        let n = hs
+            .read_message(&reply, &mut buf)
             .map_err(|_| Error::Unverified)?;
-        Ok(hs)
+        Ok((hs, version_in(&buf[..n])))
     } else {
         let mut hs = builder.build_responder().expect("responder");
         let first = next_binary(ws).await?;
-        if hs.read_message(&first, &mut buf).is_err() {
+        let Ok(n) = hs.read_message(&first, &mut buf) else {
             let _ = ws.close(None).await;
             return Err(Error::Unverified);
-        }
-        let n = hs.write_message(&[], &mut buf).expect("reply");
+        };
+        let peer = version_in(&buf[..n]);
+        let n = hs.write_message(caps, &mut buf).expect("reply");
         send_binary(ws, buf[..n].to_vec()).await?;
-        Ok(hs)
+        Ok((hs, peer))
     }
 }
 
@@ -394,11 +496,12 @@ fn seal(
     buf: &mut [u8],
     kind: Kind,
     data: &[u8],
+    extra: usize,
 ) -> Result<Vec<u8>, Error> {
-    assert!(data.len() <= FRAME_MAX);
-    // The type, the data, zeros, and how many zeros (2 bytes): small frames
-    // share a few sizes (see [`crate::pad`]).
-    let pad = crate::pad::frame_padding(1 + data.len() + 2);
+    assert!(data.len() + extra <= FRAME_MAX);
+    // The type, the data, zeros, and how many zeros (2 bytes): frames come
+    // in a few sizes (see [`crate::pad`]).
+    let pad = extra + crate::pad::frame_padding(1 + data.len() + extra + 2);
     let mut plain = Vec::with_capacity(1 + data.len() + pad + 2);
     plain.push(kind as u8);
     plain.extend_from_slice(data);
@@ -442,17 +545,25 @@ pub struct SessionTx {
     sink: SplitSink<Ws, Message>,
     noise: Arc<Mutex<snow::TransportState>>,
     buf: Vec<u8>,
+    peer: u8,
 }
 
 impl SessionTx {
+    /// The other side's version (see [`Session::peer_version`]).
+    pub fn peer_version(&self) -> u8 {
+        self.peer
+    }
+
+    /// Sends one frame (encrypted and padded).
     pub async fn send(&mut self, kind: Kind, data: &[u8]) -> Result<(), Error> {
-        let out = seal(&self.noise, &mut self.buf, kind, data)?;
+        let out = seal(&self.noise, &mut self.buf, kind, data, 0)?;
         self.sink
             .send(Message::binary(out))
             .await
             .map_err(|_| Error::Gone)
     }
 
+    /// Closes the session cleanly.
     pub async fn close(mut self) {
         let _ = self.sink.close().await;
     }
@@ -466,10 +577,15 @@ pub struct SessionRx {
 }
 
 impl SessionRx {
+    /// The next frame from the other side ([`Kind::Pad`] frames, cover
+    /// traffic, are dropped).
     pub async fn recv(&mut self) -> Result<(Kind, Vec<u8>), Error> {
         loop {
             match self.stream.next().await {
-                Some(Ok(Message::Binary(b))) => return open(&self.noise, &mut self.buf, &b),
+                Some(Ok(Message::Binary(b))) => match open(&self.noise, &mut self.buf, &b)? {
+                    (Kind::Pad, _) => {}
+                    got => return Ok(got),
+                },
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(Error::Gone),
                 Some(Ok(_)) => {}
             }
@@ -528,10 +644,10 @@ mod tests {
             let (old, new) = (Me::generate(), Me::generate());
             let (ko, kn) = (*old.public(), *new.public());
             let old_side = async {
-                let hs = handshake_known(&mut old_ws, &old, &kn, !new_side_leads).await?;
+                let (hs, _) = handshake_known(&mut old_ws, &old, &kn, !new_side_leads, &[]).await?;
                 let noise = Mutex::new(hs.into_transport_mode().expect("done"));
                 let mut buf = vec![0u8; NOISE_MAX];
-                let frame = seal(&noise, &mut buf, Kind::Text, b"hi")?;
+                let frame = seal(&noise, &mut buf, Kind::Text, b"hi", 0)?;
                 send_binary(&mut old_ws, frame).await
             };
             let (sent, got) = tokio::join!(
@@ -542,5 +658,107 @@ mod tests {
             let err = got.err().expect("an old peer was accepted").to_string();
             assert!(err.contains("post-quantum"), "{err}");
         }
+    }
+
+    /// Two contacts' sessions; `old_a`: the first side is from before 0.8
+    /// (says nothing in its handshake).
+    async fn pair(old_a: bool) -> (Session, Session) {
+        let (mut wa, wb) = sockets().await;
+        let (alex, sam) = (Me::generate(), Me::generate());
+        let (ka, ks) = (*alex.public(), *sam.public());
+        let initiator = ka < ks;
+        let a = async {
+            let caps = if old_a { vec![] } else { caps() };
+            let (hs, peer) = handshake_known(&mut wa, &alex, &ks, initiator, &caps).await?;
+            let noise = upgrade(&mut wa, hs, initiator).await?;
+            Ok::<_, Error>(Session::new(wa, noise, peer))
+        };
+        let (a, b) = tokio::join!(a, Session::establish_known(wb, &sam, &ka, !initiator));
+        (a.unwrap(), b.unwrap())
+    }
+
+    fn transport() -> snow::TransportState {
+        let b = || snow::Builder::new("Noise_NN_25519_ChaChaPoly_SHA256".parse().unwrap());
+        let mut i = b().build_initiator().unwrap();
+        let mut r = b().build_responder().unwrap();
+        let (mut m, mut p) = ([0u8; 200], [0u8; 200]);
+        let n = i.write_message(&[], &mut m).unwrap();
+        r.read_message(&m[..n], &mut p).unwrap();
+        let n = r.write_message(&[], &mut m).unwrap();
+        i.read_message(&m[..n], &mut p).unwrap();
+        i.into_transport_mode().unwrap()
+    }
+
+    /// Every frame, whatever it carries, is one of the wire sizes; a cover
+    /// frame is the same size as a short message.
+    #[test]
+    fn frames_on_the_wire_are_bucketed() {
+        let noise = Mutex::new(transport());
+        let mut buf = vec![0u8; NOISE_MAX];
+        for len in [0, 1, 100, 237, 238, 1000, 5000, 40_000, FRAME_MAX] {
+            let data = vec![7u8; len];
+            let out = seal(&noise, &mut buf, Kind::Data, &data, 0).unwrap();
+            assert!(
+                crate::pad::is_wire_bucket(out.len()),
+                "{len}: {}",
+                out.len()
+            );
+        }
+        let cover = seal(&noise, &mut buf, Kind::Pad, &[], 0).unwrap();
+        let text = seal(&noise, &mut buf, Kind::Text, b"see you at 6?", 0).unwrap();
+        assert_eq!(cover.len(), 256);
+        assert_eq!(cover.len(), text.len());
+        // Extra padding fills a frame up.
+        let full = seal(&noise, &mut buf, Kind::Data, &[1; 10], FRAME_MAX - 10).unwrap();
+        assert_eq!(full.len(), crate::pad::WIRE_MAX);
+    }
+
+    /// Both sides of 0.8 know it of each other; cover frames are dropped on
+    /// arrival, so only the real messages come out.
+    #[tokio::test]
+    async fn cover_frames_are_dropped() {
+        let (mut a, mut b) = pair(false).await;
+        assert_eq!((a.peer_version(), b.peer_version()), (2, 2));
+        a.send(Kind::Pad, &[]).await.unwrap();
+        a.send(Kind::Text, b"one").await.unwrap();
+        a.send_padded(Kind::Pad, &[], 5000).await.unwrap();
+        a.send(Kind::Text, b"two").await.unwrap();
+        assert_eq!(b.recv().await.unwrap(), (Kind::Text, b"one".to_vec()));
+        assert_eq!(b.recv().await.unwrap(), (Kind::Text, b"two".to_vec()));
+        let (tx, _rx) = a.split();
+        let (mut pacer, note) = crate::cover::Pacer::new(tx, Some(Duration::from_millis(1)));
+        assert!(note.is_none() && pacer.covering());
+        pacer.send(Kind::Text, b"queued").await.unwrap();
+        pacer.fire().await.unwrap();
+        pacer.fire().await.unwrap();
+        pacer.fire().await.unwrap();
+        assert_eq!(pacer.covers(), 2);
+        pacer.send(Kind::Text, b"last").await.unwrap();
+        pacer.leave().await;
+        assert_eq!(b.recv().await.unwrap(), (Kind::Text, b"queued".to_vec()));
+        assert_eq!(b.recv().await.unwrap(), (Kind::Text, b"last".to_vec()));
+        assert_eq!(b.recv().await.unwrap().0, Kind::Bye);
+    }
+
+    /// With a side from before 0.8: it gets padded frames it reads as
+    /// before (the padding was always inside), and never a cover frame.
+    #[tokio::test]
+    async fn an_older_side_still_talks() {
+        let (mut old, mut new) = pair(true).await;
+        assert_eq!(new.peer_version(), 1);
+        assert_eq!(old.peer_version(), 2);
+        new.send(Kind::Text, &[b'x'; 3000]).await.unwrap();
+        assert_eq!(old.recv().await.unwrap(), (Kind::Text, vec![b'x'; 3000]));
+        old.send(Kind::Text, b"hi").await.unwrap();
+        assert_eq!(new.recv().await.unwrap(), (Kind::Text, b"hi".to_vec()));
+        new.pad_total(true);
+        assert!(!new.pads_total());
+        let (tx, _rx) = new.split();
+        let (mut pacer, note) = crate::cover::Pacer::new(tx, Some(Duration::from_secs(1)));
+        assert_eq!(note, Some(crate::cover::OLD_PEER));
+        assert!(!pacer.covering());
+        pacer.fire().await.unwrap();
+        pacer.send(Kind::Text, b"now").await.unwrap();
+        assert_eq!(old.recv().await.unwrap(), (Kind::Text, b"now".to_vec()));
     }
 }

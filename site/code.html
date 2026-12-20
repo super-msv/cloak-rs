@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cloak code, a private coding agent · cloak</title>
+<meta name="description" content="A coding agent in your terminal: local models directly, cloud models only over your VPN or Tor, commands sandboxed with their network held to cloak&#x27;s proxy, secrets by name and personal data swapped for placeholders.">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="canonical" href="https://cloak-rs.com/code.html">
+<meta property="og:site_name" content="cloak">
+<meta property="og:title" content="cloak code, a private coding agent">
+<meta property="og:description" content="A coding agent in your terminal: local models directly, cloud models only over your VPN or Tor, commands sandboxed with their network held to cloak&#x27;s proxy, secrets by name and personal data swapped for placeholders.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://cloak-rs.com/code.html">
+<meta property="og:image" content="https://cloak-rs.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="cloak: every site through a different VPN server. Windows, macOS, Linux.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="cloak code, a private coding agent">
+<meta name="twitter:description" content="A coding agent in your terminal: local models directly, cloud models only over your VPN or Tor, commands sandboxed with their network held to cloak&#x27;s proxy, secrets by name and personal data swapped for placeholders.">
+<meta name="twitter:image" content="https://cloak-rs.com/og.png">
+<meta name="theme-color" content="#05040c">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<script src="boot.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<div class="progress" aria-hidden="true"></div>
+<div class="fx" aria-hidden="true"></div>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="./" aria-label="cloak home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><path d="M16 2C8.8 2 4 8.4 4 16.2V30h5.2c.4-4.6 3-8.2 6.8-8.2s6.4 3.6 6.8 8.2H28V16.2C28 8.4 23.2 2 16 2Z" fill="url(#lg)"/><path d="M16 9.5c-3.6 0-6 3-6 6.6 0 1.3.3 2.4.9 3.4 1.4-1.2 3.1-1.9 5.1-1.9s3.7.7 5.1 1.9c.6-1 .9-2.1.9-3.4 0-3.6-2.4-6.6-6-6.6Z" fill="#000"/></svg>
+      cloak
+    </a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    <nav class="nav" id="nav" aria-label="Main">
+      <a href="network.html">Network</a>
+      <a href="messaging.html">Messaging</a>
+      <a href="agents.html">Agent tools</a>
+      <a href="code.html" aria-current="page">cloak code</a>
+      <a href="system-vpn.html">System VPN</a>
+      <a href="desktop.html">Desktop</a>
+      <a href="security.html">Security</a>
+      <a href="libraries.html">Libraries</a>
+      <a href="install.html">Install</a>
+      <a class="btn btn-quiet btn-sm" href="https://github.com/super-msv/cloak-rs">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<section class="page-hero">
+  <canvas class="scene" aria-hidden="true"></canvas>
+  <div class="wrap">
+    <span class="kicker">cloak code · new in 0.8</span>
+    <h1 data-decode><span class="neon-c">Code with AI.</span> <span class="neon-v">Keep it to yourself.</span></h1>
+    <p class="lede">A coding agent in your terminal. Local models are reached directly, cloud models only over your VPN or Tor, and the commands it runs are sandboxed with their network held to cloak's proxy.</p>
+    <p class="status"><b>NEW IN 0.8</b> <span><code>cloak code</code>, also as <code>cloak-code</code></span></p>
+  </div>
+</section>
+
+<nav class="toc" aria-label="On this page"><div class="wrap"><b>On this page</b>
+  <a href="#start">Start</a><a href="#models">Models</a><a href="#route">Where traffic goes</a><a href="#privacy">What the model gets</a><a href="#sandbox">The sandbox</a><a href="#permissions">Permissions</a><a href="#secrets">Secrets</a><a href="#work">Working with it</a><a href="#limits">Limits</a>
+</div></nav>
+
+<section class="band" id="start">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Start</span>
+      <h2 data-decode>A local model, <em>nothing leaves.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> ollama pull qwen3-coder
+<span class="p">$</span> cloak code                          <span class="c"># this folder, Ollama by default</span>
+<span class="p">$</span> cloak code "fix the failing test"
+<span class="p">$</span> cloak code -c                       <span class="c"># carry on the last session here</span>
+<span class="p">$</span> cloak code login anthropic          <span class="c"># an API key, saved encrypted</span>
+<span class="p">$</span> cloak code --llm anthropic</pre>
+      <p>It reads and edits files, runs commands and tests, and explains what it did. The answers, tool calls and diffs go into your terminal's scrollback; the prompt sits at the bottom with a status line that always shows the route.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="models">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">Models</span>
+      <h2 data-decode>Your model, <em>your account.</em></h2>
+    </div>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th scope="col">Kind</th><th scope="col">Providers</th><th scope="col">How it's reached</th></tr></thead>
+      <tbody>
+        <tr><td>Local</td><td>Ollama, llama.cpp, LM Studio, vLLM</td><td>Directly, on this machine (<code>localhost</code> is both 127.0.0.1 and ::1, never looked up). Elsewhere on your network only with <code>local = true</code></td></tr>
+        <tr><td>Cloud APIs</td><td>Anthropic, OpenAI, Gemini, OpenRouter, AWS Bedrock, any OpenAI-compatible API</td><td>Through your VPN, or Tor when you have none</td></tr>
+        <tr><td>Your installed CLI</td><td><code>claude</code>, <code>codex</code>, <code>gemini</code>, signed in with your own plan</td><td>Run sandboxed, its network through cloak's proxy; its own tools off and cloak code's given to it instead</td></tr>
+      </tbody>
+    </table></div>
+    <div class="mon-notes">
+      <div><b>Who sees your prompts</b>A cloud provider still does, and your account or API key tells it who you are. The VPN or Tor hides your address, not your identity. <code>/model</code> shows each provider's privacy label.</div>
+      <div><b>Offline mode</b><code>--offline</code>: only a local model answers, web tools are off, and commands can't connect.</div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="route">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Where traffic goes</span>
+      <h2 data-decode>Never in the clear. <em>Logged when it leaves.</em></h2>
+    </div>
+    <div class="prose">
+      <ul>
+        <li><strong>One route for everything</strong>: the model, web tools, the commands' connections and MCP servers all go the way the command line says (<code>--country</code>, <code>--provider</code>, <code>--entry</code>, <code>--tor</code>). <code>/route</code> changes it mid-session.</li>
+        <li><strong>Directly only when you ask</strong>: <code>--direct</code>, <code>CLOAK_CODE_DIRECT=1</code> or <code>direct = true</code>. The status line turns yellow and says so.</li>
+        <li><strong>An egress policy</strong> decides each connection (cloak code is the agent <code>code</code>), and an encrypted audit log records it: <code>/audit</code>, or <code>cloak agent log --agent code</code>. A host your allow list doesn't name is asked about first.</li>
+        <li><code>/walkthrough</code> shows what a turn changed, what it ran, and what left the machine, by route and bytes.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="privacy">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">What the model gets</span>
+      <h2 data-decode>Less about you <em>in every request.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">></span> /privacy on              <span class="c"># placeholders for personal data</span>
+<span class="p">></span> /audit sent              <span class="c"># what each request to the model carried</span>
+<span class="p">></span> /export                  <span class="c"># the conversation, sealed with age</span></pre>
+      <ul>
+        <li><strong>Redaction</strong>: saved secrets become <code>[credential NAME]</code>, your home folder becomes <code>~</code>, and your user and machine names are replaced before anything reaches a cloud model. Ctrl+P shows what would be replaced.</li>
+        <li><strong>Placeholders</strong> swap common personal data (emails, phone numbers, card and account numbers, names you list) for stand-ins before a cloud model sees it, and put the real values back in what it writes, its commands, web fetches and searches included. By pattern and checksum: unusual formats and context get through.</li>
+        <li><strong>A record of what was sent</strong>: <code>/audit sent</code> and <code>cloak code audit</code> show exactly what each request carried, encrypted with the session.</li>
+        <li><strong>Secret output</strong>: what a command that used a secret prints is redacted, or hidden from the model altogether (<code>[privacy] secret_output</code>).</li>
+        <li><strong>A neutral identity</strong>: commands, hooks, MCP servers, the CLIs and the browser tool see a time zone, language, user and host name that aren't yours (<code>[identity]</code>, or the VPN exit's country).</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="sandbox">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">The sandbox</span>
+      <h2 data-decode>Commands in a box, <em>nothing to install.</em></h2>
+    </div>
+    <div class="prose">
+      <ul>
+        <li><strong>Linux</strong>: new user, mount, PID and network namespaces, Landlock and seccomp. The project is writable; the rest of the system is read-only, and <code>~/.ssh</code>, <code>~/.gnupg</code> and cloud keys are hidden. Git hooks and <code>.git/config</code> can't be changed.</li>
+        <li><strong>The hardware stays anonymous</strong> on Linux: no <code>/sys</code>, no disk, board or CPU serials, no MAC addresses, and no devices. <code>[sandbox] allow = ["gpu"]</code> (or <code>/sandbox allow gpu</code>) lets a command use the GPU, sound, a camera, serial or USB devices, each by name, and <code>/sandbox</code> says what each one shows.</li>
+        <li><strong>macOS</strong>: <code>sandbox-exec</code>, deny by default, the same layout.</li>
+        <li><strong>The network</strong> inside is loopback only, with a proxy that sends each connection through cloak's route and never to your machine or LAN.</li>
+        <li><strong>Where the network can't be held</strong> (Windows, Linux without user namespaces and Landlock 4, <code>--no-sandbox</code>), commands, hooks and MCP servers don't run unless the system VPN is up (<code>sudo cloak up</code>) or you allow it with <code>--direct-commands</code>.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="permissions">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Permissions</span>
+      <h2 data-decode>How much it does <em>before it asks.</em></h2>
+    </div>
+    <div class="prose">
+      <p>Four modes, switched with shift+tab: <strong>ask</strong>, <strong>accept edits</strong>, <strong>plan</strong> and <strong>auto</strong>. Rules allow, ask or deny by command, path, host or MCP tool (Claude Code's spelling works too). Some things always ask, whatever the rules: changes to <code>.git</code>, shell startup files and credentials folders, reads outside the project, and risky commands once the session has read something from the web.</p>
+<pre class="snippet"><span class="c"># ~/.config/cloak/code.toml (kept encrypted: cloak vault edit code.toml)</span>
+<span class="k">[permissions]</span>
+<span class="b">allow</span> = [<span class="s">"shell(cargo test*)"</span>]
+<span class="b">ask</span>   = [<span class="s">"shell(git push*)"</span>]
+<span class="b">deny</span>  = [<span class="s">"edit(.env*)"</span>]</pre>
+      <p>A project's own <code>.cloak/code.toml</code> can only narrow things. It can't choose where your prompts go. Rules you save for a project are kept in the vault and tied to that repository, so a fork cloned to the same folder doesn't inherit them.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="secrets">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Secrets</span>
+      <h2 data-decode>Secrets by name, <em>never by value.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> cloak code secret set GITHUB_TOKEN   <span class="c"># asks for the value</span></pre>
+      <p>The model only knows the names. A command that uses <code>$CLOAK_SECRET_GITHUB_TOKEN</code> asks first, then gets the value in its environment, and any saved value that turns up in output, plain or wrapped (base64, hex, percent-encoded and more), is replaced before the model sees it. API keys, secrets, sessions, checkpoints and your settings are kept in cloak's encrypted vault.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="work">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">Working with it</span>
+      <h2 data-decode>Built for <em>long work.</em></h2>
+    </div>
+    <div class="bento">
+      <div class="panel c3"><span class="tag">/agents · ctrl+b</span><h3>Agents in the background</h3><p>Subagents run in the background by default, listed under the prompt with what each is doing; enter watches one live. Ctrl+b sends a running agent or command to the background.</p></div>
+      <div class="panel c3"><span class="tag">saved every step</span><h3>Crash-proof sessions</h3><p>A session is saved, encrypted, after every model reply and tool result, so a crash or a kill loses at most the step in flight. <code>-c</code> picks up a turn that was cut off.</p></div>
+      <div class="panel c2"><span class="tag">/rewind · /undo</span><h3>Checkpoints</h3><p>Every message is a checkpoint: put back the code, the conversation, or both.</p></div>
+      <div class="panel c2"><span class="tag">autocompact</span><h3>Long contexts</h3><p>Older turns are summarized past 85% of the window (your choice, per provider), so a small local model keeps going.</p></div>
+      <div class="panel c2"><span class="tag">cloak code --bg</span><h3>Background sessions</h3><p>Close the window and it keeps working. <code>cloak code ps</code> and <code>attach</code> bring it back; questions wait for you.</p></div>
+      <div class="panel c3"><span class="tag">MCP · plugins · hooks</span><h3>Your tools</h3><p>MCP servers run in the same sandbox and route, and sign in with OAuth. Plugins are pinned to a commit and a hash of their files; <code>/plugin update</code> shows what changed and asks. A project's servers, commands and plugins wait for your approval.</p></div>
+      <div class="panel c3"><span class="tag">/loop · /goal · schedule · -w</span><h3>Unattended</h3><p>Repeat a prompt, work to a goal within a budget, or run on a cron time by your own system's timer, in a worktree of its own if you like. Nothing it would ask is approved for you.</p></div>
+      <div class="panel c3"><span class="tag">cloak code acp</span><h3>In your editor</h3><p>The Agent Client Protocol, for Zed and others: the same route, sandbox and rules; the editor shows it and answers the questions.</p></div>
+      <div class="panel c3"><span class="tag">cloak code -p</span><h3>In scripts</h3><p>One answer and exit, as text, JSON or a stream of events. Anything that would ask is refused.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="limits">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Limits</span>
+      <h2 data-decode>What it <em>doesn't do.</em></h2>
+    </div>
+    <div class="prose">
+      <ul>
+        <li><strong>Windows has no file isolation</strong>: commands run in a job object, and their network isn't held to the proxy, so they need the system VPN or <code>--direct-commands</code>.</li>
+        <li><strong>A cloud provider sees your prompts and your account.</strong> cloak hides your address, not who you are to them.</li>
+        <li><strong>Outside the full Linux sandbox</strong> (macOS, the restricted Linux sandbox, Windows) commands see the machine's own host name and hardware.</li>
+        <li>Without overlay mode, a command's changes to large or binary files may not be fully restorable by <code>/rewind</code>.</li>
+        <li>Files git hooks run from the work tree (pre-commit's local hooks, <code>lefthook.yml</code>) aren't protected: review changes to them before you commit.</li>
+      </ul>
+      <p>Everything, setting by setting: <a href="https://github.com/super-msv/cloak-rs/blob/main/docs/code.md">code.md</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise">
+  <div class="wrap pager">
+    <a href="agents.html"><small>Back</small><b>Agent tools</b></a>
+    <a class="next" href="system-vpn.html"><small>Next</small><b>The system VPN</b></a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div><b>Use it</b><a href="network.html">Browse privately</a><a href="agents.html#web">Fetch and search</a><a href="messaging.html">Messages and files</a><a href="code.html">cloak code</a><a href="agents.html">Agent tools</a><a href="system-vpn.html">System VPN and kill switch</a><a href="system-vpn.html#stuck">Internet blocked?</a><a href="desktop.html">The desktop app</a></div>
+      <div><b>Build with it</b><a href="libraries.html">Rust and Python</a><a href="install.html">Install</a><a href="https://github.com/super-msv/cloak-rs/blob/main/CHANGELOG.md">Changelog</a></div>
+      <div><b>Trust it</b><a href="security.html">Security and threat model</a><a href="canary.txt">Warrant canary</a><a href="pubkey.txt">Signing key</a><a href="install.html#verify">Check a download</a><a href="https://github.com/super-msv/cloak-rs">Source code</a></div>
+      <div><b>Read more</b><a href="https://github.com/super-msv/cloak-rs/blob/main/docs/README.md">Documentation</a><a href="https://crates.io/crates/cloak-cli">crates.io</a><a href="https://pypi.org/project/cloak-requests/">PyPI</a><a href="llms.txt">llms.txt</a><a href="llms-full.txt">llms-full.txt</a></div>
+    </div>
+    <span>cloak · open source under the MIT license · no analytics, no cookies, nothing loaded from anyone else</span>
+  </div>
+</footer>
+
+<script src="main.js" defer></script>
+<script src="scenes/code.js" defer></script>
+</body>
+</html>

@@ -153,14 +153,27 @@ pub async fn vpn_options_save(core: State<'_, Arc<Core>>, options: setup::Option
 /// The same checks as `cloak doctor`: the address sites see, DNS, IPv6,
 /// the system VPN and the settings folder.
 #[tauri::command]
-pub async fn leak_check() -> Res<serde_json::Value> {
+pub async fn leak_check(core: State<'_, Arc<Core>>) -> Res<serde_json::Value> {
     let vpn = crate::core::vpn_args()?;
     let warnings = crate::core::LOAD_WARNINGS
         .get()
         .cloned()
         .unwrap_or_default();
     let checks = cloak_vpn::doctor::run(&vpn, false, &warnings).await;
-    Ok(cloak_vpn::doctor::to_json(&checks))
+    let mut json = cloak_vpn::doctor::to_json(&checks);
+    // Which way messages go: through the VPN, over Tor, or directly.
+    let (result, message) = crate::core::messaging_check(&core.settings());
+    if let Some(list) = json["checks"].as_array_mut() {
+        list.push(serde_json::json!({
+            "check": "messaging",
+            "result": result,
+            "message": message,
+        }));
+    }
+    if result == "fail" {
+        json["ok"] = false.into();
+    }
+    Ok(json)
 }
 
 /// The text of a file picked to set up a provider (its WireGuard config).
@@ -207,6 +220,8 @@ fn offline() -> Res<(Config, cloak_vpn::daemon::Runtime, bool)> {
     let config = Config::load(&cloak_vpn::config_path())?;
     let changes = changes_path()?;
     if changes.exists() {
+        // From before they were encrypted: encrypted now.
+        cloak_reqwest::vault::read_settings(&changes).map_err(|e| e.to_string())?;
         return Ok((config, cloak_vpn::daemon::Runtime::read(&changes)?, true));
     }
     let kept = cloak_vpn::daemon::Runtime::path(&config);
@@ -290,6 +305,8 @@ fn new_log() -> Result<std::fs::File, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The last lines of the VPN's log (Windows reports differently).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn tail(path: &std::path::Path) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -329,8 +346,9 @@ pub async fn vpn_start(default: Option<String>) -> Res<()> {
         args.push(changes.display().to_string());
     }
     // The credentials are encrypted with a key in your keychain, which the
-    // VPN (root) can't open: it's handed over without touching the disk.
-    let key = cloak_reqwest::vault::export_key(&creds).map_err(|e| e.to_string())?;
+    // VPN (root) can't open: the key to them alone (not to your identity or
+    // history) is handed over without touching the disk.
+    let key = cloak_reqwest::vault::export_vpn_key(&creds).map_err(|e| e.to_string())?;
     start_elevated(&exe, args, &dir, key).await?;
     if handing {
         // The VPN keeps them now.
@@ -344,7 +362,7 @@ async fn start_elevated(
     exe: &std::path::Path,
     mut args: Vec<String>,
     dir: &std::path::Path,
-    key: Option<cloak_reqwest::vault::Key>,
+    key: Option<cloak_reqwest::vault::Zeroizing<cloak_reqwest::vault::Key>>,
 ) -> Res<()> {
     // In the foreground, under pkexec: the daemon's process stays the one
     // pkexec started (which keeps an AppImage mounted).
@@ -407,7 +425,7 @@ async fn start_elevated(
     exe: &std::path::Path,
     mut args: Vec<String>,
     dir: &std::path::Path,
-    key: Option<cloak_reqwest::vault::Key>,
+    key: Option<cloak_reqwest::vault::Zeroizing<cloak_reqwest::vault::Key>>,
 ) -> Res<()> {
     args.push("--control-user".into());
     args.push(user_name()?);
@@ -469,7 +487,7 @@ struct KeyPipe {
 
 #[cfg(target_os = "macos")]
 impl KeyPipe {
-    fn new(key: cloak_reqwest::vault::Key) -> Res<KeyPipe> {
+    fn new(key: cloak_reqwest::vault::Zeroizing<cloak_reqwest::vault::Key>) -> Res<KeyPipe> {
         use std::os::unix::fs::DirBuilderExt;
         use std::sync::atomic::Ordering;
         let dir = std::env::temp_dir().join(format!(
@@ -534,7 +552,7 @@ async fn start_elevated(
     dir: &std::path::Path,
     // An administrator's process is still you: it opens your keychain
     // itself.
-    _key: Option<cloak_reqwest::vault::Key>,
+    _key: Option<cloak_reqwest::vault::Zeroizing<cloak_reqwest::vault::Key>>,
 ) -> Res<()> {
     run_elevated_windows(exe, &args).await?;
     if control::is_up(dir).await {
@@ -599,6 +617,7 @@ async fn run_elevated_windows(exe: &std::path::Path, args: &[String]) -> Res<()>
 /// network back after a VPN that didn't stop properly (its kill switch).
 #[allow(clippy::needless_return)] // one platform's block is the tail
 async fn down_elevated() -> Res<()> {
+    #[cfg(any(windows, target_os = "linux"))]
     let args = ["vpn".to_string(), "down".to_string()];
     #[cfg(windows)]
     return run_elevated_windows(&exe()?, &args).await;
@@ -678,6 +697,8 @@ struct Seen {
     country: Option<String>,
     reason: String,
     program: Option<String>,
+    /// The app it is, by its flatpak, snap or bundle id.
+    app: Option<String>,
     error: Option<String>,
 }
 
@@ -698,8 +719,27 @@ fn seen(e: Event) -> Seen {
         country: e.country,
         reason: e.reason,
         program: e.program,
+        app: e.app,
         error: e.error,
     }
+}
+
+/// The apps running now, for the per-app picker: name, path, flatpak,
+/// snap or bundle id, and how many processes.
+#[tauri::command]
+pub async fn vpn_apps_running() -> Res<Vec<cloak_vpn::apps::Running>> {
+    tauri::async_runtime::spawn_blocking(cloak_vpn::apps::running)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// An app as `cloak-vpn app` would add it: a path, a name on PATH, an
+/// installed flatpak or a `flatpak:`/`snap:`/`bundle:` id, with where it
+/// goes. The VPN records its hash when it's added.
+#[tauri::command]
+pub fn vpn_app_resolve(app: String, route: String) -> Res<serde_json::Value> {
+    let app = cloak_vpn::apps::resolve(&app, &route)?;
+    serde_json::to_value(app).map_err(|e| e.to_string())
 }
 
 /// Starts (or stops) sending the VPN's events to the window, as
@@ -754,6 +794,88 @@ pub fn run_if_asked() -> Option<std::process::ExitCode> {
         return Some(cloak_vpn::main_from(rest, &["vpn"]));
     }
     None
+}
+
+/// The kill switch blocking the internet without a working VPN: for the
+/// banner, the tray and the notification. Everything needed to get out is
+/// in it, as there may be no internet to look anything up.
+#[derive(Clone, Serialize, PartialEq)]
+pub struct Blocked {
+    /// "held" (the VPN isn't running) or "not-connected".
+    kind: &'static str,
+    /// Why the VPN can't connect.
+    why: Option<String>,
+    platform: &'static str,
+    /// What each does, and the command, to run in a terminal (for when
+    /// the buttons can't: no administrator's password, say).
+    commands: Vec<(String, String)>,
+    /// The same help, as a file.
+    help_file: String,
+}
+
+/// How to run a cloak command in a terminal: `cloak` if it's installed,
+/// else this app (which takes the same commands after `vpn`).
+fn cli() -> String {
+    let name = if cfg!(windows) { "cloak.exe" } else { "cloak" };
+    let installed = std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()));
+    if installed {
+        return "cloak".into();
+    }
+    match exe() {
+        Ok(e) => format!("\"{}\" vpn", e.display()),
+        Err(_) => "cloak".into(),
+    }
+}
+
+/// What the kill switch is doing, when it blocks the internet.
+pub async fn blocked() -> Option<Blocked> {
+    use cloak_vpn::Notice;
+    use cloak_vpn::rescue::{self, Os};
+    let notice = cloak_vpn::notice::detect(&runtime_dir()).await?;
+    let (kind, why) = match notice {
+        Notice::Held => ("held", None),
+        Notice::NotConnected { why } => ("not-connected", Some(why)),
+        Notice::On => return None,
+    };
+    let cli = cli();
+    let admin = |a: &str| {
+        if cfg!(windows) {
+            format!("{cli} {a}")
+        } else {
+            format!("sudo {cli} {a}")
+        }
+    };
+    let mut commands = vec![
+        ("Start the VPN".to_string(), admin("up")),
+        (
+            "Turn the kill switch off (traffic then goes out directly)".into(),
+            admin("down"),
+        ),
+    ];
+    if kind == "not-connected" {
+        commands.push(("See what's wrong".into(), admin("status")));
+    }
+    commands.push((
+        "Everything about it, offline".into(),
+        format!("{cli} help kill-switch"),
+    ));
+    for line in rescue::last_resort(Os::this()) {
+        let line = line.split("    (").next().unwrap_or(&line).to_string();
+        commands.push(("If cloak itself won't run".into(), line));
+    }
+    Some(Blocked {
+        kind,
+        why,
+        platform: platform(),
+        commands,
+        help_file: Os::this().help_file(),
+    })
+}
+
+#[tauri::command]
+pub async fn vpn_blocked() -> Option<Blocked> {
+    blocked().await
 }
 
 /// Whether the app can see the VPN is on (for the tray).

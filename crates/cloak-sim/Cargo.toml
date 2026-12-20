@@ -1,0 +1,49 @@
+[package]
+name = "cloak-sim"
+description = "Deterministic simulation tests for cloak's services (not published)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+boringtun.workspace = true
+bytes = "1"
+cloak-agents = { path = "../cloak-agents" }
+clap = { version = "4", features = ["derive"] }
+cloak-code = { path = "../cloak-code", default-features = false }
+crossterm = "0.29.0"
+cloak-reqwest = { path = "../cloak-reqwest", features = ["cli", "tor-pt", "sim"] }
+reqwest = { version = "0.13", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+smoltcp.workspace = true
+cloak-send = { path = "../cloak-send", default-features = false, features = ["sim"] }
+cloak-web = { path = "../cloak-web", default-features = false, features = ["sim"] }
+flate2 = "1.1.11"
+tar = "0.4"
+h2 = "0.4"
+http = "1"
+ml-kem = "0.3"
+rand.workspace = true
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+toml = "1.2"
+tokio = { workspace = true, features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+tokio-util = "0.7"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+turmoil = "0.7"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+cloak-policy = { path = "../cloak-policy" }
+cloak-vpn = { path = "../cloak-vpn", features = ["sim"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }

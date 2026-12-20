@@ -16,6 +16,30 @@ use crate::strategy::{ProviderWeighted, Random, RoundRobin, Sequential, Sticky, 
 
 /// VPN providers, credentials and strategy. Every option can also be set
 /// through the environment variable shown in `--help`.
+///
+/// # Examples
+///
+/// ```no_run
+/// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// use clap::Parser;
+/// use cloak_reqwest::cli::VpnArgs;
+///
+/// #[derive(Parser)]
+/// struct Args {
+///     #[command(flatten)]
+///     vpn: VpnArgs,
+///     url: String,
+/// }
+///
+/// // The settings files first, so they count as environment variables.
+/// for warning in cloak_reqwest::envfile::load_default() {
+///     eprintln!("{warning}");
+/// }
+/// let args = Args::parse();
+/// let client = args.vpn.builder()?.build().await?;
+/// let body = client.get(&args.url).send().await?.text().await?;
+/// # Ok(()) }
+/// ```
 #[derive(Args, Debug, Clone)]
 pub struct VpnArgs {
     /// IVPN WireGuard private key (base64).
@@ -517,19 +541,57 @@ pub struct VpnArgs {
     #[arg(long, help_heading = "VPN")]
     pub no_shuffle: bool,
 
+    /// Add a post-quantum key exchange (ML-KEM-1024) to WireGuard's, on
+    /// servers that offer one (Mullvad's), and leave out every server that
+    /// doesn't: traffic recorded today then stays secret even from a
+    /// future quantum computer. If the exchange fails, the server counts
+    /// as down; nothing falls back to WireGuard alone. Also `pq`.
+    #[arg(
+        long,
+        alias = "pq",
+        env = "CLOAK_QUANTUM_RESISTANT",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "VPN"
+    )]
+    pub quantum_resistant: bool,
+
+    /// How the names needed before a tunnel is up (providers' API hosts,
+    /// servers' names) are looked up. By default over DNS over HTTPS to
+    /// quad9, then mullvad, then cloudflare, at addresses built into cloak:
+    /// your network sees a TLS connection to the resolver, not the names.
+    /// Name resolvers (quad9, mullvad, cloudflare, or
+    /// https://HOST/PATH@ADDRESS[+ADDRESS]) to use others, or `system` for
+    /// the system's resolver, in the clear. Lookups inside the VPN don't
+    /// change.
+    #[arg(
+        long,
+        env = "CLOAK_BOOTSTRAP_DNS",
+        value_delimiter = ',',
+        value_name = "RESOLVER|system",
+        help_heading = "VPN"
+    )]
+    pub bootstrap_dns: Vec<String>,
+
     /// Print the VPN endpoints that would be used, then exit.
     #[arg(long, help_heading = "VPN")]
     pub list_endpoints: bool,
 }
 
+/// `--strategy`: how a new site picks its endpoint.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum StrategyArg {
+    /// Each new site takes the next endpoint in turn.
     RoundRobin,
+    /// The first working endpoint, always.
     Sequential,
+    /// A random endpoint.
     Random,
+    /// A random provider by `--provider-weight`, then a random endpoint of it.
     ProviderWeighted,
 }
 
+/// `--obfuscate`: how to get WireGuard past networks that block it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ObfuscateArg {
     /// WireGuard inside TCP, with Mullvad's udp-over-tcp.
@@ -586,7 +648,13 @@ impl VpnArgs {
         } else {
             strategy
         };
-        let mut builder = ClientBuilder::default().strategy_boxed(strategy);
+        let mut builder = ClientBuilder::default()
+            .strategy_boxed(strategy)
+            .quantum_resistant(args.quantum_resistant);
+        if !args.bootstrap_dns.is_empty() {
+            builder =
+                builder.bootstrap_dns(crate::doh::BootstrapDns::parse_list(&args.bootstrap_dns)?);
+        }
         let mut any = false;
         // Providers whose servers --obfuscate applies to but can't do it.
         let mut unobfuscated: Vec<&str> = Vec::new();
@@ -964,14 +1032,35 @@ pub struct TorArgs {
         help_heading = "Tor"
     )]
     pub tor_over_vpn: bool,
+
+    /// Enter Tor through this bridge (repeat for more), for networks that
+    /// block Tor: `ADDRESS:PORT FINGERPRINT`, or `TRANSPORT ADDRESS:PORT
+    /// FINGERPRINT KEY=VALUE...` for one behind a pluggable transport (see
+    /// --tor-transport). Get bridges from `bridges.torproject.org`.
+    /// Implies --tor. With bridges, Tor is never entered any other way.
+    /// Set them for every tool with CLOAK_TOR_BRIDGES (lines separated by
+    /// `;`) in a settings file.
+    #[cfg(feature = "tor")]
+    #[arg(long = "tor-bridge", value_name = "LINE", help_heading = "Tor")]
+    pub tor_bridge: Vec<String>,
+
+    /// The program for a pluggable transport, as NAME=PATH (repeatable):
+    /// obfs4=/usr/bin/lyrebird, snowflake=/usr/bin/snowflake-client. Not
+    /// bundled: install lyrebird or snowflake-client yourself. Needs a
+    /// build with the tor-pt feature (release builds have it). For every
+    /// tool: CLOAK_TOR_TRANSPORTS.
+    #[cfg(feature = "tor")]
+    #[arg(long = "tor-transport", value_name = "NAME=PATH", help_heading = "Tor")]
+    pub tor_transport: Vec<String>,
 }
 
 impl TorArgs {
-    /// Whether connections go over Tor.
+    /// Whether connections go over Tor: --tor, --tor-over-vpn, or a
+    /// --tor-bridge.
     pub fn enabled(&self) -> bool {
         #[cfg(feature = "tor")]
         {
-            self.tor || self.tor_over_vpn
+            self.tor || self.tor_over_vpn || !self.tor_bridge.is_empty()
         }
         #[cfg(not(feature = "tor"))]
         {
@@ -985,7 +1074,7 @@ impl TorArgs {
     pub fn builder(&self, vpn: &VpnArgs) -> Result<ClientBuilder, String> {
         #[cfg(feature = "tor")]
         if self.enabled() {
-            let tor = crate::tor::Tor::new().isolation(Duration::from_secs(vpn.sticky));
+            let tor = self.settings()?.isolation(Duration::from_secs(vpn.sticky));
             return Ok(if self.tor_over_vpn {
                 vpn.builder()?.tor(tor.over_vpn())
             } else {
@@ -993,6 +1082,31 @@ impl TorArgs {
             });
         }
         vpn.builder()
+    }
+}
+
+#[cfg(feature = "tor")]
+impl TorArgs {
+    /// Tor's settings: the bridges and transports given here, else those
+    /// of CLOAK_TOR_BRIDGES and CLOAK_TOR_TRANSPORTS. For anything that
+    /// falls back to Tor on its own, so it uses the same bridges.
+    pub fn settings(&self) -> Result<crate::tor::Tor, String> {
+        let mut tor = crate::tor::Tor::new();
+        if !self.tor_bridge.is_empty() {
+            tor = tor.bridges(
+                self.tor_bridge
+                    .iter()
+                    .flat_map(|l| crate::tor::split_list(l)),
+            );
+        }
+        if !self.tor_transport.is_empty() {
+            tor = tor.transports(
+                self.tor_transport
+                    .iter()
+                    .flat_map(|l| crate::tor::split_list(l)),
+            )?;
+        }
+        Ok(tor)
     }
 }
 

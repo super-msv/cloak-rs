@@ -1,0 +1,64 @@
+name: Simulation
+
+# The deterministic simulation tests (crates/cloak-sim), with many more
+# seeds than `cargo test` runs by default: on each push to main and pull
+# request, and every night with seeds no run has tried before. A failure
+# prints the seed and the command that replays it.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Seeds per scenario
+        default: "200"
+
+concurrency:
+  group: simulation-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CLONE: git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" .
+  CARGO_TERM_COLOR: always
+  CLOAK_KEYCHAIN: "off"
+  # So that tokio's `select!` takes its branches in an order the seed
+  # decides: a seed then replays exactly.
+  RUSTFLAGS: --cfg tokio_unstable
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        run: eval "$CLONE"
+      - name: Seeds
+        # Nightly: 500 seeds from a new starting point each night (the run
+        # number), and eight times the property tests' cases; otherwise 50
+        # from 0 (or as many as asked). The property tests (props, agents,
+        # wg_quick) save what fails under proptest-regressions/.
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            echo "CLOAK_SIM_SEEDS=500" >> "$GITHUB_ENV"
+            echo "CLOAK_SIM_SEED_BASE=$((GITHUB_RUN_NUMBER * 1000))" >> "$GITHUB_ENV"
+            echo "PROPTEST_CASES=2048" >> "$GITHUB_ENV"
+          else
+            echo "CLOAK_SIM_SEEDS=${INPUT_SEEDS:-50}" >> "$GITHUB_ENV"
+          fi
+        env:
+          INPUT_SEEDS: ${{ inputs.seeds }}
+      - name: Simulate
+        run: |
+          set -o pipefail
+          if ! cargo test --release -p cloak-sim 2>&1 | tee sim.log; then
+            msg=$(grep -E -A3 "FAILED|panicked|replay:" sim.log | head -150 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=simulation::${msg}"
+            exit 1
+          fi

@@ -49,7 +49,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux || 'auto' }}
-          args: --release --out dist --manifest-path crates/cloak-py/Cargo.toml
+          args: --release --out dist --manifest-path crates/cloak-py/Cargo.toml --features impersonate
           # CMake and libclang inside the manylinux container, for BoringSSL.
           before-script-linux: |
             if command -v dnf >/dev/null; then dnf install -y cmake clang-devel
@@ -72,7 +72,7 @@ jobs:
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: universal2-apple-darwin
-          args: --release --out dist --manifest-path crates/cloak-py/Cargo.toml
+          args: --release --out dist --manifest-path crates/cloak-py/Cargo.toml --features impersonate
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheel-macos-universal2

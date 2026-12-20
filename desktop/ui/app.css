@@ -262,6 +262,7 @@ svg.i { width: 18px; height: 18px; flex: none; stroke: currentColor; fill: none;
   width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center;
   color: var(--soft); transition: background var(--quick), color var(--quick), transform var(--quick) var(--spring);
 }
+.icon-btn[hidden] { display: none; }
 .icon-btn:hover { background: var(--s1); color: var(--ink); }
 .icon-btn:active { transform: scale(0.92); }
 
@@ -361,6 +362,7 @@ svg.i { width: 18px; height: 18px; flex: none; stroke: currentColor; fill: none;
 .route span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .route .lamp { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--mute); transition: background 400ms, box-shadow 400ms; }
 .route[data-route="vpn"] .lamp { background: rgb(var(--teal)); box-shadow: 0 0 10px rgba(var(--teal), 0.8); }
+.route[data-route="tor"] .lamp { background: rgb(var(--teal)); box-shadow: 0 0 6px rgba(var(--teal), 0.5); }
 .route[data-route="direct"] .lamp { background: rgb(var(--acid)); box-shadow: 0 0 8px rgba(var(--acid), 0.5); }
 .route[data-route="connecting"] .lamp { background: rgb(var(--blue)); animation: breathe 1.2s ease-in-out infinite; }
 .route[data-route="offline"] .lamp { background: rgb(var(--rose)); }
@@ -738,6 +740,10 @@ button.li:active { background: var(--s2); }
 .panel { border-radius: 14px; background: rgba(var(--well), var(--well-a)); border: 1px solid var(--line); padding: 2px 14px; box-shadow: var(--hi); }
 .panel .switch:last-child { border-bottom: 0; }
 .panel .field { margin: 12px 0; }
+.panel .coverage .switch { border-bottom: 0; padding-bottom: 6px; }
+.panel .coverage .kept { display: grid; grid-template-columns: minmax(90px, auto) 1fr; gap: 10px; padding: 4px 0 8px; font-size: 12.5px; color: var(--soft); line-height: 1.45; }
+.panel .coverage .kept code { color: var(--ink); white-space: nowrap; }
+.panel .coverage .caution { margin: 6px 0 12px; }
 
 /* the code: the one loud thing */
 .code {
@@ -1125,6 +1131,8 @@ mark { background: rgba(var(--acid), 0.22); color: var(--ink); border-radius: 3p
 .route-chip.vpn { color: rgb(var(--teal)); background: rgba(var(--teal), 0.12); }
 .route-chip.direct { color: rgb(var(--acid)); background: rgba(var(--acid), 0.12); }
 .route-chip.block { color: rgb(var(--rose)); background: rgba(var(--rose), 0.12); }
+.warn-text { color: rgb(var(--acid)); }
+.rule.warn { box-shadow: inset 3px 0 0 rgb(var(--acid)); }
 .rules-empty { padding: 18px; text-align: center; color: var(--mute); font-size: 13px; border: 1px dashed var(--line); border-radius: 13px; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .pending {
@@ -1181,3 +1189,66 @@ mark { background: rgba(var(--acid), 0.22); color: var(--ink); border-radius: 3p
 .caution > svg { width: 17px; height: 17px; color: rgb(var(--acid)); flex: none; margin-top: 1px; }
 .caution p { margin: 0; }
 .caution p + p { margin-top: 6px; color: var(--soft); }
+
+/* ------------------------------------------------------------------ kill switch */
+/* The internet is blocked: loud, on every screen, until it isn't. The
+   theme's warning yellow with near-black ink reads in every theme. */
+body.ks { display: flex; flex-direction: column; }
+/* The window less the banner (its height is set as --ks-h). */
+body.ks #app, body.ks .chat, body.ks .split, body.ks .thread, body.ks .vpnview { height: calc(100vh - var(--ks-h, 0px)); }
+body.ks #app { flex: none; overflow: hidden; }
+/* The VPN's row, its screen and the status line agree with the banner. */
+.vpn-entry[data-state="blocked"] .lamp, .route[data-route="blocked"] .lamp { background: rgb(var(--acid)); box-shadow: 0 0 10px rgba(var(--acid), 0.8); animation: none; }
+.vpn-entry[data-state="blocked"] .preview, .route[data-route="blocked"], body.ks #vpn-sub { color: rgb(var(--acid)); font-weight: 600; }
+.vpn-entry[data-state="blocked"] { border-color: rgba(var(--acid), 0.45); }
+#ks-banner {
+  flex: none; position: relative; z-index: 5;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 12px 18px;
+  padding: 16px 22px; background: rgb(var(--acid)); color: #0b0a14;
+  box-shadow: 0 2px 0 rgba(0, 0, 0, 0.25); user-select: text; -webkit-user-select: text;
+}
+#ks-banner .ks-mark { flex: none; display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; background: #0b0a14; color: rgb(var(--acid)); }
+#ks-banner .ks-mark svg { width: 26px; height: 26px; stroke-width: 2.2; }
+#ks-banner .ks-text { flex: 1 1 340px; min-width: 0; }
+#ks-banner strong { display: block; font: 700 19px/1.25 var(--display); letter-spacing: -0.01em; }
+#ks-banner p { margin: 3px 0 0; font-size: 13.5px; line-height: 1.45; font-weight: 500; overflow-wrap: anywhere; }
+#ks-banner .ks-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 12px; }
+.ks-btn {
+  height: 42px; padding: 0 18px; border-radius: 11px; font-weight: 700; font-size: 14.5px;
+  display: inline-flex; align-items: center; gap: 8px; color: #0b0a14; border: 2px solid #0b0a14;
+  transition: transform 200ms var(--spring), background var(--quick);
+}
+.ks-btn:hover { background: rgba(0, 0, 0, 0.1); }
+.ks-btn:active { transform: scale(0.97); }
+.ks-btn.solid { background: #0b0a14; color: rgb(var(--acid)); }
+.ks-btn.solid:hover { background: #24213a; }
+.ks-btn[disabled] { opacity: 0.6; pointer-events: none; }
+.ks-btn svg { width: 17px; height: 17px; stroke-width: 2.2; }
+.ks-btn:focus-visible, .ks-link:focus-visible { outline: 2px solid #0b0a14; outline-offset: 3px; }
+.ks-link { font-weight: 600; font-size: 13.5px; text-decoration: underline; text-underline-offset: 3px; color: #0b0a14; }
+.ks-cmds { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; user-select: text; -webkit-user-select: text; }
+.ks-what { font-size: 12.5px; color: var(--soft); font-weight: 550; margin-top: 6px; }
+.ks-cmd { display: flex; align-items: center; gap: 8px; background: var(--s1); border: 1px solid var(--line); border-radius: 10px; padding: 6px 6px 6px 11px; }
+.ks-cmd code { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; background: none; padding: 0; line-height: 1.45; }
+
+/* The unlock screen, for a vault locked with a passphrase. */
+.unlock {
+  height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 12px; padding: 24px; text-align: center;
+}
+.unlock .mark { width: 56px; height: 56px; opacity: 0.9; }
+.unlock h2 { margin: 4px 0 0; }
+.unlock .lede { margin: 0 0 8px; max-width: 340px; }
+.unlock .input { width: min(320px, 100%); }
+.unlock .err { width: min(320px, 100%); text-align: left; }
+
+/* Locked after idling: the app underneath shows nothing (the kill
+   switch's banner, above it, stays). */
+body.locked #app, body.locked .toasts, body.locked .drop { visibility: hidden; }
+.locked-view {
+  position: fixed; left: 0; right: 0; bottom: 0; top: var(--ks-h, 0px); height: auto; z-index: 80;
+  background: var(--stage);
+}
+.locked-view .quiet:empty { display: none; }
+.idle-chips { margin-top: 10px; }
+.idle-row { align-items: flex-start; }

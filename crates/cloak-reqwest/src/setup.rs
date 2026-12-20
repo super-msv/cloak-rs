@@ -137,6 +137,7 @@ pub struct Prompt<R, W> {
 }
 
 impl Prompt<std::io::StdinLock<'static>, std::io::Stderr> {
+    /// Questions on the terminal: read from stdin, written to stderr.
     pub fn terminal() -> Self {
         Prompt {
             input: std::io::stdin().lock(),
@@ -146,6 +147,7 @@ impl Prompt<std::io::StdinLock<'static>, std::io::Stderr> {
 }
 
 impl<R: BufRead, W: Write> Prompt<R, W> {
+    /// Questions read from `input` and written to `output` (tests, GUIs).
     pub fn new(input: R, output: W) -> Self {
         Prompt { input, output }
     }
@@ -196,9 +198,13 @@ fn dragged_path(text: &str) -> Option<PathBuf> {
 /// The parts of a wg-quick file setup needs, without resolving anything.
 #[derive(Default, PartialEq)]
 pub struct Conf {
+    /// `PrivateKey`.
     pub private_key: Option<String>,
+    /// `Address`, each address without its prefix length.
     pub addresses: Vec<String>,
+    /// `PresharedKey`.
     pub preshared_key: Option<String>,
+    /// `Endpoint`.
     pub endpoint: Option<String>,
 }
 
@@ -219,6 +225,7 @@ impl std::fmt::Debug for Conf {
     }
 }
 
+/// Reads the values setup needs from a WireGuard (`wg-quick`) config file.
 pub fn parse_conf(text: &str) -> Conf {
     let mut conf = Conf::default();
     let mut section = String::new();
@@ -246,6 +253,115 @@ pub fn parse_conf(text: &str) -> Conf {
         }
     }
     conf
+}
+
+/// Marks the comment [`pin_endpoints`] keeps a server's name in.
+const PINNED: &str = "# cloak setup looked up: Endpoint = ";
+
+/// Writes the server's address in place of each `[Peer] Endpoint` given
+/// as a name, keeping the name in a comment above it. Setup runs while the
+/// network works; connecting may not: with a kill switch blocking
+/// everything until the VPN is up, a name could only be looked up in the
+/// clear, which it (rightly) blocks. Run again on a file it wrote, it
+/// looks the name up afresh; if that fails, the old address stays.
+///
+/// `lookup` finds `host:port`'s address. Returns the new text and a line
+/// for each name: what it became, or (an error) why it couldn't be looked
+/// up.
+pub fn pin_endpoints(
+    text: &str,
+    lookup: impl Fn(&str) -> Option<std::net::SocketAddr>,
+) -> (String, Vec<Result<String, String>>) {
+    let mut out = Vec::new();
+    let mut notes = Vec::new();
+    let mut section = String::new();
+    // The name from our comment, for the Endpoint line after it.
+    let mut pinned: Option<String> = None;
+    for line in text.lines() {
+        let bare = line.split('#').next().unwrap_or("").trim();
+        if bare.starts_with('[') {
+            section = bare.to_ascii_lowercase();
+            pinned = None;
+        }
+        if let Some(name) = line.trim().strip_prefix(PINNED) {
+            pinned = Some(name.trim().to_string());
+            continue;
+        }
+        let value = bare
+            .split_once('=')
+            .filter(|(k, _)| section == "[peer]" && k.trim().eq_ignore_ascii_case("endpoint"))
+            .map(|(_, v)| v.trim());
+        let Some(value) = value else {
+            if let Some(name) = pinned.take() {
+                // Our comment, not followed by its Endpoint: keep it.
+                out.push(format!("{PINNED}{name}"));
+            }
+            out.push(line.to_string());
+            continue;
+        };
+        let name = match pinned.take() {
+            Some(name) => name,
+            None if value.parse::<std::net::SocketAddr>().is_ok() => {
+                out.push(line.to_string());
+                continue;
+            }
+            None => value.to_string(),
+        };
+        match lookup(&name) {
+            Some(addr) => {
+                notes.push(Ok(format!("{name} is {}", addr.ip())));
+                out.push(format!("{PINNED}{name}"));
+                out.push(format!("Endpoint = {addr}"));
+            }
+            None => {
+                let kept = value.parse::<std::net::SocketAddr>().is_ok();
+                notes.push(Err(if kept {
+                    format!("couldn't look up {name}: keeping its address from before, {value}")
+                } else {
+                    format!(
+                        "couldn't look up {name}: connecting will need a name lookup, which \
+                         a kill switch blocks; write the server's IP address in Endpoint, \
+                         or run setup again while online"
+                    )
+                }));
+                if kept {
+                    out.push(format!("{PINNED}{name}"));
+                }
+                out.push(line.to_string());
+            }
+        }
+    }
+    if let Some(name) = pinned {
+        out.push(format!("{PINNED}{name}"));
+    }
+    let mut text_out = out.join("\n");
+    if text.ends_with('\n') {
+        text_out.push('\n');
+    }
+    (text_out, notes)
+}
+
+/// Looks `host:port` up as cloak's other lookups before a tunnel are made
+/// (DNS over HTTPS unless `CLOAK_BOOTSTRAP_DNS=system`), an IPv4 address
+/// first (what the tunnels' bootstrap uses, and what works on networks
+/// without IPv6).
+#[cfg(not(test))]
+fn system_lookup(endpoint: &str) -> Option<std::net::SocketAddr> {
+    let (host, port) = endpoint.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let dns = crate::doh::BootstrapDns::from_env().ok()?;
+    let addrs = crate::doh::lookup_blocking(host, &dns).ok()?;
+    let ip = addrs.iter().find(|a| a.is_ipv4()).or(addrs.first())?;
+    Some(std::net::SocketAddr::new(*ip, port))
+}
+
+/// Tests look nothing up: `*.example` names are 192.0.2.1, others fail.
+#[cfg(test)]
+fn system_lookup(endpoint: &str) -> Option<std::net::SocketAddr> {
+    let (host, port) = endpoint.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    host.ends_with(".example")
+        .then(|| std::net::SocketAddr::from(([192, 0, 2, 1], port)))
 }
 
 fn check_key(what: &str, key: &str) -> Result<(), String> {
@@ -391,7 +507,9 @@ fn write_env(file: &Path, provider: &Provider, vars: &[(String, String)]) -> Res
 /// A provider setup knows, for a form (the desktop app's).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ProviderInfo {
+    /// Its ID, as used for its `.env` file name.
     pub id: &'static str,
+    /// Its name, for people.
     pub name: &'static str,
     /// Where to get what it needs.
     pub how: &'static str,
@@ -518,12 +636,15 @@ pub struct Answers {
     pub conf: Option<String>,
     /// Or its parts.
     pub private_key: Option<String>,
+    /// The in-tunnel address.
     pub address: Option<String>,
+    /// The preshared key.
     pub preshared_key: Option<String>,
     /// NordVPN.
     pub token: Option<String>,
     /// Private Internet Access.
     pub user: Option<String>,
+    /// Private Internet Access password.
     pub password: Option<String>,
     /// Only servers in these countries, like "ch,se".
     pub countries: Option<String>,
@@ -714,7 +835,14 @@ pub fn save_configs(dir: &Path, name: &str, files: &[(String, String)]) -> Resul
         let file = Path::new(file)
             .file_name()
             .ok_or("a config without a file name")?;
-        write_private(&target.join(file), text)?;
+        let (text, notes) = pin_endpoints(text, system_lookup);
+        for note in notes {
+            match note {
+                Ok(n) => tracing::info!("{}: {n}", file.to_string_lossy()),
+                Err(n) => tracing::warn!("{}: {n}", file.to_string_lossy()),
+            }
+        }
+        write_private(&target.join(file), &text)?;
     }
     let mut entries = wireguard_entries(dir);
     entries.retain(|e| !e.starts_with(&format!("{name}=")) && !e.is_empty());
@@ -781,7 +909,13 @@ fn conf_files<R: BufRead, W: Write>(p: &mut Prompt<R, W>, dir: &Path) -> Result<
     std::fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
     for (f, text) in &good {
         let file_name = f.file_name().unwrap_or_default();
-        write_private(&target.join(file_name), text)?;
+        // Server names become addresses, so connecting needs no lookup.
+        let (text, notes) = pin_endpoints(text, system_lookup);
+        for note in notes {
+            let (Ok(n) | Err(n)) = note;
+            p.say(&format!("{}: {n}", file_name.to_string_lossy()));
+        }
+        write_private(&target.join(file_name), &text)?;
     }
 
     // One variable lists every provider set up this way.
@@ -1054,6 +1188,10 @@ mod tests {
         assert!(target.join("a.conf").is_file() && target.join("b.conf").is_file());
         assert!(!target.join("notes.conf").exists());
         assert!(text.contains(&format!("CLOAK_WG_CONFIG=torguard={}\n", target.display())));
+        // Server names were looked up then, so connecting needs no lookup.
+        let saved = crate::vault::read_to_string(&target.join("a.conf")).unwrap();
+        assert!(saved.contains("\nEndpoint = 192.0.2.1:51820\n"), "{saved}");
+        assert!(saved.contains(&format!("{PINNED}vpn-a.example:51820\n")));
         // A second provider is added to the same list.
         let (_, text) = answer(
             &conf_dir,
@@ -1062,5 +1200,51 @@ mod tests {
         .unwrap();
         let value = crate::envfile::parse(&text).remove(0).1;
         assert_eq!(value.split(';').count(), 2);
+    }
+
+    #[test]
+    fn endpoint_names_become_addresses() {
+        let conf = "[Interface]\nPrivateKey = k\nAddress = 10.0.0.2/32\n\n\
+                    [Peer]\nPublicKey = p\nEndpoint = vpn.example:51820 # main\n";
+        let to = |a: &'static str| move |_: &str| Some(a.parse().unwrap());
+        let (text, notes) = pin_endpoints(conf, to("192.0.2.5:51820"));
+        assert_eq!(notes, [Ok("vpn.example:51820 is 192.0.2.5".to_string())]);
+        assert!(text.ends_with(&format!(
+            "[Peer]\nPublicKey = p\n{PINNED}vpn.example:51820\nEndpoint = 192.0.2.5:51820\n"
+        )));
+        // Both parsers read the address, and ignore the comment.
+        assert_eq!(
+            parse_conf(&text).endpoint.as_deref(),
+            Some("192.0.2.5:51820")
+        );
+
+        // Again (`cloak setup` on its own copy): looked up afresh.
+        let (again, notes) = pin_endpoints(&text, to("192.0.2.9:51820"));
+        assert_eq!(notes, [Ok("vpn.example:51820 is 192.0.2.9".to_string())]);
+        assert_eq!(again, text.replace("192.0.2.5", "192.0.2.9"));
+        // Offline: the old address stays, with its name.
+        let (offline, notes) = pin_endpoints(&text, |_| None);
+        assert_eq!(offline, text);
+        assert!(
+            notes[0]
+                .as_ref()
+                .unwrap_err()
+                .contains("keeping its address")
+        );
+
+        // A name that can't be looked up stays, and says what to do.
+        let (kept, notes) = pin_endpoints(conf, |_| None);
+        assert_eq!(kept, conf);
+        assert!(
+            notes[0]
+                .as_ref()
+                .unwrap_err()
+                .contains("IP address in Endpoint")
+        );
+
+        // Addresses, and Endpoint outside [Peer], are left alone.
+        let plain = "[Interface]\nEndpoint = x.example:1\n[Peer]\nEndpoint = [2001:db8::1]:51820";
+        let (same, notes) = pin_endpoints(plain, |_| panic!("no lookup"));
+        assert_eq!((same.as_str(), notes.len()), (plain, 0));
     }
 }

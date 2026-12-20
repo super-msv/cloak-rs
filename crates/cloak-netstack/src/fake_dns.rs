@@ -15,6 +15,8 @@ const TTL: u32 = 60;
 const TYPE_A: u16 = 1;
 const CLASS_IN: u16 = 1;
 
+/// Hands out addresses from 198.18.0.0/15 for host names, so a connection to
+/// one can be traced back to the name it was looked up by.
 #[derive(Default)]
 pub struct FakeDns {
     by_name: HashMap<String, Ipv4Addr>,
@@ -23,6 +25,7 @@ pub struct FakeDns {
 }
 
 impl FakeDns {
+    /// Whether `ip` is in the fake range (198.18.0.0/15).
     pub fn is_fake(ip: Ipv4Addr) -> bool {
         u32::from(ip) & !((1 << 17) - 1) == BASE
     }

@@ -32,6 +32,9 @@ struct Member {
 
 #[tauri::command]
 pub fn overview(core: Shared) -> Res<Value> {
+    if core.is_locked() {
+        return Err("cloak is locked".into());
+    }
     let me = core.me();
     let contacts = Contacts::load(&core.dir).map_err(|e| e.to_string())?;
     let groups = Groups::load(&core.dir).map(|g| g.list).unwrap_or_default();
@@ -97,6 +100,7 @@ pub fn overview(core: Shared) -> Res<Value> {
         "downloads": core.downloads(),
         "version": env!("CARGO_PKG_VERSION"),
         "history_key": core.vault.keeper,
+        "history_problem": core.vault.problem,
     }))
 }
 
@@ -129,6 +133,12 @@ pub fn mark_read(core: Shared, conv: String) {
     core.mark_read(&conv);
 }
 
+/// The conversation the window shows (None: another view).
+#[tauri::command]
+pub fn viewing(core: Shared, conv: Option<String>) {
+    core.set_open_conv(conv);
+}
+
 #[tauri::command]
 pub fn clear_history(core: Shared) {
     core.clear_history();
@@ -138,6 +148,7 @@ pub fn clear_history(core: Shared) {
 #[tauri::command]
 pub async fn set_settings(core: Shared<'_>, settings: Settings) -> Res<()> {
     core.set_settings(settings).await?;
+    crate::lock::protect(&core.app);
     let _ = core.app.emit("convs", ());
     Ok(())
 }
@@ -164,58 +175,25 @@ pub fn reveal(core: Shared, path: String) -> Res<()> {
         .map_err(|e| e.to_string())
 }
 
-/// File types that load things from the internet (outside the VPN) or run
-/// something when opened: shown in their folder instead.
-const RISKY: &[&str] = &[
-    "html",
-    "htm",
-    "xhtml",
-    "shtml",
-    "mht",
-    "mhtml",
-    "svg",
-    "svgz",
-    "xml",
-    "pdf",
-    "url",
-    "webloc",
-    "desktop",
-    "lnk",
-    "website",
-    "inetloc",
-    "exe",
-    "com",
-    "bat",
-    "cmd",
-    "msi",
-    "ps1",
-    "vbs",
-    "vbe",
-    "js",
-    "jse",
-    "wsf",
-    "wsh",
-    "hta",
-    "scr",
-    "pif",
-    "cpl",
-    "reg",
-    "jar",
-    "app",
-    "command",
-    "tool",
-    "pkg",
-    "dmg",
-    "sh",
-    "appimage",
-    "run",
-    "py",
-    "terminal",
-    "scpt",
-    "applescript",
-    "workflow",
-    "library-ms",
-    "searchconnector-ms",
+/// File types opened directly: pictures, plain text, PDFs, sound and
+/// video. Anything else (programs, scripts, shortcuts, web pages,
+/// documents with macros, types not known here) is shown in its folder
+/// instead, to open there if you trust it. Not SVG (it can hold scripts
+/// and load things), nor .doc, .xls, .ppt or the macro-enabled .docm,
+/// .xlsm, .pptm.
+const SAFE: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif", "tif", "tiff", "txt",
+    "log", "pdf", "mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "mp4", "m4v", "mov",
+    "webm", "mkv", "avi",
+];
+
+/// Documents without macros that can still load something from the
+/// internet as they open (a Markdown picture, a Word template or linked
+/// image, an ODF link), which would go out without the VPN and tell the
+/// sender when and from where you opened it. Opened directly only while
+/// the system-wide VPN covers this machine; otherwise shown in the folder.
+const REMOTE: &[&str] = &[
+    "md", "markdown", "docx", "xlsx", "pptx", "odt", "ods", "odp",
 ];
 
 #[tauri::command]
@@ -224,10 +202,30 @@ pub fn open_file(core: Shared, path: String) -> Res<()> {
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if RISKY.contains(&ext.as_str()) {
+    // Asked on a thread of its own: it runs a small runtime of its own.
+    let covered = || {
+        std::thread::spawn(cloak_vpn::notice::system_vpn_covers)
+            .join()
+            .unwrap_or(false)
+    };
+    if REMOTE.contains(&ext.as_str()) && !covered() {
         reveal(core, path)?;
         return Err(format!(
-            "a .{ext} file can reach the internet outside the VPN or run something, \
+            "a .{ext} file can load pictures or other content from the internet when \
+             it opens, which would go out without the VPN and tell the sender when \
+             and from where you opened it; so it's shown in its folder instead. Open it \
+             there if you trust it, or start the system-wide VPN first"
+        ));
+    }
+    if !SAFE.contains(&ext.as_str()) && !REMOTE.contains(&ext.as_str()) {
+        reveal(core, path)?;
+        let kind = if ext.is_empty() {
+            "a file without a type".to_string()
+        } else {
+            format!("a .{ext} file")
+        };
+        return Err(format!(
+            "{kind} could run something or reach the internet outside the VPN, \
              so it's shown in its folder instead: open it there if you trust it"
         ));
     }
@@ -312,7 +310,12 @@ pub async fn send_text(
                         Some(r) => Content::Reply(&text, r),
                         None => Content::Message(&text),
                     };
-                    mailbox::leave_as(&link, &me, c, content, Some(&msg.id), &mut |_, _| {}).await
+                    let id = Some(msg.id.as_str());
+                    let d =
+                        mailbox::leave_checked(&link, &me, c, content, id, false, &mut |_, _| {})
+                            .await?;
+                    warn_delivery(&core, &d, &c.name);
+                    Ok(())
                 }
                 To::Group(g) => {
                     let data = text.as_bytes();
@@ -337,8 +340,22 @@ pub async fn send_text(
 #[tauri::command]
 pub async fn send_files(core: Shared<'_>, conv: String, paths: Vec<String>) -> Res<()> {
     let target = to(&core, &conv)?;
+    let keep_metadata = core.settings().keep_metadata;
     for path in paths {
-        let source = Source::from_arg(&path).map_err(|e| e.to_string())?;
+        let source = source(&core, &path)?;
+        // Without its metadata, from a copy (the file stays as it is).
+        let source = if keep_metadata {
+            source
+        } else {
+            let (stripped, reports) = tokio::task::spawn_blocking(move || source.stripped())
+                .await
+                .map_err(|e| e.to_string())??;
+            let lines = cloak_send::strip::lines(&reports);
+            if !lines.is_empty() {
+                let _ = core.app.emit("toast", lines.join("\n"));
+            }
+            stripped
+        };
         let offer = source.offer().map_err(|e| e.to_string())?;
         let mut msg = Msg::new("file", true, "you");
         msg.file = Some(FileInfo {
@@ -397,16 +414,17 @@ async fn send_one(
     };
     match target {
         To::Group(g) => {
-            let Source::File(p) = source else {
-                return Err("a folder can't go to a group yet: zip it first".into());
-            };
             if offer.size.unwrap_or(0) > mailbox::CONTENT_MAX {
                 return Err(format!(
                     "too big for a group (at most {} MB)",
                     mailbox::CONTENT_MAX / 1_000_000
                 ));
             }
-            let data = tokio::fs::read(p).await.map_err(|e| e.to_string())?;
+            let data = match source {
+                Source::File(p) => tokio::fs::read(p).await.map_err(|e| e.to_string())?,
+                Source::Bytes { data, .. } => data.to_vec(),
+                _ => return Err("a folder can't go to a group yet: zip it first".into()),
+            };
             let id = Some(msg.id.as_str());
             group::post_as(&link, &core.dir, g, What::File, &offer.name, &data, id).await
         }
@@ -421,8 +439,12 @@ async fn send_one(
             if fits || offer.what == What::Folder {
                 let content = Content::Source(source);
                 let id = Some(msg.id.as_str());
-                match mailbox::leave_as(&link, &me, c, content, id, &mut progress).await {
-                    Ok(()) => return Ok(()),
+                match mailbox::leave_checked(&link, &me, c, content, id, false, &mut progress).await
+                {
+                    Ok(d) => {
+                        warn_delivery(core, &d, &c.name);
+                        return Ok(());
+                    }
                     Err(e) if !e.starts_with("too big") => return Err(e),
                     Err(_) => {}
                 }
@@ -438,6 +460,14 @@ async fn send_one(
             session.close().await;
             Ok(())
         }
+    }
+}
+
+/// Says so when something left for `name` isn't forward secret though it
+/// should have been (their prekeys expired).
+fn warn_delivery(core: &Core, d: &mailbox::Delivery, name: &str) {
+    if let Some(w) = d.warning(name) {
+        let _ = core.app.emit("toast", format!("Sent, but {w}."));
     }
 }
 
@@ -520,8 +550,28 @@ pub fn save_paste(core: Shared, request: tauri::ipc::Request) -> Res<String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stamp = chrono_name();
     let path = free_path(dir.join(format!("picture-{stamp}.{ext}")));
-    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    // Encrypted, as everything in the settings folder: it's opened again
+    // to send it (`source`).
+    cloak_reqwest::vault::write(&path, data).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
+}
+
+/// What to send for `path`: a pasted picture (encrypted in the vault) is
+/// opened into memory; anything else is read from where it is.
+fn source(core: &Core, path: &str) -> Res<Source> {
+    let p = std::path::Path::new(path);
+    if p.starts_with(core.dir.join("pasted")) {
+        let data = cloak_reqwest::vault::read(p).map_err(|e| e.to_string())?;
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "pasted.png".into());
+        return Ok(Source::Bytes {
+            name,
+            data: data.into(),
+        });
+    }
+    Source::from_arg(path).map_err(|e| e.to_string())
 }
 
 fn chrono_name() -> String {
@@ -583,7 +633,7 @@ pub async fn code_open(
             let [path] = p.as_slice() else {
                 return Err("one file or folder per code".into());
             };
-            Some(Source::from_arg(path).map_err(|e| e.to_string())?)
+            Some(source(&core, path)?)
         }
         "chat" | "pair" | "device" => None,
         "share" => {
@@ -692,7 +742,11 @@ fn share_address(port: &str) -> Res<String> {
         .ok()
         .filter(|p| *p > 0)
         .ok_or("not a port number")?;
-    Ok(addr)
+    // Only this machine and your network: a host on the internet would be
+    // reached from your own address (the app has no opt-in for that).
+    share::target(&addr, false)
+        .map(|(a, _)| a)
+        .map_err(|e| format!("{e} (in a terminal, with `cloak share`)"))
 }
 
 async fn run_chat(
@@ -705,7 +759,11 @@ async fn run_chat(
     job(core, id, "chat", json!({ "conv": conv }));
     let c = core.clone();
     let cv = conv.clone();
-    cloak_send::chat::run(session, lines, move |ev| match ev {
+    let cover = core
+        .settings()
+        .cover
+        .then_some(cloak_send::cover::DEFAULT_EVERY);
+    cloak_send::chat::run_with(session, lines, cover, move |ev| match ev {
         cloak_send::chat::Event::Message(text) => {
             let mut m = Msg::new("text", false, "them");
             m.text = text;
@@ -714,6 +772,9 @@ async fn run_chat(
         }
         cloak_send::chat::Event::Left => {
             c.post(&cv, Msg::system("they left the chat"), false);
+        }
+        cloak_send::chat::Event::Note(note) => {
+            c.post(&cv, Msg::system(&note), false);
         }
     })
     .await?;
@@ -763,6 +824,7 @@ fn what_name(w: &What) -> &'static str {
         What::Group => "group",
         What::Reaction => "reaction",
         What::Timer => "timer",
+        What::Rotate => "rotate",
     }
 }
 
@@ -988,6 +1050,32 @@ pub async fn sync(core: Shared<'_>) -> Res<()> {
     Ok(())
 }
 
+/// This identity's devices, as this one knows them: this one first.
+#[tauri::command]
+pub fn devices(core: Shared<'_>) -> Res<Value> {
+    let list = cloak_send::prekey::devices(&core.dir)?;
+    Ok(json!(
+        list.iter()
+            .map(|d| json!({ "id": d.id, "this": d.this, "seen": d.seen }))
+            .collect::<Vec<_>>()
+    ))
+}
+
+/// Unlinks one of your other devices (by its ID): your contacts stop
+/// sending to it once they've read your new prekeys, left now.
+#[tauri::command]
+pub async fn device_remove(core: Shared<'_>, id: String) -> Res<()> {
+    cloak_send::prekey::remove_device(&core.dir, &id)?;
+    let link = core.link().await?;
+    let me = core.me();
+    for p in group::people(&core.dir, &me)? {
+        if let Err(e) = mailbox::publish_prekeys(&link, &me, &p, &core.dir).await {
+            tracing::warn!("prekeys for {}: {e}", p.name);
+        }
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------ sharing with contacts
 
 /// Shares a port with a contact: they open it from their side (`cloak
@@ -1099,6 +1187,8 @@ pub async fn seal(
     if recipients.is_empty() && pass.is_none() {
         return Err("choose who can open it, or a passphrase".into());
     }
+    let keep_metadata = core.settings().keep_metadata;
+    let app = core.app.clone();
     tokio::task::spawn_blocking(move || {
         let mut out = Vec::new();
         for p in paths {
@@ -1108,7 +1198,22 @@ pub async fn seal(
             }
             let dest = free_path(PathBuf::from(format!("{p}.age")));
             let tmp = dest.with_extension("age.part");
-            let mut input = std::fs::File::open(&src).map_err(|e| format!("{p}: {e}"))?;
+            let mut input: Box<dyn std::io::Read> =
+                Box::new(std::fs::File::open(&src).map_err(|e| format!("{p}: {e}"))?);
+            // Without its metadata, from a copy (the file stays as it is).
+            if !keep_metadata {
+                let name = src
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let (data, report) = cloak_send::strip::file(&src, &name)?;
+                if let Some(line) = report.line() {
+                    let _ = app.emit("toast", line);
+                }
+                if let Some(data) = data {
+                    input = Box::new(std::io::Cursor::new(data));
+                }
+            }
             let mut output = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
             let r = match &pass {
                 Some(pass) => cloak_send::seal::seal_with_passphrase(pass, &mut input, &mut output),
@@ -1150,7 +1255,14 @@ pub async fn backup_write(core: Shared<'_>, path: String, passphrase: String) ->
                 .map(|n| n.to_string_lossy())
                 .unwrap_or_default()
         ));
-        let mut out = std::fs::File::create(&tmp).map_err(|e| format!("{path}: {e}"))?;
+        // Only you can read it, from the start (it's your identity, if
+        // only behind a passphrase).
+        let _ = std::fs::remove_file(&tmp);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut out = options.open(&tmp).map_err(|e| format!("{path}: {e}"))?;
         let r = cloak_send::backup::write(&dir, &passphrase, &mut out)
             .and_then(|s| out.sync_all().map(|()| s).map_err(|e| e.to_string()));
         drop(out);
@@ -1237,6 +1349,7 @@ pub async fn unseal(core: Shared<'_>, path: String, passphrase: Option<String>) 
             return Err(e);
         }
         std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+        cloak_send::transfer::mark_received(&dest);
         Ok(dest.display().to_string())
     })
     .await

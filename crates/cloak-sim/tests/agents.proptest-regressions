@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fa82d15e7f0b3c6a33262dbd5ec816624ad0caf0ce98b4d30214852d89ea03dc # shrinks to profile = Profile { allow: [], deny: [], private_addresses: false, max_requests: None, max_bytes: None, routes: ["vpn"], hosts_only: false, send_to: [] }, acts = [Taint("https://a.example/"), Fetch { host: 0, risky: true, secret: None, direct: false, bytes: 0, answer: None }]
+cc 126cdd4a1f83a01d451ffd80377331d9e6b71bdc998378628d971514650357f2 # shrinks to n = 3, what = 1, at = Index(0), byte = Index(0)

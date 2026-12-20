@@ -544,11 +544,26 @@ impl Ui {
         session: Session,
         events: &mut mpsc::Receiver<TermEvent>,
     ) -> Result<(), String> {
-        let (mut tx, mut rx) = session.split();
+        let (tx, mut rx) = session.split();
+        let (mut tx, note) = crate::cover::Pacer::new(tx, crate::cover::configured());
         let io = |e: io::Error| e.to_string();
+        if let Some(note) = note {
+            self.status(note, Paint::Dim).map_err(io)?;
+        } else if tx.covering() {
+            self.status(
+                "cover traffic on: messages go out at random moments, among dummy ones",
+                Paint::Dim,
+            )
+            .map_err(io)?;
+        }
         self.prompt().map_err(io)?;
         loop {
             tokio::select! {
+                () = tx.due() => {
+                    if let Err(e) = tx.fire().await {
+                        return self.fail(e.to_string());
+                    }
+                }
                 ev = events.recv() => {
                     match ev.map_or(Action::Leave, |ev| self.input(ev)) {
                         Action::None => {}
@@ -562,8 +577,7 @@ impl Ui {
                         }
                         Action::Leave => {
                             self.status("you left the chat", Paint::Dim).map_err(io)?;
-                            let _ = tx.send(Kind::Bye, &[]).await;
-                            tx.close().await;
+                            tx.leave().await;
                             return Ok(());
                         }
                     }
@@ -644,7 +658,7 @@ impl Ui {
                     }
                     self.prompt().map_err(io)?;
                 }
-                open = mailbox::changed(&mut watcher, mailbox::recheck()) => {
+                open = mailbox::changed(&mut watcher, mailbox::recheck(), mailbox::Pace::Chat) => {
                     if !open {
                         watcher = mailbox::Watcher::open(o.link, o.me, o.them).await.ok();
                     }
@@ -669,9 +683,8 @@ impl Ui {
                 .ok_or_else(|| format!("you're no longer in @{}", g.name))
         };
         let mut group = current()?;
-        let mut watcher = mailbox::Watcher::open_id(g.link, &group.mailbox_id())
-            .await
-            .ok();
+        let mut watcher = mailbox::Watcher::open_group(g.link, &group).await.ok();
+        let mut synced = crate::contacts::epoch(crate::mailbox::now());
         self.show_group(g).await.map_err(io)?;
         self.prompt().map_err(io)?;
         loop {
@@ -696,21 +709,27 @@ impl Ui {
                     }
                     self.prompt().map_err(io)?;
                 }
-                open = mailbox::changed(&mut watcher, mailbox::recheck()) => {
-                    if !open {
-                        // A while passed, or the connection ended: members
-                        // may have changed too.
+                open = mailbox::changed(&mut watcher, mailbox::recheck(), mailbox::Pace::Chat) => {
+                    // The connection ended, or a day passed: members may
+                    // have changed too.
+                    let today = crate::contacts::epoch(crate::mailbox::now());
+                    if !open || today != synced {
+                        synced = today;
                         if let Ok(changes) = crate::group::sync(g.link, g.dir, g.me).await {
                             for c in changes {
                                 self.status(&change_text(&c), Paint::Dim).map_err(io)?;
                             }
                         }
-                        match current() {
-                            Ok(now) => group = now,
-                            Err(e) => return self.fail(e),
-                        }
-                        watcher = mailbox::Watcher::open_id(g.link, &group.mailbox_id()).await.ok();
                     }
+                    let now = match current() {
+                        Ok(now) => now,
+                        Err(e) => return self.fail(e),
+                    };
+                    // A new epoch (members changed): its new mailboxes.
+                    if !open || now.epoch_number() != group.epoch_number() {
+                        watcher = mailbox::Watcher::open_group(g.link, &now).await.ok();
+                    }
+                    group = now;
                     self.show_group(g).await.map_err(io)?;
                     self.prompt().map_err(io)?;
                 }
@@ -779,8 +798,21 @@ impl Ui {
                     }
                     continue;
                 }
+                if item.header.offer.what == What::Rotate {
+                    if !data.is_empty() {
+                        self.status(&clean(&String::from_utf8_lossy(&data)), Paint::Dim)?;
+                    }
+                    continue;
+                }
                 let text = clean(&String::from_utf8_lossy(&data));
                 self.message_at(Who::Peer, &text, Some(item.header.at))?;
+                if !item.sender_verified {
+                    self.status(
+                        "↑ sender unverified: it didn't come through your prekeys, so whoever \
+                         has your identity key could have made it",
+                        Paint::Bad,
+                    )?;
+                }
             }
         }
         let lost = mailbox::missing(o.dir, &o.them.key);
@@ -811,6 +843,10 @@ pub fn change_text(c: &crate::group::Change) -> String {
         Change::Members(g) => format!("the members of @{g} changed"),
         Change::Removed(g) => format!("you were removed from @{g}"),
         Change::Left(g, who) => format!("{who} left @{g}"),
+        Change::Unverified(who) => format!(
+            "a group change said to be from {who} wasn't taken: it didn't come through your \
+             prekeys, so whoever has your key could have made it"
+        ),
         Change::Quiet | Change::Ignored => String::new(),
     }
 }

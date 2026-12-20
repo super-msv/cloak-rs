@@ -5,9 +5,12 @@
 //!
 //! cloak's own sockets are pinned to the physical interface, so its routes
 //! don't catch them. pf can't tell those packets apart, so the kill switch
-//! passes a table of the addresses cloak itself talks to: VPN servers,
-//! direct DNS servers and direct connections.
+//! passes exactly what cloak itself talks to (address, port and protocol):
+//! VPN servers, direct DNS servers and direct connections, in two anchors
+//! of their own (DNS servers, before the rule that blocks DNS elsewhere;
+//! the rest after it), reloaded as they change and pruned on reconnect.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::net::IpAddr;
 use std::path::Path;
@@ -18,11 +21,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{FAKE_RANGE, output, run, run_stdin};
+pub use super::pf::pf_rules;
+use super::pf::{ALLOW_ANCHOR, DNS_ANCHOR, allow_rules};
+use super::{Allowed, FAKE_RANGE, output, run, run_stdin};
 use crate::config::{Config, DnsMode, Routes, Udp};
 
-const ANCHOR: &str = "com.apple/cloak-vpn";
-const TABLE: &str = "cloak_allow";
+use super::PF_ANCHOR as ANCHOR;
 
 /// What `up` changed, for `down`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,36 +145,6 @@ pub fn system_dns_servers(_config: &Config) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The pf rules: the kill switch and IPv6 block.
-pub fn pf_rules(config: &Config, interface: &str) -> String {
-    let mut rules = vec![
-        format!("table <{TABLE}> persist"),
-        "pass out quick on lo0 all".to_string(),
-        format!("pass out quick on {interface} all"),
-    ];
-    if config.block_ipv6 {
-        rules.push("pass out quick inet6 to { fe80::/10, ff00::/8 }".into());
-        rules.push("block return out quick inet6 all".into());
-    }
-    if config.kill_switch {
-        rules.push(format!("pass out quick inet to <{TABLE}>"));
-        // DHCP from the client's own port, which only root can use.
-        rules.push("pass out quick inet proto udp from any port 68 to any port 67".into());
-        // DNS must go through cloak, even to a server on the local network.
-        rules.push("block return out quick proto { tcp, udp } to any port 53".into());
-        rules.push(
-            "pass out quick inet to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, \
-             169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 }"
-                .into(),
-        );
-        rules.push("block return out quick inet all".into());
-        // IPv6 too, when it isn't blocked outright: only the local network.
-        rules.push("pass out quick inet6 to { fe80::/10, ff00::/8, fc00::/7 }".into());
-        rules.push("block return out quick inet6 all".into());
-    }
-    rules.join("\n") + "\n"
-}
-
 /// Network services (Wi-Fi, Ethernet, …) that are turned on.
 fn services() -> io::Result<Vec<String>> {
     let out = output("networksetup", &["-listallnetworkservices"])?;
@@ -210,15 +184,19 @@ fn flush_dns() {
 }
 
 /// Routes the system's traffic into the utun interface. On failure,
-/// whatever was done is undone.
-pub fn up(config: &Config, tun: &cloak_netstack::Tun) -> io::Result<State> {
+/// whatever was done is undone, but with `hold` the kill switch stays.
+pub fn up(config: &Config, tun: &cloak_netstack::Tun, hold: bool) -> io::Result<State> {
     let net = &config.network;
     let iface = tun.name().to_string();
     let gateway = net.gateway().to_string();
+    // A held kill switch's reference to pf is taken over.
+    let held_token = super::leftover(&net.runtime_dir)
+        .filter(|s| s.pf)
+        .and_then(|s| s.pf_token);
     let mut state = State {
         interface: iface.clone(),
         pf: config.kill_switch || config.block_ipv6,
-        pf_token: None,
+        pf_token: held_token,
         dns: Vec::new(),
         scoped_default: None,
     };
@@ -267,18 +245,17 @@ pub fn up(config: &Config, tun: &cloak_netstack::Tun) -> io::Result<State> {
             )?;
         }
         if state.pf {
-            let _ = run("pfctl", &["-a", ANCHOR, "-F", "all"]);
+            flush_allowed();
+            // Loading replaces the anchor's rules at once: a held kill
+            // switch's stay until these are in.
             run_stdin(
                 "pfctl",
                 &["-a", ANCHOR, "-f", "-"],
                 &pf_rules(config, &iface),
             )?;
-            // -E counts references, so other pf users aren't disturbed.
-            let out = run_stdin("pfctl", &["-E"], "")?;
-            state.pf_token = out
-                .lines()
-                .find_map(|l| l.trim().strip_prefix("Token :"))
-                .map(|t| t.trim().to_string());
+            if state.pf_token.is_none() {
+                state.pf_token = enable_pf()?;
+            }
             super::save(&net.runtime_dir, &state)?;
             *ALLOWED.lock().unwrap() = None;
             *PF_ACTIVE.lock().unwrap() = config.kill_switch;
@@ -287,48 +264,146 @@ pub fn up(config: &Config, tun: &cloak_netstack::Tun) -> io::Result<State> {
             set_dns(service, std::slice::from_ref(&gateway))?;
         }
         flush_dns();
+        // Routes the network pushed around cloak (TunnelVision).
+        for warning in crate::doctor::macos_route_leaks(
+            &output("netstat", &["-rn", "-f", "inet"]).unwrap_or_default(),
+        ) {
+            tracing::warn!("{warning}");
+        }
         Ok(())
     })();
     if let Err(e) = result {
-        down(&state, &net.runtime_dir);
+        undo(&state, &net.runtime_dir, hold && state.pf);
         return Err(e);
     }
     Ok(state)
 }
 
-/// Addresses the kill switch already lets through.
-static ALLOWED: Mutex<Option<std::collections::HashSet<IpAddr>>> = Mutex::new(None);
+/// Turns pf on; -E counts references, so other pf users aren't disturbed.
+/// Returns the reference's token, released at `down`.
+fn enable_pf() -> io::Result<Option<String>> {
+    let out = run_stdin("pfctl", &["-E"], "")?;
+    Ok(out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Token :"))
+        .map(|t| t.trim().to_string()))
+}
 
-/// Lets the kill switch pass these addresses (VPN servers, direct DNS
-/// servers and direct connections). Returns once pf has them, so the
-/// connection that follows isn't blocked.
-pub fn allow(addrs: &[IpAddr]) {
+/// What the kill switch already lets through.
+static ALLOWED: Mutex<Option<BTreeSet<Allowed>>> = Mutex::new(None);
+
+/// Empties the anchors of what cloak itself reaches (a previous run's may
+/// be left after a crash).
+fn flush_allowed() {
+    for anchor in [DNS_ANCHOR, ALLOW_ANCHOR] {
+        let _ = run("pfctl", &["-a", &format!("{ANCHOR}/{anchor}"), "-F", "all"]);
+    }
+}
+
+/// Loads the anchors that changed from `old` to `new`.
+fn load_allowed(old: &BTreeSet<Allowed>, new: &BTreeSet<Allowed>) -> io::Result<()> {
+    for (anchor, dns) in [(DNS_ANCHOR, true), (ALLOW_ANCHOR, false)] {
+        let rules = allow_rules(new, dns);
+        if rules != allow_rules(old, dns) {
+            run_stdin(
+                "pfctl",
+                &["-a", &format!("{ANCHOR}/{anchor}"), "-f", "-"],
+                &rules,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Lets the kill switch pass these (VPN servers, direct DNS servers and
+/// direct connections). Returns once pf has them, so the connection that
+/// follows isn't blocked.
+pub fn allow(entries: &[Allowed]) {
+    update_allowed(entries, false);
+}
+
+/// Lets the kill switch pass these and nothing else of cloak's own: on
+/// (re)connecting, so servers no longer used drop out. Connections already
+/// open stay (pf keeps their state).
+pub fn allow_exactly(entries: &[Allowed]) {
+    update_allowed(entries, true);
+}
+
+fn update_allowed(entries: &[Allowed], replace: bool) {
     if !*PF_ACTIVE.lock().unwrap() {
         return;
     }
-    // Held until pfctl is done: a second connection to the same address
+    // Held until pfctl is done: a second connection to the same place
     // waits for the first one's pfctl instead of racing ahead of it.
     let mut allowed = ALLOWED.lock().unwrap();
-    let allowed = allowed.get_or_insert_with(Default::default);
-    let new: Vec<String> = addrs
-        .iter()
-        .filter(|a| a.is_ipv4() && !allowed.contains(a))
-        .map(IpAddr::to_string)
-        .collect();
-    if new.is_empty() {
+    let old = allowed.clone().unwrap_or_default();
+    let mut new = if replace {
+        BTreeSet::new()
+    } else {
+        old.clone()
+    };
+    new.extend(entries.iter().filter(|e| e.addr.is_ipv4()));
+    if new == old {
         return;
     }
-    let mut args = vec!["-a", ANCHOR, "-t", TABLE, "-T", "add"];
-    args.extend(new.iter().map(String::as_str));
-    match run("pfctl", &args) {
-        Ok(()) => allowed.extend(addrs.iter().filter(|a| a.is_ipv4())),
+    match load_allowed(&old, &new) {
+        Ok(()) => *allowed = Some(new),
         Err(e) => tracing::warn!("kill switch: couldn't allow cloak's servers: {e}"),
     }
+}
+
+/// Puts the kill switch up on its own (cloak's interface is gone: only the
+/// local network gets out, and what cloak itself is about to reach, added
+/// to the allow anchors as it goes), recorded so `down` lifts it: at boot,
+/// while cloak starts after a run that had it on, and when it can't.
+pub fn hold_kill_switch(config: &Config) -> io::Result<()> {
+    let runtime_dir = &config.network.runtime_dir;
+    let mut state = State {
+        interface: "lo0".into(),
+        pf: true,
+        // A kill switch already held keeps its reference to pf.
+        pf_token: super::leftover(runtime_dir)
+            .filter(|s| s.pf)
+            .and_then(|s| s.pf_token),
+        dns: Vec::new(),
+        scoped_default: None,
+    };
+    super::save(runtime_dir, &state)?;
+    // Early at boot, pf.conf (which loads the com.apple anchors) may not
+    // be loaded yet: without it cloak's anchor wouldn't be consulted.
+    if !output("pfctl", &["-s", "Anchors"])
+        .unwrap_or_default()
+        .contains("com.apple")
+    {
+        let _ = run("pfctl", &["-f", "/etc/pf.conf"]);
+    }
+    run_stdin(
+        "pfctl",
+        &["-a", ANCHOR, "-f", "-"],
+        &pf_rules(config, "lo0"),
+    )?;
+    flush_allowed();
+    if state.pf_token.is_none() {
+        state.pf_token = enable_pf()?;
+    }
+    *ALLOWED.lock().unwrap() = None;
+    *PF_ACTIVE.lock().unwrap() = true;
+    super::save(runtime_dir, &state)
 }
 
 /// Undoes `up`. Every step is attempted, whatever fails; problems are
 /// returned as warnings.
 pub fn down(state: &State, runtime_dir: &Path) -> Vec<String> {
+    undo(state, runtime_dir, false)
+}
+
+/// Undoes `up` but for the kill switch, which stays (and its record, so
+/// `down` still lifts it).
+pub fn down_keeping_kill_switch(state: &State, runtime_dir: &Path) -> Vec<String> {
+    undo(state, runtime_dir, state.pf)
+}
+
+fn undo(state: &State, runtime_dir: &Path, keep_kill_switch: bool) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut attempt = |r: io::Result<()>| {
         if let Err(e) = r {
@@ -341,9 +416,10 @@ pub fn down(state: &State, runtime_dir: &Path) -> Vec<String> {
     if !state.dns.is_empty() {
         flush_dns();
     }
-    if state.pf {
+    if state.pf && !keep_kill_switch {
         *PF_ACTIVE.lock().unwrap() = false;
         *ALLOWED.lock().unwrap() = None;
+        flush_allowed();
         attempt(run("pfctl", &["-a", ANCHOR, "-F", "all"]));
         if let Some(token) = &state.pf_token {
             let _ = run("pfctl", &["-X", token]);
@@ -368,23 +444,8 @@ pub fn down(state: &State, runtime_dir: &Path) -> Vec<String> {
     if let Some(name) = &state.scoped_default {
         delete_scoped_default(name);
     }
-    let _ = std::fs::remove_file(super::state_path(runtime_dir));
-    warnings
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pf_rules_text() {
-        let c = Config::parse("").unwrap();
-        let r = pf_rules(&c, "utun7");
-        assert!(r.contains("pass out quick on utun7 all"), "{r}");
-        assert!(r.contains("block return out quick inet6 all"));
-        assert!(r.contains("block return out quick inet all"));
-        let c = Config::parse("kill_switch = false").unwrap();
-        let r = pf_rules(&c, "utun7");
-        assert!(!r.contains("block return out quick inet all"));
+    if !keep_kill_switch {
+        let _ = std::fs::remove_file(super::state_path(runtime_dir));
     }
+    warnings
 }

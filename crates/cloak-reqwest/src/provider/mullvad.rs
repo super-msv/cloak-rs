@@ -2,8 +2,8 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::Deserialize;
 
-use super::{BoxFuture, Provider, country_matches, get_json, iso_country, parse_addresses};
-use crate::{Endpoint, Error, Key, Obfuscation, Result, WireGuard};
+use super::{BoxFuture, Fetch, Provider, country_matches, iso_country, parse_addresses};
+use crate::{Endpoint, Error, Key, Obfuscation, Quantum, Result, WireGuard};
 
 /// Mullvad's public list of WireGuard relays (the one behind its servers page).
 const SERVERS_URL: &str = "https://api.mullvad.net/www/relays/wireguard/";
@@ -20,6 +20,17 @@ const DNS: &str = "10.64.0.1";
 /// (<https://mullvad.net/en/account/wireguard-config>): generate a key, download
 /// any config, and copy its `PrivateKey` and `Address` lines. The server list is
 /// fetched from Mullvad's public API.
+///
+/// # Examples
+///
+/// ```
+/// # fn run() -> cloak_reqwest::Result<()> {
+/// use cloak_reqwest::provider::Mullvad;
+///
+/// let key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+/// let mullvad = Mullvad::new(key, "10.64.1.2")?.country("SE").owned_only();
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Mullvad {
     private_key: Key,
@@ -185,14 +196,19 @@ impl Mullvad {
                     Some(port) => Obfuscation::UdpOverTcp(SocketAddr::new(server.ip(), port)),
                     None => Obfuscation::None,
                 },
+                quantum: Quantum::EphemeralPeer(crate::quantum::MULLVAD_CONFIG_SERVICE),
             },
         }
     }
 }
 
 impl Provider for Mullvad {
-    fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
-        Box::pin(async move { self.endpoints_from(get_json(http, SERVERS_URL).await?) })
+    fn name(&self) -> Option<&str> {
+        Some("mullvad")
+    }
+
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+        Box::pin(async move { self.endpoints_from(fetch.json("mullvad", SERVERS_URL).await?) })
     }
 }
 
@@ -313,7 +329,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn fetches_live_server_list() {
-        let http = reqwest::Client::new();
+        let http = Fetch::direct(None).unwrap();
         let endpoints = mullvad().endpoints(&http).await.unwrap();
         assert!(endpoints.len() > 300, "{}", endpoints.len());
         let multi = mullvad().multihop().entry_country("SE").country("CH");

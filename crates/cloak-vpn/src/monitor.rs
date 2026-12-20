@@ -5,6 +5,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use cloak_reqwest::style;
 use crossterm::event::{self, Event as Key, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::terminal::{self, Clear, ClearType};
@@ -25,8 +26,6 @@ const ART: &[&str] = &[
     "     c l o a k      ",
 ];
 
-const BLUE: (u8, u8, u8) = (79, 124, 255);
-const PURPLE: (u8, u8, u8) = (168, 85, 247);
 const KEEP: usize = 5000;
 
 fn gradient(i: usize, n: usize) -> Color {
@@ -35,12 +34,11 @@ fn gradient(i: usize, n: usize) -> Color {
     } else {
         i as f32 / (n - 1) as f32
     };
-    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
-    Color::Rgb {
-        r: mix(BLUE.0, PURPLE.0),
-        g: mix(BLUE.1, PURPLE.1),
-        b: mix(BLUE.2, PURPLE.2),
-    }
+    rgb(style::gradient_rgb(t))
+}
+
+fn rgb((r, g, b): (u8, u8, u8)) -> Color {
+    Color::Rgb { r, g, b }
 }
 
 /// grep-like filtering: an event is shown when it matches any pattern (or
@@ -166,28 +164,40 @@ fn trunc(s: &str, n: usize) -> String {
     }
 }
 
+/// A status line in coloured parts: warnings in yellow, and on the apps
+/// line each app by where it goes (direct in yellow, blocked in red).
+pub fn status_parts(s: &str) -> Vec<(String, Color)> {
+    if let Some(apps) = s.strip_prefix("apps: ") {
+        let mut parts = vec![("apps: ".to_string(), Color::Grey)];
+        for (i, app) in apps.split(", ").enumerate() {
+            if i > 0 {
+                parts.push((", ".into(), Color::Grey));
+            }
+            let color = if app.ends_with("→ DIRECT") {
+                rgb(style::WARNING)
+            } else if app.ends_with("→ blocked") {
+                rgb(style::BLOCK)
+            } else {
+                rgb(style::NORMAL)
+            };
+            parts.push((app.to_string(), color));
+        }
+        return parts;
+    }
+    let color = if s.contains("PAUSED") || s.contains("NOT CONNECTED") {
+        rgb(style::WARNING)
+    } else {
+        Color::Grey
+    };
+    vec![(s.to_string(), color)]
+}
+
 fn color(e: &Event) -> Color {
     match e.kind.as_str() {
-        "dns-block" | "block" => Color::Rgb {
-            r: 244,
-            g: 63,
-            b: 94,
-        },
-        "error" => Color::Rgb {
-            r: 190,
-            g: 90,
-            b: 90,
-        },
-        _ if e.route == "direct" => Color::Rgb {
-            r: 250,
-            g: 204,
-            b: 21,
-        },
-        _ => Color::Rgb {
-            r: 167,
-            g: 139,
-            b: 250,
-        },
+        "dns-block" | "block" => rgb(style::BLOCK),
+        "error" => rgb(style::ERROR),
+        _ if e.route == "direct" => rgb(style::WARNING),
+        _ => rgb(style::NORMAL),
     }
 }
 
@@ -400,22 +410,17 @@ impl Ui {
             if i + 2 >= header_h {
                 break;
             }
-            let color = if s.contains("PAUSED") || s.contains("NOT CONNECTED") {
-                Color::Rgb {
-                    r: 250,
-                    g: 204,
-                    b: 21,
+            queue!(out, cursor::MoveTo(1, (i + 2) as u16))?;
+            let mut room = text_w.max(2);
+            for (part, color) in status_parts(s) {
+                if room == 0 {
+                    break;
                 }
-            } else {
-                Color::Grey
-            };
-            queue!(
-                out,
-                cursor::MoveTo(1, (i + 2) as u16),
-                SetForegroundColor(color),
-                Print(trunc(s, text_w.max(2))),
-                ResetColor
-            )?;
+                let part = trunc(&part, room);
+                room = room.saturating_sub(part.chars().count());
+                queue!(out, SetForegroundColor(color), Print(part))?;
+            }
+            queue!(out, ResetColor)?;
         }
         if show_art {
             for (i, l) in ART.iter().enumerate() {
@@ -497,6 +502,27 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apps_in_their_route_colours() {
+        let parts = status_parts("apps: firefox → ch, steam → DIRECT, spotify → blocked");
+        let colour_of = |name: &str| {
+            parts
+                .iter()
+                .find(|(t, _)| t.starts_with(name))
+                .map(|(_, c)| *c)
+                .unwrap()
+        };
+        assert_eq!(colour_of("firefox"), rgb(style::NORMAL));
+        assert_eq!(colour_of("steam"), rgb(style::WARNING));
+        assert_eq!(colour_of("spotify"), rgb(style::BLOCK));
+        let text: String = parts.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            text,
+            "apps: firefox → ch, steam → DIRECT, spotify → blocked"
+        );
+        assert_eq!(status_parts("VPN PAUSED for 5m")[0].1, rgb(style::WARNING));
+    }
 
     #[test]
     fn filters_like_grep() {

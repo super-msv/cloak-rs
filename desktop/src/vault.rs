@@ -1,157 +1,63 @@
-//! The message history, encrypted on disk.
+//! The message history, encrypted on disk by the settings vault
+//! ([`cloak_reqwest::vault`]) with a key of its own, derived from the
+//! folder's key (in the system's keychain: macOS Keychain, Windows
+//! Credential Manager, the Secret Service on Linux; in a file only you can
+//! read where there is none).
 //!
-//! A random 256-bit key, kept in the system's keychain (macOS Keychain,
-//! Windows Credential Manager, the Secret Service on Linux), seals the
-//! history with XChaCha20-Poly1305. Without a keychain the key goes in a
-//! file only you can read, next to the history: no better than your
-//! identity's own key file, and the settings say so.
+//! It fails closed: when the history can't be opened (a keychain that won't
+//! give the key), it's left as it is, nothing is kept until it can be, and
+//! the settings say why. It never starts again with a new key.
+//!
+//! Before 0.8 it had a keychain entry of its own ("cloak-desktop"), or a
+//! key file next to it: such a history is moved into the vault once, and
+//! the old key removed.
 
 use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use cloak_send::contacts::write_private;
+use cloak_reqwest::vault::{self, HISTORY_FILE as FILE, MAGIC_HISTORY_V1, Zeroizing};
 
-const MAGIC: &[u8; 8] = b"CLOAKH1\n";
-const SERVICE: &str = "cloak-desktop";
-const KEY_FILE: &str = "desktop-history.key";
-pub const FILE: &str = "desktop-history.enc";
+const OLD_SERVICE: &str = "cloak-desktop";
+const OLD_KEY_FILE: &str = "desktop-history.key";
 /// Before encryption: read once, then removed.
 const OLD_FILE: &str = "desktop-history.json";
 
 pub struct Vault {
-    cipher: XChaCha20Poly1305,
     dir: PathBuf,
-    /// "keychain" or "file".
+    /// "keychain" or "file": where the key is.
     pub keeper: &'static str,
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn unhex(s: &str) -> Option<[u8; 32]> {
-    let s = s.trim();
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
-
-/// One keychain entry per settings folder.
-fn entry(dir: &Path) -> Option<keyring::Entry> {
-    keyring::Entry::new(SERVICE, &format!("history {}", dir.display())).ok()
-}
-
-fn from_keychain(dir: &Path) -> Result<Option<[u8; 32]>, ()> {
-    let e = entry(dir).ok_or(())?;
-    match e.get_password() {
-        Ok(p) => Ok(unhex(&p)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(_) => Err(()),
-    }
-}
-
-fn to_keychain(dir: &Path, key: &[u8; 32]) -> bool {
-    let Some(e) = entry(dir) else { return false };
-    e.set_password(&hex(key)).is_ok() && from_keychain(dir) == Ok(Some(*key))
+    /// Why the history can't be kept, when it can't.
+    pub problem: Option<String>,
 }
 
 impl Vault {
     pub fn open(dir: &Path) -> Vault {
-        let key_file = dir.join(KEY_FILE);
-        let filed = std::fs::read_to_string(&key_file)
-            .ok()
-            .and_then(|t| unhex(&t));
-        let (key, keeper) = match (from_keychain(dir), filed) {
-            (Ok(Some(k)), _) => (k, "keychain"),
-            // A key from before there was a keychain: move it there.
-            (Ok(None), Some(k)) => {
-                if to_keychain(dir, &k) {
-                    let _ = std::fs::remove_file(&key_file);
-                    (k, "keychain")
-                } else {
-                    (k, "file")
-                }
-            }
-            (Ok(None), None) => {
-                let k: [u8; 32] = rand::random();
-                if to_keychain(dir, &k) {
-                    (k, "keychain")
-                } else {
-                    let _ = write_private(&key_file, &hex(&k));
-                    (k, "file")
-                }
-            }
-            (Err(()), Some(k)) => (k, "file"),
-            (Err(()), None) => {
-                let k: [u8; 32] = rand::random();
-                let _ = write_private(&key_file, &hex(&k));
-                (k, "file")
-            }
+        let file = dir.join(FILE);
+        clear_temporaries(dir);
+        let problem = match std::fs::read(&file) {
+            Ok(data) if data.starts_with(MAGIC_HISTORY_V1) => migrate(dir, &data).err(),
+            Ok(_) => vault::read(&file).err().map(|e| unreadable(&e.to_string())),
+            Err(_) => None,
         };
+        if let Some(p) = &problem {
+            tracing::warn!("{p}");
+        }
         Vault {
-            cipher: XChaCha20Poly1305::new(&key.into()),
             dir: dir.to_path_buf(),
-            keeper,
+            keeper: vault::keeper_of(&file).unwrap_or("file"),
+            problem,
         }
-    }
-
-    fn seal(&self, plain: &[u8]) -> Vec<u8> {
-        let nonce: [u8; 24] = rand::random();
-        let ct = self
-            .cipher
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: plain,
-                    aad: MAGIC,
-                },
-            )
-            .expect("encrypting in memory");
-        [MAGIC.as_slice(), &nonce, &ct].concat()
-    }
-
-    fn unseal(&self, data: &[u8]) -> Option<Vec<u8>> {
-        let rest = data.strip_prefix(MAGIC.as_slice())?;
-        if rest.len() < 24 {
-            return None;
-        }
-        let (nonce, ct) = rest.split_at(24);
-        self.cipher
-            .decrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: ct,
-                    aad: MAGIC,
-                },
-            )
-            .ok()
     }
 
     /// The history's JSON: decrypted, or from before encryption (which is
-    /// then encrypted and removed). A history this key can't open is put
-    /// aside, never overwritten.
+    /// then encrypted and removed). Nothing when it can't be opened.
     pub fn load(&self) -> Option<String> {
-        let file = self.dir.join(FILE);
-        if let Ok(data) = std::fs::read(&file) {
-            match self.unseal(&data) {
-                Some(plain) => return String::from_utf8(plain).ok(),
-                None => {
-                    let aside = self
-                        .dir
-                        .join(format!("{FILE}.unreadable-{}", crate::core::now()));
-                    tracing::warn!(
-                        "the history can't be opened with this key; kept as {}",
-                        aside.display()
-                    );
-                    let _ = std::fs::rename(&file, aside);
-                }
-            }
+        if self.problem.is_some() {
+            return None;
+        }
+        if let Ok(text) = vault::read_to_string(&self.dir.join(FILE)) {
+            return Some(text);
         }
         let old = self.dir.join(OLD_FILE);
         let text = std::fs::read_to_string(&old).ok()?;
@@ -161,49 +67,146 @@ impl Vault {
         Some(text)
     }
 
+    /// Replaces the history on disk, all at once: what was taken out of it
+    /// (disappearing messages) is in no file left behind.
     pub fn save(&self, json: &str) -> std::io::Result<()> {
-        let file = self.dir.join(FILE);
-        let tmp = self.dir.join(format!("{FILE}.tmp"));
-        write_private_bytes(&tmp, &self.seal(json.as_bytes()))?;
-        std::fs::rename(tmp, file)
+        if let Some(p) = &self.problem {
+            return Err(std::io::Error::other(p.clone()));
+        }
+        vault::write(&self.dir.join(FILE), json.as_bytes())
     }
 
     pub fn remove(&self) {
         let _ = std::fs::remove_file(self.dir.join(FILE));
         let _ = std::fs::remove_file(self.dir.join(OLD_FILE));
+        clear_temporaries(&self.dir);
     }
 }
 
-/// Like `write_private` (which gives it its owner-only permissions, on
-/// Windows too), for bytes.
-fn write_private_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    write_private(path, "")?;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)?;
-    f.write_all(data)?;
-    f.sync_all()
+fn unreadable(why: &str) -> String {
+    format!(
+        "Your message history can't be opened ({why}). It's left as it is, and \
+         nothing is kept until it can be: unlock your system's keychain and \
+         restart cloak, or turn history off to delete it."
+    )
+}
+
+/// Half-written copies a crash may have left (older messages among them).
+fn clear_temporaries(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(FILE) && name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Moves a history from before 0.8 into the vault, then removes its key.
+fn migrate(dir: &Path, data: &[u8]) -> Result<(), String> {
+    // (`CLOAK_KEYCHAIN=off`: never ask the keychain, as the vault does.)
+    let off = std::env::var("CLOAK_KEYCHAIN").is_ok_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "off" | "0" | "no" | "false"
+        )
+    });
+    let entry = if off {
+        Err(keyring::Error::NoEntry)
+    } else {
+        keyring::Entry::new(OLD_SERVICE, &format!("history {}", dir.display()))
+    };
+    let key_file = dir.join(OLD_KEY_FILE);
+    let filed = std::fs::read_to_string(&key_file)
+        .ok()
+        .map(Zeroizing::new)
+        .and_then(|t| vault::unhex(&t));
+    let from_keychain = match &entry {
+        Ok(e) => match e.get_password().map(Zeroizing::new) {
+            Ok(p) => Ok(vault::unhex(&p)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        },
+        Err(e) => Err(e.to_string()),
+    };
+    let key = match (from_keychain, filed) {
+        (Ok(Some(k)), _) | (_, Some(k)) => Zeroizing::new(k),
+        (Err(e), None) => return Err(unreadable(&e)),
+        (Ok(None), None) => return Err(unreadable("its key is gone")),
+    };
+    let plain =
+        Zeroizing::new(open_old(&key, data).ok_or_else(|| unreadable("its key doesn't open it"))?);
+    vault::write(&dir.join(FILE), &plain).map_err(|e| unreadable(&e.to_string()))?;
+    if let Ok(e) = entry {
+        let _ = e.delete_credential();
+    }
+    let _ = std::fs::remove_file(key_file);
+    Ok(())
+}
+
+fn open_old(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
+    let rest = data.strip_prefix(MAGIC_HISTORY_V1)?;
+    if rest.len() < 24 {
+        return None;
+    }
+    let (nonce, ct) = rest.split_at(24);
+    XChaCha20Poly1305::new(key.into())
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ct,
+                aad: MAGIC_HISTORY_V1,
+            },
+        )
+        .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn old_seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
+        let nonce = [3u8; 24];
+        let ct = XChaCha20Poly1305::new(key.into())
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: plain,
+                    aad: MAGIC_HISTORY_V1,
+                },
+            )
+            .unwrap();
+        [MAGIC_HISTORY_V1, &nonce, &ct].concat()
+    }
+
     #[test]
-    fn seals_and_refuses_tampering() {
-        let v = Vault {
-            cipher: XChaCha20Poly1305::new(&[7u8; 32].into()),
-            dir: std::env::temp_dir(),
-            keeper: "file",
-        };
-        let mut s = v.seal(b"hello");
-        assert_eq!(v.unseal(&s).as_deref(), Some(&b"hello"[..]));
-        assert!(!s.windows(5).any(|w| w == b"hello"));
-        let n = s.len() - 1;
-        s[n] ^= 1;
-        assert!(v.unseal(&s).is_none());
-        assert_eq!(unhex(&hex(&[9u8; 32])), Some([9u8; 32]));
+    fn an_old_history_moves_into_the_vault() {
+        let d = std::env::temp_dir().join(format!("cloak-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let k = [9u8; 32];
+        std::fs::write(d.join(OLD_KEY_FILE), vault::hex(&k)).unwrap();
+        std::fs::write(d.join(FILE), old_seal(&k, br#"{"convs":{}}"#)).unwrap();
+        std::fs::write(d.join(format!("{FILE}.0123.tmp")), "stale").unwrap();
+        let v = Vault::open(&d);
+        assert!(v.problem.is_none(), "{:?}", v.problem);
+        assert!(!d.join(OLD_KEY_FILE).exists());
+        assert!(!d.join(format!("{FILE}.0123.tmp")).exists());
+        let raw = std::fs::read(d.join(FILE)).unwrap();
+        assert!(raw.starts_with(vault::MAGIC));
+        assert_eq!(v.load().as_deref(), Some(r#"{"convs":{}}"#));
+        // Damaged: refused, and kept.
+        let mut bad = raw.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        std::fs::write(d.join(FILE), &bad).unwrap();
+        let v = Vault::open(&d);
+        assert!(v.problem.is_some());
+        assert!(v.load().is_none());
+        assert!(v.save("{}").is_err());
+        assert_eq!(std::fs::read(d.join(FILE)).unwrap(), bad);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

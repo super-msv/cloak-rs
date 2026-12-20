@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The system VPN and kill switch · cloak</title>
+<meta name="description" content="cloak up puts the whole machine behind the VPN: rules per host, program and user, ad and tracker blocking, a live monitor, and a kill switch from boot. If your internet is blocked, here is how to get back online.">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="canonical" href="https://cloak-rs.com/system-vpn.html">
+<meta property="og:site_name" content="cloak">
+<meta property="og:title" content="The system VPN and kill switch">
+<meta property="og:description" content="cloak up puts the whole machine behind the VPN: rules per host, program and user, ad and tracker blocking, a live monitor, and a kill switch from boot. If your internet is blocked, here is how to get back online.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://cloak-rs.com/system-vpn.html">
+<meta property="og:image" content="https://cloak-rs.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="cloak: every site through a different VPN server. Windows, macOS, Linux.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="The system VPN and kill switch">
+<meta name="twitter:description" content="cloak up puts the whole machine behind the VPN: rules per host, program and user, ad and tracker blocking, a live monitor, and a kill switch from boot. If your internet is blocked, here is how to get back online.">
+<meta name="twitter:image" content="https://cloak-rs.com/og.png">
+<meta name="theme-color" content="#05040c">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<script src="boot.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<div class="progress" aria-hidden="true"></div>
+<div class="fx" aria-hidden="true"></div>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="./" aria-label="cloak home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><path d="M16 2C8.8 2 4 8.4 4 16.2V30h5.2c.4-4.6 3-8.2 6.8-8.2s6.4 3.6 6.8 8.2H28V16.2C28 8.4 23.2 2 16 2Z" fill="url(#lg)"/><path d="M16 9.5c-3.6 0-6 3-6 6.6 0 1.3.3 2.4.9 3.4 1.4-1.2 3.1-1.9 5.1-1.9s3.7.7 5.1 1.9c.6-1 .9-2.1.9-3.4 0-3.6-2.4-6.6-6-6.6Z" fill="#000"/></svg>
+      cloak
+    </a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    <nav class="nav" id="nav" aria-label="Main">
+      <a href="network.html">Network</a>
+      <a href="messaging.html">Messaging</a>
+      <a href="agents.html">Agent tools</a>
+      <a href="code.html">cloak code</a>
+      <a href="system-vpn.html" aria-current="page">System VPN</a>
+      <a href="desktop.html">Desktop</a>
+      <a href="security.html">Security</a>
+      <a href="libraries.html">Libraries</a>
+      <a href="install.html">Install</a>
+      <a class="btn btn-quiet btn-sm" href="https://github.com/super-msv/cloak-rs">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<section class="page-hero">
+  <canvas class="scene" aria-hidden="true"></canvas>
+  <div class="wrap">
+    <span class="kicker">cloak up</span>
+    <h1 data-decode><span class="neon-c">The whole machine.</span> <span class="neon-r">Nothing around it.</span></h1>
+    <p class="lede">A system-wide VPN for every app and every user, each site on its own exit. Rules per host, program and user, ad and tracker blocking, a live view of every connection, and a kill switch that holds from the moment your computer starts.</p>
+    <p class="lede" style="margin-top:1rem"><a href="#stuck">Internet blocked? Get back online.</a></p>
+  </div>
+</section>
+
+<nav class="toc" aria-label="On this page"><div class="wrap"><b>On this page</b>
+  <a href="#start">Start</a><a href="#rules">Rules</a><a href="#apps">Apps</a><a href="#blocking">Blocking</a><a href="#monitor">Monitor</a><a href="#control">While it runs</a><a href="#kill-switch">Kill switch</a><a href="#stuck">Internet blocked?</a><a href="#leaks">Leak test</a><a href="#direct">Going direct</a><a href="#limits">Limits</a>
+</div></nav>
+
+<section class="band" id="start">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Start</span>
+      <h2 data-decode>Three commands. <em>Then every app.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> sudo cloak setup             <span class="c"># once: your VPN's WireGuard file, in /etc/cloak</span>
+<span class="p">$</span> sudo cloak up
+<span class="p">$</span> cloak monitor
+<span class="p">$</span> sudo cloak service install   <span class="c"># and at every boot</span></pre>
+      <p>On Windows, the same commands without <code>sudo</code>, in an Administrator terminal. Linux, macOS and Windows; on macOS and Windows it's newer and has seen less use.</p>
+      <ul>
+        <li><strong>Out of the box</strong>, with no config file: everything through the VPN, ads, trackers and malware blocked, the kill switch on, IPv6 and UDP other than DNS blocked, your local network (printers, the router) reachable.</li>
+        <li><strong>DNS can't leak</strong>: cloak answers the system's DNS itself, so every connection arrives with its name and is looked up inside the tunnel. The few names cloak itself needs before a tunnel exists go over DNS over HTTPS.</li>
+        <li><strong>Containers and VMs</strong> are covered on Linux: forwarded traffic goes through the same firewall, and stays blocked after a crash.</li>
+        <li><strong>The service runs its own copy</strong> of cloak (<code>/usr/local/libexec/cloak</code> on Linux, <code>/Library/PrivilegedHelperTools/cloak</code> on macOS), so a user can't swap the program root runs. Run <code>sudo cloak service install</code> again after every upgrade.</li>
+        <li><strong>Just the blocking and the monitor</strong>, without a VPN: <code>sudo cloak up --default direct</code>.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="rules">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">Rules</span>
+      <h2 data-decode>Your bank sees you. <em>Firefox exits in Zurich.</em></h2>
+      <p class="lede">Route by host, program, user, systemd unit, address or port. To any VPN profile, straight out, or nowhere. The catch-all is yours to choose too.</p>
+    </div>
+    <div class="rules">
+<pre class="snippet panel"><span class="c"># /etc/cloak/vpn.toml</span>
+<span class="b">default</span> = <span class="s">"vpn"</span>          <span class="c"># or "direct", or "block"</span>
+
+<span class="k">[profiles.swiss]</span>
+<span class="b">country</span> = [<span class="s">"ch"</span>]
+<span class="b">sticky</span>  = <span class="s">600</span>
+
+<span class="k">[[rule]]</span>
+<span class="b">programs</span> = [<span class="s">"firefox"</span>]
+<span class="b">route</span>    = <span class="s">"swiss"</span>
+
+<span class="k">[[rule]]</span>
+<span class="b">hosts</span> = [<span class="s">"mybank.example"</span>, <span class="s">"*.lan"</span>]
+<span class="b">route</span> = <span class="s">"direct"</span>
+
+<span class="k">[[rule]]</span>
+<span class="b">users</span> = [<span class="s">"kiosk"</span>]
+<span class="b">route</span> = <span class="s">"block"</span></pre>
+      <div class="explain panel">
+        <div class="q"><span class="p">$</span> cloak explain mybank.example</div>
+        <div class="a direct">mybank.example:443 → direct, from your own address (rule 2)</div>
+        <div class="q"><span class="p">$</span> cloak explain duckduckgo.com --program firefox</div>
+        <div class="a vpn">duckduckgo.com:443 → VPN profile `swiss` (rule 1)</div>
+        <div class="q"><span class="p">$</span> cloak explain ads.doubleclick.net</div>
+        <div class="a block">ads.doubleclick.net:443 → blocked (ads)</div>
+        <div class="q"><span class="p">$</span> cloak explain example.org</div>
+        <div class="a vpn">example.org:443 → VPN profile `vpn` (default)</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="apps">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">cloak app · new in 0.8</span>
+      <h2 data-decode>One app, <em>its own route.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> cloak app firefox --profile swiss         <span class="c"># always exits in Switzerland</span>
+<span class="p">$</span> cloak app flatpak:com.spotify.Client --block
+<span class="p">$</span> cloak app /opt/game/bin/game --direct     <span class="c"># around the VPN: you opt in</span>
+<span class="p">$</span> cloak app running                         <span class="c"># what runs now, and its route</span></pre>
+      <ul>
+        <li><strong>Ahead of every rule</strong>: a profile, the VPN, direct, or blocked.</li>
+        <li><strong>Named any way</strong>: a path, a name on your <code>PATH</code>, a Flatpak, a snap, a macOS bundle id, or a Windows executable.</li>
+        <li><strong>A blocked app stays blocked when renamed or copied</strong>: cloak records a hash of the program and matches its path, its id or its contents.</li>
+        <li><strong>A direct app must be the very program you chose</strong>: after an update it goes through the VPN again until you add it again.</li>
+        <li><strong>Flatpaks and snaps are recognised by their sandbox</strong>, not by what they claim.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="blocking" data-rain="rose">
+  <div class="wrap blocking">
+    <div>
+      <span class="kicker">Blocking</span>
+      <h2 data-decode>Ads, trackers, whole companies. <em>Blocked by name.</em></h2>
+      <p class="muted" style="margin-top:1.2rem;font-size:var(--t-md);line-height:1.5">Like Pi-hole or NextDNS, built in. Ads, trackers and malware are blocked out of the box. Add device makers' telemetry, every Google, Meta, Amazon, Microsoft and Apple service, gambling, adult or social sites, or any list you like.</p>
+      <p class="muted">Lists download through the VPN, so nobody learns what you block. With no VPN connected, they wait and cached copies are used; <code>download_direct = true</code> fetches them from your own address. A site broken? <code>cloak allow example.com --for 1h</code>, or <code>cloak pause blocking 10m</code>.</p>
+    </div>
+    <div>
+      <div class="lists panel" data-lists>
+        <div class="list on" data-n="236673"><div><b>ads</b><small>Ads, trackers, telemetry, malware · HaGeZi Pro</small></div><span class="switch"></span></div>
+        <div class="list on" data-n="279953"><div><b>threats</b><small>Malware, phishing, scams, cryptojacking</small></div><span class="switch"></span></div>
+        <div class="list" data-n="13200"><div><b>native</b><small>Built-in tracking from Apple, Samsung, Xiaomi, Windows, TVs…</small></div><span class="switch"></span></div>
+        <div class="list" data-n="1790"><div><b>gafam</b><small>Google, Apple, Facebook, Amazon, Microsoft: all of it</small></div><span class="switch"></span></div>
+        <div class="list" data-n="3100"><div><b>doh</b><small>Encrypted DNS servers, so apps can't sneak around it</small></div><span class="switch"></span></div>
+        <div class="list" data-n="190000"><div><b>gambling · porn · social</b><small>Whole categories, one word each</small></div><span class="switch"></span></div>
+      </div>
+      <div class="tally panel"><b data-tally>≈516,000</b> domains blocked · <span data-cmd>cloak block add …</span></div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="monitor">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">cloak monitor</span>
+      <h2 data-decode>See everything <em>leaving your machine.</em></h2>
+      <p class="lede">Every connection and every blocked lookup, live: which program made it, where it went, which server and country carried it, or which rule or list stopped it. Filter like grep.</p>
+    </div>
+    <div class="monitor" data-monitor>
+      <div class="top"><span class="dots"><i></i><i></i><i></i></span><span class="title">cloak@night: ~ &nbsp;·&nbsp; cloak monitor</span></div>
+      <div class="screen" role="figure" aria-label="A demo of cloak monitor">
+        <div class="hdr">
+          <div class="status">
+            <div class="t">cloak-vpn <span>monitor · an example</span></div>
+            <div> </div>
+            <div>cloak-vpn up for 3h12m; unmatched connections go to: vpn (4 rules)</div>
+            <div>profile vpn: 2114 servers in 61 countries</div>
+            <div>profile swiss: 148 servers in ch</div>
+            <div>blocking: 516626 domains (ads, threats)</div>
+            <div data-counters>connections: 8121 through the VPN, 214 direct, 37 blocked, 2930 lookups blocked</div>
+          </div>
+          <div class="art" data-art></div>
+        </div>
+        <div class="cols">TIME      WHAT     PROGRAM           DESTINATION                                   ROUTE</div>
+        <div class="rows" data-rows></div>
+        <div class="foot">filter: <span class="f" data-filter></span><span class="cur"></span></div>
+      </div>
+    </div>
+    <div class="mon-notes">
+      <div><b>Who made it</b>Each connection is traced to its program, user and systemd unit.</div>
+      <div><b>grep-style filters</b><code>cloak monitor github '!firefox'</code>: words match anywhere, <code>*</code> wildcards, <code>!</code> to exclude.</div>
+      <div><b>Who may watch</b>Root, and the members of a <code>control_group</code> you choose.</div>
+      <div><b>Scriptable</b><code>--json</code> streams one object per line.</div>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="control">
+  <div class="wrap">
+    <div class="head center">
+      <span class="kicker">While it runs</span>
+      <h2 data-decode>Change course <em>without a restart.</em></h2>
+    </div>
+    <div class="controls">
+      <div class="panel"><code><span class="p">$</span> cloak set --country ch</code><p>Exit in Switzerland from now on. Server choices (country, provider, entry, obfuscation, strategy, Tor) can change live, and stick until <code>cloak reset</code>. Credentials stay in <code>/etc/cloak</code>.</p></div>
+      <div class="panel"><code><span class="p">$</span> cloak pause vpn 10m</code><p>A site refuses VPNs? Go direct for ten minutes. <code>cloak resume</code> ends it early.</p></div>
+      <div class="panel"><code><span class="p">$</span> cloak allow example.com --for 1h</code><p>Unblock one site for an hour, or for good. <code>deny</code> keeps your own blocklist.</p></div>
+      <div class="panel"><code><span class="p">$</span> cloak block add gafam</code><p>Lists on and off, live. <code>cloak block off</code> when you need everything back.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="kill-switch">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">The kill switch</span>
+      <h2 data-decode>From boot. <em>Through crashes.</em></h2>
+      <p class="lede">While it's on, nothing on the computer reaches the internet except through the VPN. Your local network still works.</p>
+    </div>
+    <div class="prose">
+      <ul>
+        <li><strong>From the moment the computer starts.</strong> <code>cloak service install</code> also installs a small boot block that turns the kill switch on before the network comes up (a systemd unit, <code>cloak-vpn-killswitch.service</code>, ordered before <code>network-pre.target</code> on Linux; a launchd job, <code>cloak-vpn-killswitch.plist</code>, on macOS, from the next boot). With <code>kill_switch = false</code> it does nothing.</li>
+        <li><strong>Through crashes and restarts.</strong> If cloak crashes, fails to start, or the computer shuts down with it on, the kill switch stays until cloak is running again or you run <code>cloak down</code>. On Windows it even survives a reboot.</li>
+        <li><strong>Only cloak's own traffic passes</strong> while it holds: the tunnels and its provider's servers (by socket mark on Linux, by program on Windows, by exact address on macOS).</li>
+        <li><strong>How</strong>: nftables (output and forward chains) on Linux, pf on macOS, the Windows Filtering Platform on Windows. Routes your network pushes to steer traffic around the VPN (TunnelVision) are ignored on Linux, and warned about elsewhere.</li>
+        <li><strong>It never leaves you guessing.</strong> When it's blocking the internet, <a href="#stuck">every cloak command says so first</a>, with the way out. <code>cloak status</code> says when it's held.</li>
+        <li><strong>The desktop app shows a banner</strong> over every screen, "Your internet is blocked by the cloak kill switch", with <em>Start the VPN</em> and <em>Turn the kill switch off</em>, plus a tray warning and a notification.</li>
+        <li><strong>Uninstalling lifts it.</strong> <code>cloak service uninstall</code> and <code>cloak down</code> lift it, and removing the desktop app with its Linux package or the Windows uninstaller does too. (Dragging the Mac app to the Trash runs nothing: run <code>sudo cloak down</code> first.)</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="stuck">
+  <div class="wrap">
+    <div class="stuck">
+      <span class="kicker">Internet blocked?</span>
+      <h2 class="stuck-title">Your internet is blocked by the kill switch. Here's the way out.</h2>
+      <p>If websites, mail and updates stopped working and cloak's system VPN isn't up, its kill switch is doing its job: holding until the VPN works. Every <code>cloak</code> command tells you so first, before anything else:</p>
+<pre class="snippet" aria-label="What every cloak command prints while the kill switch blocks the internet"><span class="c">$ cloak status</span>
+! The cloak kill switch is on, and the VPN isn't running: nothing can reach
+! the internet. If your network seems broken, this is why. To fix it:
+!   Start the VPN:                 sudo cloak up
+!   Or turn the kill switch off:   sudo cloak down   (traffic then goes out directly)
+!   Everything about it, offline:  cloak help kill-switch   (or /etc/cloak/KILL-SWITCH-HELP.txt)
+!   If the cloak command itself doesn't work: sudo nft delete table inet cloak_vpn</pre>
+      <div class="steps">
+        <div class="step"><b>1. Start the VPN</b><pre class="snippet"><span class="p">$</span> sudo cloak up</pre><p>Once it's up, everything works again, through the VPN.</p></div>
+        <div class="step"><b>2. Or lift the kill switch</b><pre class="snippet"><span class="p">$</span> sudo cloak down</pre><p>This stops the VPN and lifts the kill switch: your traffic then goes out directly, outside the VPN, until you start it again.</p></div>
+        <div class="step"><b>3. Keeps failing?</b><pre class="snippet"><span class="p">$</span> cloak status
+<span class="p">$</span> sudo cloak check
+<span class="p">$</span> sudo cloak setup</pre><p>Why it fails, your settings, and your provider's details again. Stop it coming back at boot with <code>sudo cloak service uninstall</code>, or set <code>kill_switch = false</code> in <code>/etc/cloak/vpn.toml</code>.</p></div>
+      </div>
+      <p>No internet to look things up? You don't need any: <code>cloak help kill-switch</code> (or <code>cloak help offline</code>) prints every step, and the same text is in a file next to the settings, <code>/etc/cloak/KILL-SWITCH-HELP.txt</code> (<code>%ProgramData%\cloak\KILL-SWITCH-HELP.txt</code> on Windows). On Windows, run the commands without <code>sudo</code> in an Administrator terminal.</p>
+      <h3 class="last" style="font-size:1.15rem">Last resort: if the cloak command itself is missing or broken</h3>
+      <div class="os">
+        <div><h4>Linux</h4><pre class="snippet"><span class="p">$</span> sudo nft delete table inet cloak_vpn
+<span class="p">$</span> sudo umount /etc/resolv.conf   <span class="c"># "not mounted" is fine</span>
+<span class="p">$</span> sudo systemctl disable --now \
+    cloak-vpn.service cloak-vpn-killswitch.service</pre></div>
+        <div><h4>macOS</h4><pre class="snippet"><span class="p">$</span> sudo pfctl -a com.apple/cloak-vpn -F all
+<span class="p">$</span> sudo networksetup -setdnsservers Wi-Fi empty
+<span class="p">$</span> sudo launchctl bootout system \
+    /Library/LaunchDaemons/cloak-vpn-killswitch.plist
+<span class="p">$</span> sudo launchctl bootout system \
+    /Library/LaunchDaemons/cloak-vpn.plist</pre><p class="small muted">Repeat the DNS line for each service <code>networksetup -listallnetworkservices</code> lists.</p></div>
+        <div><h4>Windows (Administrator)</h4><pre class="snippet">&gt; powershell -ExecutionPolicy Bypass -File ^
+    "%ProgramData%\cloak\cloak-vpn-unblock.ps1"
+&gt; sc.exe config cloak-vpn start= disabled</pre><p class="small muted">The script removes cloak's firewall filters, which otherwise stay across restarts and even after cloak is uninstalled. The second line stops the service starting at boot.</p></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="leaks">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">cloak doctor --leaks · new in 0.8</span>
+      <h2 data-decode>A leak test <em>that asks no one.</em></h2>
+      <p class="lede">No outside "what's my IP" site: every check says whether it used the network, and <code>--offline</code> sends nothing at all. Each is PASS, WARN, FAIL or SKIP, with the fix for each failure.</p>
+    </div>
+<pre class="snippet panel"><span class="p">$</span> cloak doctor --leaks --offline     <span class="c"># an excerpt</span>
+cloak doctor --leaks: 9 checks, 0 failed
+
+PASS  DNS sockets: no program is talking to a DNS server directly right now
+PASS  IPv6: this computer has no public IPv6 address, so none can leak
+PASS  Kill switch (tested in a throwaway namespace with your settings)
+SKIP  cloak curl, run, tunnel and socks: not tested: --offline
+
+Network: nothing was sent; everything was looked at on this computer.</pre>
+    <div class="mon-notes">
+      <div><b>The kill switch itself</b>On Linux, loads the very rules cloak writes into a throwaway network namespace, sends test packets, and counts what leaves, with the tunnel up and after it's deleted. Nothing touches the real system.</div>
+      <div><b>Exits</b>Asked through the VPN only, of cloak's own echo endpoint (<code>--echo URL</code> for another), and compared with this computer's addresses.</div>
+      <div><b>DNS sockets</b>Every open connection to port 53 or 853, and the program that has it.</div>
+      <div><b>Scriptable</b><code>--json</code>, and exit status 1 if any check failed.</div>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="direct">
+  <div class="wrap tenet">
+    <div>
+      <span class="kicker">Going direct</span>
+      <h2 data-decode>Outside the VPN, <em>only by name.</em></h2>
+      <p class="muted" style="margin-top:1.2rem;font-size:var(--t-md);line-height:1.5">Nothing goes around the system VPN unless you set it. Each of these is off until you turn it on.</p>
+      <p class="muted">One exception: before any tunnel exists (the very first start, or a start while the kill switch holds), cloak asks your provider for its servers directly, through its own narrow path. Once a tunnel is up, it asks through the VPN. <a href="security.html#rule">More</a>.</p>
+    </div>
+    <div class="panel" style="padding:1.6rem">
+      <ul class="optins" aria-label="Settings that let traffic out directly">
+        <li><code>kill_switch = false</code><span>no kill switch</span></li>
+        <li><code>default = "direct"</code><span>connections no rule matches go out directly (<code>--default direct</code>)</span></li>
+        <li><code>route = "direct"</code><span>a rule's hosts, programs or users go direct</span></li>
+        <li><code>udp = "direct"</code><span>games and calls, from your address; STUN stays blocked</span></li>
+        <li><code>direct_stun = true</code><span>lets WebRTC's STUN out too, which shows sites your address</span></li>
+        <li><code>block_ipv6 = false</code><span>IPv6 is routed into cloak, where it fails rather than leaks</span></li>
+        <li><code>download_direct = true</code><span>in <code>[block]</code>: blocklists download from your own address</span></li>
+        <li><code>cloak app NAME --direct</code><span>one app, while it's the very program you chose</span></li>
+        <li><code>cloak pause vpn 10m</code><span>everything direct, for a while</span></li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="limits">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Limits</span>
+      <h2 data-decode>What it <em>doesn't do.</em></h2>
+    </div>
+    <div class="prose">
+      <ul>
+        <li><strong>TCP and DNS only.</strong> Other UDP (QUIC, WebRTC, games, calls) and ICMP aren't carried: they fail rather than leak, unless you route them direct. QUIC falls back to TCP on its own.</li>
+        <li><strong>Your local network</strong> is reachable on purpose.</li>
+        <li><strong>Whoever may control it</strong> (root, <code>control_group</code> members) can pause it, change routes and watch every connection.</li>
+        <li><strong>Containers and VMs</strong> are routed in, but rules can't tell their programs apart. Their DNS to LAN resolvers is refused: use cloak's, at 10.89.0.1.</li>
+        <li><strong>No Tor</strong> for the system VPN: use <a href="network.html#tor"><code>cloak run --tor</code></a> for one program.</li>
+        <li><strong>Hostnames in WireGuard configs</strong> can't be resolved while the kill switch holds: use IP addresses in <code>Endpoint</code>.</li>
+      </ul>
+      <p>Every setting is in the <a href="https://github.com/super-msv/cloak-rs/blob/main/docs/system-vpn.md">system VPN guide</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise">
+  <div class="wrap pager">
+    <a href="code.html"><small>Back</small><b>cloak code</b></a>
+    <a class="next" href="desktop.html"><small>Next</small><b>The desktop app</b></a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div><b>Use it</b><a href="network.html">Browse privately</a><a href="agents.html#web">Fetch and search</a><a href="messaging.html">Messages and files</a><a href="code.html">cloak code</a><a href="agents.html">Agent tools</a><a href="system-vpn.html">System VPN and kill switch</a><a href="system-vpn.html#stuck">Internet blocked?</a><a href="desktop.html">The desktop app</a></div>
+      <div><b>Build with it</b><a href="libraries.html">Rust and Python</a><a href="install.html">Install</a><a href="https://github.com/super-msv/cloak-rs/blob/main/CHANGELOG.md">Changelog</a></div>
+      <div><b>Trust it</b><a href="security.html">Security and threat model</a><a href="canary.txt">Warrant canary</a><a href="pubkey.txt">Signing key</a><a href="install.html#verify">Check a download</a><a href="https://github.com/super-msv/cloak-rs">Source code</a></div>
+      <div><b>Read more</b><a href="https://github.com/super-msv/cloak-rs/blob/main/docs/README.md">Documentation</a><a href="https://crates.io/crates/cloak-cli">crates.io</a><a href="https://pypi.org/project/cloak-requests/">PyPI</a><a href="llms.txt">llms.txt</a><a href="llms-full.txt">llms-full.txt</a></div>
+    </div>
+    <span>cloak · open source under the MIT license · no analytics, no cookies, nothing loaded from anyone else</span>
+  </div>
+</footer>
+
+<script src="main.js" defer></script>
+<script src="scenes/systemvpn.js" defer></script>
+</body>
+</html>

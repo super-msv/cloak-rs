@@ -8,10 +8,10 @@ use std::time::Duration;
 use clap::Parser;
 use cloak_send::contacts::{self, Contact, Contacts, Identity};
 use cloak_send::mailbox::{self, Choice, Content};
+use cloak_send::net::Plan;
 use cloak_send::session::{Kind, SessionRx, SessionTx};
 use cloak_send::transfer::{self, Source, Target};
 use cloak_send::{Code, Incoming, Link, RelayUrl, Route, What};
-use pyo3::exceptions::PyUserWarning;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use tokio::runtime::Runtime;
@@ -35,7 +35,7 @@ fn runtime() -> PyResult<Arc<Runtime>> {
 }
 
 /// Runs `fut` without the GIL, staying responsive to Ctrl-C.
-fn wait<T: Send + 'static>(
+pub(crate) fn wait<T: Send + 'static>(
     py: Python<'_>,
     fut: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> PyResult<T> {
@@ -61,34 +61,39 @@ fn wait<T: Send + 'static>(
 }
 
 /// The relay and the way to it: through the VPN configured in `args`,
-/// or directly (with a warning when there's no VPN set up).
+/// over Tor when there's none, or directly when `direct` (or
+/// `CLOAK_SEND_DIRECT`) asks for it.
 fn link(py: Python<'_>, args: Vec<String>, relay: Option<String>, direct: bool) -> PyResult<Link> {
     let relay = relay
         .or_else(|| std::env::var("CLOAK_RELAY").ok().filter(|r| !r.is_empty()))
         .unwrap_or_else(|| cloak_send::net::DEFAULT_RELAY.to_string());
     let relay = RelayUrl::parse(&relay).map_err(ConfigError::new_err)?;
-    if direct {
-        return Ok(Link::new(relay, Route::Direct));
-    }
+    let direct = direct || env_flag("CLOAK_SEND_DIRECT");
     let options =
         Options::try_parse_from(&args).map_err(|e| ConfigError::new_err(clean_clap(&e)))?;
-    let builder = match options.vpn.builder() {
-        Ok(b) => b,
-        Err(e) if e.starts_with("no VPN configured") => {
-            PyErr::warn(
-                py,
-                &py.get_type::<PyUserWarning>(),
-                c"no VPN set up, so the relay sees your address (the content is end to end encrypted either way); pass direct=True to silence this",
-                2,
-            )?;
-            return Ok(Link::new(relay, Route::Direct));
+    let locked = cloak_reqwest::envfile::locked();
+    let plan = cloak_send::net::plan(direct, options.vpn.builder(), locked)
+        .map_err(ConfigError::new_err)?;
+    let route = match plan {
+        Plan::Direct => Route::Direct,
+        Plan::Configured(builder) => {
+            let connector = wait(py, async move {
+                builder.build_connector().await.map_err(|e| e.to_string())
+            })?;
+            Route::Vpn(Arc::new(connector))
         }
-        Err(e) => return Err(ConfigError::new_err(e)),
+        Plan::Tor => wait(py, Route::tor())?,
     };
-    let connector = wait(py, async move {
-        builder.build_connector().await.map_err(|e| e.to_string())
-    })?;
-    Ok(Link::new(relay, Route::Vpn(Arc::new(connector))))
+    Ok(Link::new(relay, route))
+}
+
+/// Whether an environment variable is set to something other than
+/// nothing, 0, false, no or off.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        let v = v.trim().to_ascii_lowercase();
+        !matches!(v.as_str(), "" | "0" | "false" | "no" | "off")
+    })
 }
 
 fn store() -> Result<std::path::PathBuf, String> {
@@ -96,6 +101,8 @@ fn store() -> Result<std::path::PathBuf, String> {
         .ok_or_else(|| "no folder for settings: set CLOAK_CONFIG_DIR".to_string())
 }
 
+/// Your identity, made on first use. It may wait on the system keychain
+/// (which can ask the user to unlock it): call it with the GIL released.
 fn me() -> Result<Identity, String> {
     let dir = store()?;
     Identity::load_or_create(&dir).map_err(|e| format!("{}: {e}", dir.display()))
@@ -120,9 +127,10 @@ fn tell(on_code: &Option<Py<PyAny>>, code: &Code) -> Result<(), String> {
 /// Sends a file or folder (`path`) or bytes (`data`, named `name`), with a
 /// code (given to `on_code`) or to a contact (`to`). To a contact who isn't
 /// online, it's left in their mailbox, unless `stay` (then it waits for
-/// them). Returns whether it was delivered live.
+/// them). Metadata is removed first (see [`cloak_send::strip`]) unless
+/// `keep_metadata`. Returns whether it was delivered live.
 #[pyfunction]
-#[pyo3(signature = (args, relay, direct, path=None, data=None, name=None, to=None, on_code=None, stay=false))]
+#[pyo3(signature = (args, relay, direct, path=None, data=None, name=None, to=None, on_code=None, stay=false, keep_metadata=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn e2e_send(
     py: Python<'_>,
@@ -135,6 +143,7 @@ pub fn e2e_send(
     to: Option<String>,
     on_code: Option<Py<PyAny>>,
     stay: bool,
+    keep_metadata: bool,
 ) -> PyResult<bool> {
     let source = match (path, data) {
         (Some(p), None) => Source::from_arg(&p).map_err(|e| ConfigError::new_err(e.to_string()))?,
@@ -143,6 +152,13 @@ pub fn e2e_send(
             data: d.into(),
         },
         _ => return Err(ConfigError::new_err("give a path or data")),
+    };
+    let source = if keep_metadata {
+        source
+    } else {
+        py.detach(|| source.stripped())
+            .map_err(ConfigError::new_err)?
+            .0
     };
     let them = to
         .map(|n| contact(&n))
@@ -191,23 +207,51 @@ pub fn e2e_message(
         return Err(ConfigError::new_err("an empty message"));
     }
     let them = contact(&name).map_err(ConfigError::new_err)?;
-    let me = me().map_err(ConfigError::new_err)?;
+    let me = py.detach(me).map_err(ConfigError::new_err)?;
     let link = link(py, args, relay, direct)?;
     wait(py, async move {
         mailbox::leave(&link, &me, &them, Content::Message(&text), &mut |_, _| {}).await
     })
 }
 
-/// Seals `data` for contacts (names, `me`, or `age1…` keys) or with a
-/// passphrase: a standard age file.
+/// Removes metadata from `data` (named `name`, which says what an office
+/// file is): the stripped bytes, and a line saying what was removed (or
+/// why it wasn't), if there's anything to say.
 #[pyfunction]
-#[pyo3(signature = (data, to=Vec::new(), passphrase=None))]
+#[pyo3(signature = (data, name=None))]
+pub fn e2e_strip<'py>(
+    py: Python<'py>,
+    data: Vec<u8>,
+    name: Option<String>,
+) -> PyResult<(Bound<'py, PyBytes>, Option<String>)> {
+    let name = name.unwrap_or_else(|| "data".into());
+    let s = py
+        .detach(|| cloak_send::strip::strip(&name, &data))
+        .map_err(ConfigError::new_err)?;
+    Ok((PyBytes::new(py, &s.data), s.report.line()))
+}
+
+/// Seals `data` for contacts (names, `me`, or `age1…` keys) or with a
+/// passphrase: a standard age file. Metadata is removed first unless
+/// `keep_metadata` (`name` says what an office file is).
+#[pyfunction]
+#[pyo3(signature = (data, to=Vec::new(), passphrase=None, name=None, keep_metadata=false))]
 pub fn e2e_seal<'py>(
     py: Python<'py>,
     data: Vec<u8>,
     to: Vec<String>,
     passphrase: Option<String>,
+    name: Option<String>,
+    keep_metadata: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
+    let data = if keep_metadata {
+        data
+    } else {
+        let name = name.unwrap_or_else(|| "data".into());
+        py.detach(|| cloak_send::strip::strip(&name, &data))
+            .map_err(ConfigError::new_err)?
+            .data
+    };
     let recipients = to
         .iter()
         .map(|t| {
@@ -250,7 +294,7 @@ pub fn e2e_unseal<'py>(
     data: Vec<u8>,
     passphrase: Option<String>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let me = me().map_err(ConfigError::new_err)?;
+    let me = py.detach(me).map_err(ConfigError::new_err)?;
     let opened = py
         .detach(|| {
             let mut out = Vec::new();
@@ -274,6 +318,7 @@ struct Item {
     data: Option<Vec<u8>>,
     path: Option<String>,
     forward_secret: bool,
+    sender_verified: bool,
 }
 
 fn what_name(w: &What) -> &'static str {
@@ -289,6 +334,7 @@ fn what_name(w: &What) -> &'static str {
         What::Group => "group",
         What::Reaction => "reaction",
         What::Timer => "timer",
+        What::Rotate => "rotate",
     }
 }
 
@@ -308,7 +354,7 @@ pub fn e2e_inbox(
     as_bytes: bool,
     limit: u64,
 ) -> PyResult<Vec<Py<PyAny>>> {
-    let me = me().map_err(ConfigError::new_err)?;
+    let me = py.detach(me).map_err(ConfigError::new_err)?;
     let who: Vec<Contact> = match from_ {
         Some(n) => vec![contact(&n).map_err(ConfigError::new_err)?],
         None => {
@@ -342,6 +388,7 @@ pub fn e2e_inbox(
                     name: c.header.offer.safe_name().unwrap_or_default(),
                     at: c.header.at,
                     forward_secret: c.forward_secret,
+                    sender_verified: c.sender_verified,
                     data: c.data,
                     path: match c.saved {
                         Some(Target::File(p) | Target::Folder(p)) => Some(p.display().to_string()),
@@ -361,6 +408,7 @@ pub fn e2e_inbox(
             d.set_item("name", i.name)?;
             d.set_item("at", i.at)?;
             d.set_item("forward_secret", i.forward_secret)?;
+            d.set_item("sender_verified", i.sender_verified)?;
             match (i.what, i.data, i.path) {
                 ("message", Some(data), _) => d.set_item("text", String::from_utf8_lossy(&data))?,
                 (_, Some(data), _) => d.set_item("data", PyBytes::new(py, &data))?,
@@ -505,7 +553,7 @@ pub fn e2e_pair(
         .map(|c| Code::parse(&c))
         .transpose()
         .map_err(ConfigError::new_err)?;
-    let me = me().map_err(ConfigError::new_err)?;
+    let me = py.detach(me).map_err(ConfigError::new_err)?;
     let link = link(py, args, relay, direct)?;
     wait(py, async move {
         let (session, key) = match code {
@@ -543,8 +591,8 @@ pub fn e2e_pair(
 
 /// Your contacts: `(name, safety number)`.
 #[pyfunction]
-pub fn e2e_contacts() -> PyResult<Vec<(String, String)>> {
-    let me = me().map_err(ConfigError::new_err)?;
+pub fn e2e_contacts(py: Python<'_>) -> PyResult<Vec<(String, String)>> {
+    let me = py.detach(me).map_err(ConfigError::new_err)?;
     let list = Contacts::load(&store().map_err(ConfigError::new_err)?)
         .map_err(|e| ConfigError::new_err(e.to_string()))?;
     Ok(list

@@ -1,7 +1,9 @@
-//! The packet side of cloak's tunnels: a userspace TCP/IP stack on a TUN
-//! device (Linux, macOS or Windows) that turns the packets programs send into connections, and hands
-//! each one to a [`Handler`] to forward through a VPN or directly. Shared by
-//! `cloak-tunnel` (one program) and `cloak-vpn` (the whole system).
+#![doc = include_str!("../README.md")]
+//!
+//! `Upstream::Vpn` takes a [`cloak_reqwest::Stream`], a connection through a
+//! VPN tunnel.
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
 pub mod fake_dns;
 pub mod stack;

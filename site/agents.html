@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent tools · cloak</title>
+<meta name="description" content="Private web fetch and search for you and your AI agents, and an MCP server with an egress policy, an encrypted audit log, a credential broker and encrypted memory. All through your VPN, or Tor.">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="canonical" href="https://cloak-rs.com/agents.html">
+<meta property="og:site_name" content="cloak">
+<meta property="og:title" content="Agent tools">
+<meta property="og:description" content="Private web fetch and search for you and your AI agents, and an MCP server with an egress policy, an encrypted audit log, a credential broker and encrypted memory. All through your VPN, or Tor.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://cloak-rs.com/agents.html">
+<meta property="og:image" content="https://cloak-rs.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="cloak: every site through a different VPN server. Windows, macOS, Linux.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Agent tools">
+<meta name="twitter:description" content="Private web fetch and search for you and your AI agents, and an MCP server with an egress policy, an encrypted audit log, a credential broker and encrypted memory. All through your VPN, or Tor.">
+<meta name="twitter:image" content="https://cloak-rs.com/og.png">
+<meta name="theme-color" content="#05040c">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<script src="boot.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<div class="progress" aria-hidden="true"></div>
+<div class="fx" aria-hidden="true"></div>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="./" aria-label="cloak home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><path d="M16 2C8.8 2 4 8.4 4 16.2V30h5.2c.4-4.6 3-8.2 6.8-8.2s6.4 3.6 6.8 8.2H28V16.2C28 8.4 23.2 2 16 2Z" fill="url(#lg)"/><path d="M16 9.5c-3.6 0-6 3-6 6.6 0 1.3.3 2.4.9 3.4 1.4-1.2 3.1-1.9 5.1-1.9s3.7.7 5.1 1.9c.6-1 .9-2.1.9-3.4 0-3.6-2.4-6.6-6-6.6Z" fill="#000"/></svg>
+      cloak
+    </a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    <nav class="nav" id="nav" aria-label="Main">
+      <a href="network.html">Network</a>
+      <a href="messaging.html">Messaging</a>
+      <a href="agents.html" aria-current="page">Agent tools</a>
+      <a href="code.html">cloak code</a>
+      <a href="system-vpn.html">System VPN</a>
+      <a href="desktop.html">Desktop</a>
+      <a href="security.html">Security</a>
+      <a href="libraries.html">Libraries</a>
+      <a href="install.html">Install</a>
+      <a class="btn btn-quiet btn-sm" href="https://github.com/super-msv/cloak-rs">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<section class="page-hero">
+  <canvas class="scene" aria-hidden="true"></canvas>
+  <div class="wrap">
+    <span class="kicker">Agent tools · new in 0.8</span>
+    <h1 data-decode><span class="neon-c">Your agent&#x27;s web.</span> <span class="neon-m">Kept private.</span></h1>
+    <p class="lede">Private web fetch and search for you and your AI agents, and the guard rails around them: which hosts an agent may reach, an encrypted record of what it did, and credentials it uses without seeing.</p>
+    <p class="status"><b>NEW IN 0.8</b> <span><code>cloak fetch</code>, <code>cloak search</code>, <code>cloak mcp</code>, <code>cloak agent</code></span></p>
+  </div>
+</section>
+
+<nav class="toc" aria-label="On this page"><div class="wrap"><b>On this page</b>
+  <a href="#web">Fetch and search</a><a href="#mcp">The MCP server</a><a href="#profiles">Profiles</a><a href="#audit">The audit log</a><a href="#taint">Taint</a><a href="#secrets">Credentials</a><a href="#memory">Memory</a><a href="#build">In your code</a><a href="#limits">Limits</a>
+</div></nav>
+
+<section class="band" id="web">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">cloak fetch · cloak search</span>
+      <h2 data-decode>The web as clean text. <em>Every site its own exit.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> cloak fetch https://example.com/article         <span class="c"># Markdown on stdout</span>
+<span class="p">$</span> cloak fetch --json --max-length 10000 URL
+<span class="p">$</span> cloak search rust async runtimes                <span class="c"># several engines, merged</span>
+<span class="p">$</span> cloak search --time week --site docs.rs tokio</pre>
+      <ul>
+        <li><strong>Through your VPN, or Tor when you have none.</strong> Each site, and each engine in a search, gets an exit of its own. Directly only with <code>--direct</code> (or <code>CLOAK_WEB_DIRECT=1</code>); if neither the VPN nor Tor works, nothing is sent and the error says how to opt in.</li>
+        <li><strong>Clean results</strong>: Markdown, text or cleaned HTML in 30,000-character windows, or the raw body. Title, byline, dates, the exit it left from and a hash of the body come with it. PDFs come back as text.</li>
+        <li><strong>Several engines, no API keys</strong>, merged and deduplicated. Search returns without waiting for slow engines. An engine that shows a CAPTCHA is left alone for a while; cloak never switches exits to get past one.</li>
+        <li><strong>Pages that need JavaScript</strong> are rendered in a Firefox or Chrome you already have, headless, with a fresh profile and all of its traffic on the same route. It shows a neutral time zone and language (<code>--timezone</code>, <code>--locale</code>), not yours.</li>
+        <li><strong>Your own network is off limits</strong>: loopback, private and link-local addresses (cloud metadata included), in any spelling, and again after every redirect. <code>--allow-local</code> lets them in.</li>
+      </ul>
+      <p>Also as a standalone <code>cloak-web</code> program and in Python: <code>cloak.fetch()</code>, <code>cloak.search()</code>, <code>cloak.Web(country="ch")</code>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="mcp">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">cloak mcp</span>
+      <h2 data-decode>One MCP server. <em>Any agent.</em></h2>
+      <p class="lede">For any client that speaks MCP, over stdio or over HTTP on 127.0.0.1 with a bearer token. The safe tools are on by default; sending, opening sealed files and listing credentials you turn on by name.</p>
+    </div>
+<pre class="snippet panel"><span class="p">$</span> cloak mcp --agent coder                    <span class="c"># web, seal, memory</span>
+<span class="p">$</span> cloak mcp --tools web,memory,seal,send     <span class="c"># sending is off by default</span>
+<span class="p">$</span> cloak mcp --http 8765                      <span class="c"># 127.0.0.1 only, with a token</span>
+
+<span class="c"># in an MCP client's settings</span>
+{"mcpServers": {"cloak": {"command": "cloak", "args": ["mcp", "--agent", "coder"]}}}</pre>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th scope="col">Group</th><th scope="col">Tools</th><th scope="col">Default</th></tr></thead>
+      <tbody>
+        <tr><td><code>web</code></td><td><code>web_fetch</code>, <code>web_search</code></td><td>on</td></tr>
+        <tr><td><code>seal</code></td><td><code>seal</code>: encrypt for you, a contact or an age key</td><td>on</td></tr>
+        <tr><td><code>memory</code></td><td>the agent's encrypted memory: put, get, note, search, list, delete</td><td>on</td></tr>
+        <tr><td><code>send</code></td><td><code>send_message</code>, <code>send_file</code>, end to end encrypted</td><td>off</td></tr>
+        <tr><td><code>open</code></td><td><code>open_sealed</code>, asking you every time</td><td>off</td></tr>
+        <tr><td><code>secrets</code></td><td><code>secrets_list</code>: names and hosts, never values</td><td>off</td></tr>
+        <tr><td>always</td><td><code>egress_status</code>, <code>egress_check</code>, <code>audit_log</code>, <code>exfil_check</code></td><td>on</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+
+<section class="band" id="profiles">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">cloak agent profile</span>
+      <h2 data-decode>What an agent may reach, <em>and how much.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> cloak agent profile set coder --allow docs.rs --allow crates.io
+<span class="p">$</span> cloak agent profile set coder --deny pastebin.com
+<span class="p">$</span> cloak agent profile set coder --route vpn:ch --route tor
+<span class="p">$</span> cloak agent profile set coder --max-requests 200 --max-bytes 50M
+<span class="p">$</span> cloak agent check https://example.com/page --agent coder</pre>
+      <ul>
+        <li><strong>Hosts</strong>: deny wins over allow; once any host is allowed, only allowed hosts are. Every redirect is checked too.</li>
+        <li><strong>Routes</strong>: the VPN, a VPN country, or Tor. <code>direct</code> is never used unless you add it.</li>
+        <li><strong>Your network</strong> (this machine, your LAN, <code>.local</code>, <code>.internal</code>) is refused unless you allow it (<code>--private-addresses on</code>).</li>
+        <li><strong>Budgets</strong> per session: 500 requests and 200 MB unless you change them. A refusal says which setting would allow it.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="audit">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">cloak agent log</span>
+      <h2 data-decode>A record of what it did, <em>encrypted.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> cloak agent log --agent coder --since 2h
+<span class="p">$</span> cloak agent log --json -n 500
+<span class="p">$</span> cloak agent retention 30d --max 20000</pre>
+      <p>Every request, message, opened file and refusal: the time, agent, tool, host, path, bytes, route, the exit it left from, and the decision. Records are chained, so a removed or changed one shows up when the log is read. Query strings are never logged, and with <code>--hosts-only on</code> paths aren't either. Kept 90 days (50,000 records) by default.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="taint">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Taint</span>
+      <h2 data-decode>After reading the web, <em>it asks first.</em></h2>
+    </div>
+    <div class="prose">
+      <p>Once a session has read something from outside (a page, a search, a memory that came from the web, an opened file), anything that could carry data out asks you first: a URL carrying what looks like data to a host nobody gave it, sending a message or a file, opening a sealed file.</p>
+      <p>Refused outright, tainted or not: passwords in URLs, known secret formats (cloud keys, tokens, private keys) and the values of your stored credentials.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="secrets">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">cloak agent secret</span>
+      <h2 data-decode>Credentials it uses, <em>never sees.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> cloak agent secret add github --host api.github.com --agent coder
+<span class="c"># the value from a prompt or stdin, never the command line</span></pre>
+      <p>The agent names the credential (<code>"auth": "github"</code>). It's added only to HTTPS requests to the hosts it's bound to, with GET unless you name other methods, and left off a redirect to anywhere else. The value is taken out of anything a tool returns.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="memory">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Memory, sealing, sending</span>
+      <h2 data-decode>Notes that keep, <em>files only you open.</em></h2>
+    </div>
+    <div class="prose">
+      <ul>
+        <li><strong>Memory</strong>: keys, values and tagged notes per agent, encrypted, with expiry and full-text search. Each entry records where it came from; reading one that came from the web taints the session.</li>
+        <li><strong>Sealing</strong> encrypts text or a file for you, your contacts or age keys. It can't leak anything, so it's on.</li>
+        <li><strong>Sending</strong> goes to your own devices, or to contacts you list (<code>--send-to me,sam</code>), through cloak's end-to-end encrypted messaging. Off until you turn it on, and after reading the web it asks.</li>
+      </ul>
+      <p>Profiles, credentials, memory and the log are kept in the <code>agents</code> folder of cloak's settings, encrypted with the vault under a key of their own.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="build">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Python and Rust</span>
+      <h2 data-decode>The same rules <em>in your own agent.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="k">from</span> cloak <span class="k">import</span> agents
+
+tools = agents.Tools(<span class="s">"coder"</span>, tools=<span class="s">"web,memory"</span>)
+page = tools.call(<span class="s">"web_fetch"</span>, {<span class="s">"url"</span>: <span class="s">"https://example.com/"</span>})
+permit = agents.Egress(<span class="s">"coder"</span>).check(<span class="s">"https://api.example.com/v1/items"</span>)</pre>
+      <p>In Rust, <code>cloak-web</code> gives a host fetch and search with their schemas and per-conversation limits, and <code>cloak-agents</code> gives the egress policy, the audit log, the tools and an MCP server for your own registry. Guides: <a href="https://github.com/super-msv/cloak-rs/blob/main/docs/agent-tools.md">agent-tools.md</a> and <a href="https://github.com/super-msv/cloak-rs/blob/main/docs/agents.md">agents.md</a>. A whole coding agent built on them: <a href="code.html">cloak code</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="limits">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Limits</span>
+      <h2 data-decode>What it <em>doesn't do.</em></h2>
+    </div>
+    <div class="prose">
+      <ul>
+        <li><strong>Prompt injection is made harder, not prevented.</strong> Hidden text, comments, scripts and invisible characters are left out of what the model reads, and fetched content is wrapped as untrusted, but visible text can still say anything.</li>
+        <li>Over HTTP the server can't ask you anything, so every question is answered no. Use stdio for tools that ask.</li>
+        <li>robots.txt isn't consulted: it fetches what you or your agent ask for, one page at a time, and doesn't crawl.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise">
+  <div class="wrap pager">
+    <a href="messaging.html"><small>Back</small><b>Messages and files</b></a>
+    <a class="next" href="code.html"><small>Next</small><b>cloak code</b></a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div><b>Use it</b><a href="network.html">Browse privately</a><a href="agents.html#web">Fetch and search</a><a href="messaging.html">Messages and files</a><a href="code.html">cloak code</a><a href="agents.html">Agent tools</a><a href="system-vpn.html">System VPN and kill switch</a><a href="system-vpn.html#stuck">Internet blocked?</a><a href="desktop.html">The desktop app</a></div>
+      <div><b>Build with it</b><a href="libraries.html">Rust and Python</a><a href="install.html">Install</a><a href="https://github.com/super-msv/cloak-rs/blob/main/CHANGELOG.md">Changelog</a></div>
+      <div><b>Trust it</b><a href="security.html">Security and threat model</a><a href="canary.txt">Warrant canary</a><a href="pubkey.txt">Signing key</a><a href="install.html#verify">Check a download</a><a href="https://github.com/super-msv/cloak-rs">Source code</a></div>
+      <div><b>Read more</b><a href="https://github.com/super-msv/cloak-rs/blob/main/docs/README.md">Documentation</a><a href="https://crates.io/crates/cloak-cli">crates.io</a><a href="https://pypi.org/project/cloak-requests/">PyPI</a><a href="llms.txt">llms.txt</a><a href="llms-full.txt">llms-full.txt</a></div>
+    </div>
+    <span>cloak · open source under the MIT license · no analytics, no cookies, nothing loaded from anyone else</span>
+  </div>
+</footer>
+
+<script src="main.js" defer></script>
+<script src="scenes/agents.js" defer></script>
+</body>
+</html>

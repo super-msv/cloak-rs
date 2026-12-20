@@ -3,25 +3,37 @@ name = "cloak-curl"
 description = "curl, but every connection goes out through a rotating VPN tunnel"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-readme.workspace = true
+readme = "README.md"
 keywords.workspace = true
 categories = ["command-line-utilities", "network-programming"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
-default = ["impersonate"]
+default = ["notice"]
+# The kill switch's notice when it blocks the internet (the program).
+notice = ["dep:cloak-vpn"]
 # Look like a browser (TLS handshake, HTTP/2 settings, headers): see
 # cloak-reqwest's feature of the same name. Without it, `--impersonate` only
 # takes `none`.
 impersonate = ["cloak-reqwest/impersonate", "dep:futures-util"]
 # `--tor`: connections over Tor (Arti), instead of a VPN or through it.
 tor = ["cloak-reqwest/tor"]
+# `--tor-transport`: Tor bridges behind pluggable transports (obfs4,
+# snowflake, webtunnel), through a program you install (lyrebird,
+# snowflake-client); see cloak-reqwest's feature. Release builds have it.
+tor-pt = ["tor", "cloak-reqwest/tor-pt"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 cloak-reqwest = { workspace = true, features = ["cli"] }
+cloak-vpn = { path = "../cloak-vpn", version = "0.8.0", optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
 reqwest = { workspace = true, features = ["gzip", "brotli", "deflate", "zstd"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "fs", "io-std"] }

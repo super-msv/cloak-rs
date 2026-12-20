@@ -14,9 +14,14 @@ pub struct Selection<'a> {
     pub endpoints: &'a [Endpoint],
     /// Destination host of the connection being opened.
     pub host: &'a str,
+    /// Destination port of the connection being opened.
     pub port: u16,
     /// 0 for the first try, incremented each time a chosen tunnel fails.
     pub attempt: usize,
+    /// Who the connection is for, when the caller keeps apart things that
+    /// must not be linked (e.g. a mailbox, or a SOCKS client's login): ""
+    /// for none. [`Sticky`] keeps a site's endpoint per isolation key.
+    pub isolation: &'a str,
 }
 
 /// How a connection attempt through an endpoint ended.
@@ -33,6 +38,19 @@ pub enum Outcome {
 /// Chooses the endpoint for each new HTTP connection.
 ///
 /// Any `Fn(&Selection) -> usize` closure is also a `Strategy`.
+///
+/// # Examples
+///
+/// ```
+/// use cloak_reqwest::strategy::Selection;
+///
+/// // Always the first endpoint in Switzerland, else the first one.
+/// let swiss_first = |s: &Selection<'_>| {
+///     s.endpoints.iter().position(|e| e.country.as_deref() == Some("CH")).unwrap_or(0)
+/// };
+/// # fn takes(_: impl cloak_reqwest::Strategy) {}
+/// # takes(swiss_first);
+/// ```
 pub trait Strategy: Send + Sync + 'static {
     /// Returns an index into `selection.endpoints`.
     fn select(&self, selection: &Selection<'_>) -> usize;
@@ -119,12 +137,22 @@ impl Default for ProviderWeighted {
 }
 
 impl ProviderWeighted {
+    /// Every provider with weight 1.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Sets a provider's weight (by [`Endpoint::provider`], e.g. `"ivpn"`).
     /// Negative or non-finite weights count as 0.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cloak_reqwest::strategy::ProviderWeighted;
+    ///
+    /// // Mullvad twice as often as IVPN; other providers not at all.
+    /// let strategy = ProviderWeighted::new().weight("mullvad", 2.0).weight("ivpn", 1.0).default_weight(0.0);
+    /// ```
     pub fn weight(mut self, provider: &str, weight: f64) -> Self {
         self.weights.retain(|(p, _)| p != provider);
         self.weights.push((provider.to_string(), weight));
@@ -202,14 +230,28 @@ pub const DEFAULT_STICKY: Duration = Duration::from_secs(20 * 60);
 /// A site is the registrable domain (see [`site`]): `www.example.com` and
 /// `api.example.com` share an endpoint, as a site's own pages and APIs would
 /// otherwise see you from several addresses at once.
+///
+/// Connections with different [isolation keys](Selection::isolation) never
+/// share a site's endpoint: each key picks its own.
 #[derive(Debug)]
 pub struct Sticky<S> {
     inner: S,
     ttl: Duration,
-    sites: Mutex<HashMap<String, (usize, Instant)>>,
+    sites: Mutex<HashMap<(String, String), (usize, Instant)>>,
 }
 
 impl<S: Strategy> Sticky<S> {
+    /// Keeps each site on the endpoint `inner` picks for it, until the site has
+    /// been unused for `ttl`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use cloak_reqwest::strategy::{RoundRobin, Sticky};
+    ///
+    /// let strategy = Sticky::new(RoundRobin::default(), Duration::from_secs(600));
+    /// ```
     pub fn new(inner: S, ttl: Duration) -> Self {
         Sticky {
             inner,
@@ -222,7 +264,7 @@ impl<S: Strategy> Sticky<S> {
 impl<S: Strategy> Strategy for Sticky<S> {
     fn select(&self, s: &Selection<'_>) -> usize {
         let now = Instant::now();
-        let key = site(s.host);
+        let key = (s.isolation.to_string(), site(s.host));
         let mut sites = self.sites.lock().unwrap();
         if s.attempt == 0
             && let Some((index, last_used)) = sites.get_mut(&key)
@@ -259,6 +301,15 @@ impl<S: Strategy> Strategy for Sticky<S> {
 /// two-part suffixes (`co.uk`, `com.au`, ...) and hosting domains whose
 /// subdomains belong to different people (`github.io`, ...). A suffix it
 /// doesn't know makes the sites under it share an endpoint.
+///
+/// # Examples
+///
+/// ```
+/// use cloak_reqwest::strategy::site;
+///
+/// assert_eq!(site("www.example.co.uk"), "example.co.uk");
+/// assert_eq!(site("api.github.com"), "github.com");
+/// ```
 pub fn site(host: &str) -> String {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host.parse::<std::net::IpAddr>().is_ok() || host.contains(':') {
@@ -352,6 +403,7 @@ mod tests {
                     mtu: 1420,
                     keepalive: None,
                     obfuscation: Default::default(),
+                    quantum: Default::default(),
                 },
             })
             .collect()
@@ -363,6 +415,7 @@ mod tests {
             host: "x",
             port: 80,
             attempt: 0,
+            isolation: "",
         })
     }
 
@@ -439,12 +492,46 @@ mod tests {
     }
 
     fn pick_host(s: &dyn Strategy, e: &[Endpoint], host: &str, attempt: usize) -> usize {
+        pick_isolated(s, e, host, attempt, "")
+    }
+
+    fn pick_isolated(
+        s: &dyn Strategy,
+        e: &[Endpoint],
+        host: &str,
+        attempt: usize,
+        isolation: &str,
+    ) -> usize {
         s.select(&Selection {
             endpoints: e,
             host,
             port: 443,
             attempt,
+            isolation,
         })
+    }
+
+    /// The same site under different isolation keys (two mailboxes on one
+    /// relay, or one site in two browser tabs) gets different endpoints,
+    /// each kept while in use.
+    #[test]
+    fn sticky_keeps_isolation_keys_apart() {
+        let e = endpoints(10);
+        let s = Sticky::new(RoundRobin::default(), Duration::from_secs(60));
+        let plain = pick_host(&s, &e, "relay.example.com", 0);
+        let a = pick_isolated(&s, &e, "relay.example.com", 0, "box-a");
+        let b = pick_isolated(&s, &e, "relay.example.com", 0, "box-b");
+        assert_ne!(a, b);
+        assert_ne!(a, plain);
+        assert_ne!(b, plain);
+        for _ in 0..3 {
+            assert_eq!(pick_isolated(&s, &e, "relay.example.com", 0, "box-a"), a);
+            assert_eq!(
+                pick_isolated(&s, &e, "www.relay.example.com", 0, "box-b"),
+                b
+            );
+            assert_eq!(pick_host(&s, &e, "relay.example.com", 0), plain);
+        }
     }
 
     #[test]

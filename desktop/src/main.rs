@@ -5,7 +5,10 @@
 
 mod commands;
 mod core;
+mod idle;
 mod inbox;
+mod lock;
+mod sleep;
 mod tray;
 mod vault;
 mod vpn;
@@ -15,12 +18,24 @@ use std::sync::Arc;
 use tauri::Manager;
 
 fn main() -> std::process::ExitCode {
+    // Nothing of what's in memory (vault keys, messages) in a crash dump.
+    cloak_reqwest::crash::no_core_dumps();
     // `cloak-desktop vpn …` is the system-wide VPN, started by the window
     // as an administrator.
     if let Some(code) = vpn::run_if_asked() {
         return code;
     }
-    let _ = core::LOAD_WARNINGS.set(cloak_reqwest::envfile::load_default());
+    // The window asks for the passphrase itself: one in the environment
+    // would reopen the vault after every idle lock.
+    // SAFETY: no other thread exists yet.
+    unsafe { std::env::remove_var(cloak_reqwest::vault::lock::PASSPHRASE_ENV) };
+    // A locked vault opens only from the unlock screen: never by asking on
+    // a terminal the app happens to have (after an idle lock, say).
+    cloak_reqwest::vault::lock::set_prompt(Box::new(|_| None));
+    // A vault locked with a passphrase is read once it's open (`start`).
+    if !lock::needs_unlock() {
+        let _ = core::LOAD_WARNINGS.set(cloak_reqwest::envfile::load_default());
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -43,25 +58,24 @@ fn main() -> std::process::ExitCode {
                 .build(),
         )
         .setup(|app| {
-            let core = Arc::new(core::Core::new(app.handle().clone())?);
-            app.manage(core.clone());
             vpn::manage(app);
             tray::build(app)?;
+            // Hidden from screen capture from the start (where the system
+            // can) when a passphrase locks the vault.
+            lock::protect(app.handle());
+            lock::watch_idle(app.handle().clone());
+            sleep::watch(app.handle());
             // Started at login: stay in the tray.
             if std::env::args().any(|a| a == "--hidden")
                 && let Some(w) = app.get_webview_window("main")
             {
                 let _ = w.hide();
             }
-            tauri::async_runtime::spawn(inbox::run(core.clone()));
-            // Disappearing messages: deleted when due, checked twice a
-            // minute.
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                    core.expire();
-                }
-            });
+            // A vault locked with a passphrase waits for the unlock screen
+            // (`lock::vault_unlock`).
+            if !lock::needs_unlock() {
+                start(app.handle())?;
+            }
             // Debug builds: CLOAK_DESKTOP_EVAL runs a script in the page
             // once it's up (for testing what the window does).
             #[cfg(debug_assertions)]
@@ -75,9 +89,19 @@ fn main() -> std::process::ExitCode {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            lock::vault_state,
+            lock::vault_status,
+            lock::vault_unlock,
+            lock::vault_lock,
+            lock::vault_duress,
+            lock::vault_wipe,
+            lock::idle_touch,
+            lock::lock_now,
+            lock::lock_info,
             commands::overview,
             commands::history,
             commands::mark_read,
+            commands::viewing,
             commands::clear_history,
             commands::set_settings,
             commands::reveal,
@@ -96,6 +120,8 @@ fn main() -> std::process::ExitCode {
             commands::group_remove,
             commands::group_leave,
             commands::sync,
+            commands::devices,
+            commands::device_remove,
             commands::share_to,
             commands::share_visit,
             commands::seal,
@@ -116,18 +142,23 @@ fn main() -> std::process::ExitCode {
             vpn::vpn_start,
             vpn::vpn_stop,
             vpn::vpn_restore,
+            vpn::vpn_blocked,
             vpn::vpn_settings,
             vpn::vpn_settings_change,
             vpn::vpn_watch,
             vpn::vpn_options,
             vpn::vpn_options_save,
+            vpn::vpn_apps_running,
+            vpn::vpn_app_resolve,
             vpn::leak_check,
         ])
         .on_window_event(|window, event| {
             // With the tray on, closing the window keeps cloak receiving.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let core = window.state::<Arc<core::Core>>();
-                if core.settings().tray {
+                let tray = window
+                    .try_state::<Arc<core::Core>>()
+                    .is_some_and(|core| core.settings().tray);
+                if tray {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -136,4 +167,31 @@ fn main() -> std::process::ExitCode {
         .run(tauri::generate_context!())
         .expect("cloak's window");
     std::process::ExitCode::SUCCESS
+}
+
+/// The app proper, once the vault is open: the identity, the inbox, and
+/// the timer for disappearing messages.
+pub fn start(app: &tauri::AppHandle) -> Result<(), String> {
+    if app.try_state::<Arc<core::Core>>().is_some() {
+        return Ok(());
+    }
+    // Opened from the unlock screen: its settings now. (The settings set
+    // only cloak's and VPN providers' variables, which nothing else in the
+    // app reads.)
+    if core::LOAD_WARNINGS.get().is_none() {
+        let _ = core::LOAD_WARNINGS.set(cloak_reqwest::envfile::load_default());
+    }
+    let core = Arc::new(core::Core::new(app.clone())?);
+    app.manage(core.clone());
+    // Its settings now: whether to hide from screen capture.
+    lock::protect(app);
+    tauri::async_runtime::spawn(inbox::run(core.clone()));
+    // Disappearing messages: deleted when due, checked twice a minute.
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            core.expire();
+        }
+    });
+    Ok(())
 }

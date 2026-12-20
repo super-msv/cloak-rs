@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::Deserialize;
 
-use super::{BoxFuture, Provider, country_matches, get_json, iso_country, parse_addresses};
+use super::{BoxFuture, Fetch, Provider, country_matches, iso_country, parse_addresses};
 use crate::{Endpoint, Key, Result, WireGuard};
 
 /// Windscribe's server list as its apps fetch it (no login needed), for Pro
@@ -28,6 +28,17 @@ const DNS: &str = "10.255.255.1";
 ///
 /// The WireGuard endpoint of each node is its third IP (`ip3`), as gluetun
 /// uses it.
+///
+/// # Examples
+///
+/// ```
+/// # fn run() -> cloak_reqwest::Result<()> {
+/// use cloak_reqwest::provider::Windscribe;
+///
+/// let key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+/// let windscribe = Windscribe::new(key, key, "100.64.1.2")?.port(443).country("CA");
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Windscribe {
     private_key: Key,
@@ -108,6 +119,7 @@ impl Windscribe {
                             mtu: 1420,
                             keepalive: Some(25),
                             obfuscation: Default::default(),
+                            quantum: Default::default(),
                         },
                     });
                 }
@@ -118,18 +130,22 @@ impl Windscribe {
 }
 
 impl Provider for Windscribe {
-    fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+    fn name(&self) -> Option<&str> {
+        Some("windscribe")
+    }
+
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
         Box::pin(async move {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let base = if self.free_only {
-                FREE_SERVERS_URL
+            let (base, name) = if self.free_only {
+                (FREE_SERVERS_URL, "windscribe-free")
             } else {
-                SERVERS_URL
+                (SERVERS_URL, "windscribe")
             };
-            let list = get_json(http, &format!("{base}{now}")).await?;
+            let list = fetch.json(name, &format!("{base}{now}")).await?;
             Ok(self.endpoints_from(list))
         })
     }
@@ -219,7 +235,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn fetches_live_server_list() {
-        let http = reqwest::Client::new();
+        let http = Fetch::direct(None).unwrap();
         let endpoints = windscribe().endpoints(&http).await.unwrap();
         assert!(endpoints.len() > 100, "{}", endpoints.len());
         let free = windscribe().free_only().endpoints(&http).await.unwrap();

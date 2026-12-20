@@ -83,6 +83,36 @@ pub fn owner(local: SocketAddrV4, remote: SocketAddrV4, with_process: bool) -> O
         uid: super::NO_UID,
         pid: Some(pid),
         exe: if with_process { exe_of(pid) } else { None },
-        unit: None,
+        ..Default::default()
     })
+}
+
+/// Every process whose executable this user may read: pid and path.
+pub fn processes() -> Vec<(u32, String, Option<String>)> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: a snapshot handle, closed below; the entry's size is set as
+    // the API asks.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while ok {
+        let pid = entry.th32ProcessID;
+        if pid != 0
+            && let Some(exe) = exe_of(pid)
+        {
+            out.push((pid, exe, None));
+        }
+        ok = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    unsafe { CloseHandle(snapshot) };
+    out
 }

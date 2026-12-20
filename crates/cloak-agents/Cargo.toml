@@ -1,0 +1,54 @@
+[package]
+name = "cloak-agents"
+description = "Tools for agents (MCP clients, coding agents) that keep to cloak's rules: an egress policy with an encrypted audit log, an exfiltration guard, a credential broker, encrypted memory, sealing and end-to-end messages to you, and an MCP server for them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["mcp", "agents", "privacy", "vpn", "audit"]
+categories = ["command-line-utilities", "cryptography", "network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+# Build the relay link from your VPN settings (as `cloak send` does).
+link = ["cloak-reqwest/cli", "dep:clap"]
+# The command line: `cloak agent …` and `cloak mcp` (also the
+# `cloak-agents` program).
+cli = ["link", "dep:rpassword", "dep:cloak-vpn"]
+# Reach the cloak-send relay over Tor when no VPN is set up.
+tor = ["cloak-send/tor", "cloak-web?/tor"]
+# The `web_fetch` and `web_search` tools (cloak-web).
+web = ["dep:cloak-web"]
+
+[dependencies]
+base64 = "0.22"
+chacha20poly1305 = "0.10.1"
+clap = { version = "4", features = ["derive", "env"], optional = true }
+cloak-policy.workspace = true
+cloak-reqwest.workspace = true
+cloak-vpn = { path = "../cloak-vpn", version = "0.8.0", optional = true }
+cloak-send = { path = "../cloak-send", version = "0.8.0", default-features = false }
+cloak-web = { path = "../cloak-web", version = "0.8.0", default-features = false, optional = true }
+rand.workspace = true
+reqwest = { version = "0.13", default-features = false }
+rpassword = { version = "7.5.5", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { workspace = true, features = ["rt-multi-thread", "io-std", "io-util", "net", "sync", "macros", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+
+[[bin]]
+name = "cloak-agents"
+path = "src/main.rs"
+required-features = ["cli"]

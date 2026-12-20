@@ -12,6 +12,9 @@
     with vpn.proxy() as url:                       # a SOCKS5 proxy for other libraries
         httpx.get("https://example.com", proxy=url)
 
+    cloak.fetch("https://example.com/")["content"] # a page as clean Markdown
+    cloak.search("rust web frameworks")["results"] # several engines, merged
+
 VPN credentials come from ~/.config/cloak/*.env, environment variables, or
 keyword arguments, exactly as for the cloak-curl and cloak-tunnel tools.
 """
@@ -33,6 +36,7 @@ from ._cloak import (
     DestinationError,
     DestinationTimeout,
     NameNotFound,
+    RefusedUrl,
     RequestError,
     Timeout,
     VpnError,
@@ -51,16 +55,28 @@ from .e2e import (  # noqa: E402
     run_relay,
     seal,
     send,
+    strip_metadata,
     unseal,
 )
+from . import agents  # noqa: E402
+
+from .web import ENGINES, Web, afetch, asearch, fetch, search  # noqa: E402
 
 __all__ = [
+    "agents",
+    "fetch",
+    "search",
+    "afetch",
+    "asearch",
+    "Web",
+    "ENGINES",
     "send",
     "receive",
     "message",
     "inbox",
     "seal",
     "unseal",
+    "strip_metadata",
     "pair",
     "contacts",
     "forget",
@@ -89,6 +105,7 @@ __all__ = [
     "DestinationTimeout",
     "Timeout",
     "RequestError",
+    "RefusedUrl",
 ]
 
 Headers = Union[Mapping[str, str], Iterable[tuple]]

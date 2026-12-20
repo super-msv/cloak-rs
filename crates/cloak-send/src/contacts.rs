@@ -52,21 +52,7 @@ pub fn read_secret(path: &Path) -> io::Result<String> {
 
 /// Writes a file only this user can read (not encrypted).
 pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+    cloak_reqwest::vault::write_private(path, text.as_bytes())
 }
 
 /// Where identities and contacts live: `<cloak config>/send/`.
@@ -83,6 +69,9 @@ pub struct Identity {
     /// The folder it's kept in, where this device numbers what it leaves
     /// in mailboxes (see [`crate::mailbox`]).
     dir: Option<PathBuf>,
+    /// The key this one replaced (see [`crate::rotate`]), and until when
+    /// it's kept to read what was sent to it.
+    previous: Option<([u8; 32], u64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,9 +81,21 @@ struct IdentityFile {
     /// On more than one device.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     linked: bool,
+    /// The key this one replaced, kept for a while (see
+    /// [`crate::rotate`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<PreviousFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PreviousFile {
+    secret: String,
+    /// When it's deleted (Unix seconds).
+    until: u64,
 }
 
 impl Identity {
+    /// A new, random identity.
     pub fn generate() -> Identity {
         let pair = snow::Builder::new(KK.parse().expect("valid Noise name"))
             .generate_keypair()
@@ -104,10 +105,13 @@ impl Identity {
             public: pair.public.try_into().expect("32 bytes"),
             linked: false,
             dir: None,
+            previous: None,
         }
     }
 
-    /// The identity in `dir`, made (and saved) the first time.
+    /// The identity in `dir`, made (and saved) the first time. A key it
+    /// replaced (see [`crate::rotate`]) is deleted from the file here once
+    /// its time is up.
     pub fn load_or_create(dir: &Path) -> io::Result<Identity> {
         let path = dir.join("identity.json");
         match read_secret(&path) {
@@ -119,12 +123,26 @@ impl Identity {
                     )
                 };
                 let file: IdentityFile = serde_json::from_str(&text).map_err(|_| bad())?;
-                Ok(Identity {
+                let previous = match &file.previous {
+                    Some(p) => Some((unhex(&p.secret).ok_or_else(bad)?, p.until)),
+                    None => None,
+                };
+                let mut id = Identity {
                     secret: unhex(&file.secret).ok_or_else(bad)?,
                     public: unhex(&file.public).ok_or_else(bad)?,
                     linked: file.linked,
                     dir: Some(dir.to_path_buf()),
-                })
+                    previous,
+                };
+                // Its time is up: deleted for good.
+                if id
+                    .previous
+                    .is_some_and(|(_, until)| until <= crate::mailbox::now())
+                {
+                    id.previous = None;
+                    id.save(dir)?;
+                }
+                Ok(id)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let id = Identity::generate().in_dir(dir);
@@ -143,8 +161,35 @@ impl Identity {
         (unhex(&file.public)? == id.public).then_some(id)
     }
 
+    /// The public half, as contacts know it.
     pub fn public(&self) -> &PublicKey {
         &self.public
+    }
+
+    /// The key this one replaced (see [`crate::rotate`]), while it's kept
+    /// to read what was sent to it: in the same folder, linked or not as
+    /// this one.
+    pub fn previous(&self) -> Option<Identity> {
+        let (secret, until) = self.previous?;
+        (until > crate::mailbox::now()).then(|| Identity {
+            dir: self.dir.clone(),
+            ..Identity::from_secret(secret, self.linked)
+        })
+    }
+
+    /// Until when the key this one replaced is kept.
+    pub fn previous_until(&self) -> Option<u64> {
+        self.previous.map(|(_, until)| until)
+    }
+
+    /// A new identity with `secret`, which replaces this one: this one is
+    /// kept as its [`previous`](Identity::previous) until `until`.
+    pub(crate) fn replaced_by(&self, secret: [u8; 32], until: u64) -> Identity {
+        Identity {
+            dir: self.dir.clone(),
+            previous: Some((self.secret, until)),
+            ..Identity::from_secret(secret, self.linked)
+        }
     }
 
     /// The same identity, marked as used on more than one device.
@@ -189,6 +234,7 @@ impl Identity {
             public: public.to_bytes(),
             linked,
             dir: None,
+            previous: None,
         }
     }
 
@@ -198,6 +244,10 @@ impl Identity {
             secret: hex(&self.secret),
             public: hex(&self.public),
             linked: self.linked,
+            previous: self.previous.map(|(secret, until)| PreviousFile {
+                secret: hex(&secret),
+                until,
+            }),
         };
         write_secret(
             &dir.join("identity.json"),
@@ -209,7 +259,9 @@ impl Identity {
 /// Someone you've paired with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contact {
+    /// What you call them.
     pub name: String,
+    /// Their identity's public key.
     #[serde(with = "hex_key")]
     pub key: PublicKey,
 }
@@ -230,10 +282,12 @@ pub(crate) mod hex_key {
 /// The contacts list, kept in `contacts.json`.
 pub struct Contacts {
     path: PathBuf,
+    /// Every contact, in the order they were added.
     pub list: Vec<Contact>,
 }
 
 impl Contacts {
+    /// Reads `contacts.json` from `dir` (none yet: an empty list).
     pub fn load(dir: &Path) -> io::Result<Contacts> {
         let path = dir.join("contacts.json");
         let list = match read_secret(&path) {
@@ -249,6 +303,7 @@ impl Contacts {
         Ok(Contacts { path, list })
     }
 
+    /// Writes the contacts back (encrypted, if the folder's vault is).
     pub fn save(&self) -> io::Result<()> {
         write_secret(
             &self.path,
@@ -256,6 +311,7 @@ impl Contacts {
         )
     }
 
+    /// The contact called `name`.
     pub fn get(&self, name: &str) -> Option<&Contact> {
         self.list.iter().find(|c| c.name.eq_ignore_ascii_case(name))
     }
@@ -268,6 +324,7 @@ impl Contacts {
         self.list.sort_by_key(|c| c.name.to_lowercase());
     }
 
+    /// Removes the contact called `name`; false if there was none.
     pub fn remove(&mut self, name: &str) -> bool {
         let before = self.list.len();
         self.list.retain(|c| !c.name.eq_ignore_ascii_case(name));
@@ -296,6 +353,16 @@ pub fn valid_name(name: &str) -> Result<(), String> {
 /// person or on a call) to be sure nobody is in the middle. Eight groups of
 /// five digits (about 133 bits): someone in the middle with a leaked code
 /// would need two keys of their own whose numbers collide, about 2^66 tries.
+///
+/// # Examples
+///
+/// ```
+/// use cloak_send::contacts::{Identity, safety_number};
+///
+/// let (me, them) = (Identity::generate(), Identity::generate());
+/// // Both sides compute the same number, whatever the order.
+/// assert_eq!(safety_number(me.public(), them.public()), safety_number(them.public(), me.public()));
+/// ```
 pub fn safety_number(a: &PublicKey, b: &PublicKey) -> String {
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
     let hash = Sha256::new()
@@ -341,34 +408,37 @@ pub(crate) fn pair_kdf(me: &Identity, other: &PublicKey) -> Hkdf<Sha256> {
 }
 
 /// 32 bytes for `label` and `parts`, from a [`pair_kdf`] (or any HKDF).
+/// The label and each part go in with their length in front, so no two
+/// different lists of parts give the same input.
 pub(crate) fn derive(kdf: &Hkdf<Sha256>, label: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut info = vec![label];
-    info.extend_from_slice(parts);
+    let mut info = Vec::new();
+    for p in std::iter::once(&label).chain(parts) {
+        info.extend_from_slice(&(p.len() as u32).to_be_bytes());
+        info.extend_from_slice(p);
+    }
     let mut out = [0u8; 32];
-    kdf.expand_multi_info(&info, &mut out)
+    kdf.expand(&info, &mut out)
         .expect("32 bytes is a valid length");
     out
 }
 
-/// The relay channel two contacts meet on today, above the range of
-/// codes' channels. From the secret only the two of them can compute, not
-/// from the public keys alone: those aren't secret (they're age
-/// recipients, and groups share them), and whoever could find the channel
-/// could see when two people meet, or sit on it. It changes every
-/// [`EPOCH`].
-pub fn channel(me: &Identity, other: &PublicKey) -> u32 {
+/// The relay channel two contacts meet on today: 64 hex digits (256 bits;
+/// codes' channels are short numbers). From the secret only the two of
+/// them can compute, not from the public keys alone: those aren't secret
+/// (they're age recipients, and groups share them), and whoever could
+/// find the channel could see when two people meet, or sit on it. Too
+/// long to guess or squat. It changes every [`EPOCH`].
+pub fn channel(me: &Identity, other: &PublicKey) -> String {
     channel_at(me, other, epoch(crate::mailbox::now()))
 }
 
 /// The channel two contacts meet on in epoch `day`.
-pub fn channel_at(me: &Identity, other: &PublicKey, day: u64) -> u32 {
-    let bytes = derive(
+pub fn channel_at(me: &Identity, other: &PublicKey, day: u64) -> String {
+    hex(&derive(
         &pair_kdf(me, other),
         b"cloak-send channel",
         &[&day.to_be_bytes()],
-    );
-    let n = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-    1_000_000 + n % (u32::MAX - 1_000_000)
+    ))
 }
 
 /// How close to midnight (UTC) the other side's clock may already, or
@@ -377,7 +447,7 @@ pub(crate) const MEET_SLACK: u64 = 600;
 
 /// The channels to look for a contact on at `t`: today's, and near
 /// midnight the neighbouring day's too.
-pub(crate) fn channels_at(me: &Identity, other: &PublicKey, t: u64) -> Vec<u32> {
+pub(crate) fn channels_at(me: &Identity, other: &PublicKey, t: u64) -> Vec<String> {
     let day = epoch(t);
     let mut out = vec![channel_at(me, other, day)];
     if epoch(t + MEET_SLACK) != day {
@@ -478,7 +548,7 @@ mod tests {
             Identity::generate(),
         );
         assert_eq!(channel(&x, y.public()), channel(&y, x.public()));
-        assert!(channel(&x, y.public()) >= 1_000_000);
+        assert_eq!(channel(&x, y.public()).len(), 64);
         assert_ne!(channel(&x, y.public()), channel(&x, z.public()));
         // A new one every day.
         assert_eq!(channel_at(&x, y.public(), 7), channel_at(&y, x.public(), 7));

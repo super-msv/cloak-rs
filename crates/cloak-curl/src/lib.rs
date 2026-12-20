@@ -1,5 +1,11 @@
-//! `cloak-curl`: a curl-like HTTP client whose connections go out through
-//! rotating VPN tunnels (see the `cloak-reqwest` crate).
+#![doc = include_str!("../README.md")]
+//!
+//! # The library
+//!
+//! This crate is mainly a program. Its library is [`main_from`], which the
+//! `cloak` program runs for `cloak curl`.
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -213,7 +219,15 @@ impl Failure {
         let refused = format!("the destination refused the connection ({working})");
         let silent = format!("the destination did not respond ({working})");
         let unresolved = format!("could not resolve host: the name doesn't exist ({resolved})");
+        // Over a VPN, the only names refused outright are onion addresses
+        // (a redirect to one, say).
+        let not_allowed = if tor {
+            "refused: the destination isn't allowed"
+        } else {
+            "refused: a Tor onion address can only be reached over Tor (use --tor)"
+        };
         let verdicts = [
+            ("not allowed by ruleset", 6, not_allowed),
             ("network unreachable", 97, unreachable),
             ("host unreachable", 6, unresolved.as_str()),
             ("connection refused", 7, refused.as_str()),
@@ -285,14 +299,25 @@ async fn run(args: Args) -> Result<(), Failure> {
     if args.output.is_some() && args.urls.len() > 1 {
         return Err(Failure::new(2, "-o can only be used with a single URL"));
     }
+    if !args.tor.enabled() {
+        for url in &args.urls {
+            refuse_onion(url)?;
+        }
+    }
     let client = build_client(&args).await?;
 
     if args.vpn.list_endpoints {
         let mut out = io::stdout().lock();
+        // A fifth column marks routes with a post-quantum key exchange.
+        let pq = if args.vpn.quantum_resistant && !args.tor.enabled() {
+            "\tpost-quantum"
+        } else {
+            ""
+        };
         for e in client.endpoints() {
             let line = writeln!(
                 out,
-                "{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}{pq}",
                 e.provider,
                 e.country.as_deref().unwrap_or("-"),
                 e.name,
@@ -300,8 +325,11 @@ async fn run(args: Args) -> Result<(), Failure> {
             );
             // A closed pipe (e.g. `| head`) just means nobody wants the rest.
             if line.is_err() {
-                break;
+                return Ok(());
             }
+        }
+        if let Some(bridges) = client.tor_bridges() {
+            let _ = writeln!(out, "tor\t-\tbridges\t{bridges}");
         }
         return Ok(());
     }
@@ -312,6 +340,21 @@ async fn run(args: Args) -> Result<(), Failure> {
         fetch(&client, &args, url, &headers, body.as_ref()).await?;
     }
     Ok(())
+}
+
+/// An onion address off Tor fails before anything connects (curl's code
+/// 6, couldn't resolve): it's never looked up with DNS.
+fn refuse_onion(url: &str) -> Result<(), Failure> {
+    let host = reqwest::Url::parse(url)
+        .or_else(|_| reqwest::Url::parse(&format!("http://{url}")))
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string));
+    match host {
+        Some(host) if cloak_reqwest::onion::is_onion(&host) => {
+            Err(Failure::new(6, cloak_reqwest::onion::message(&host)))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The HTTP client: reqwest with rustls, or wreq looking like a browser.
@@ -327,6 +370,14 @@ impl Http {
             Http::Plain(c) => c.endpoints(),
             #[cfg(feature = "impersonate")]
             Http::Browser(c) => c.endpoints(),
+        }
+    }
+
+    fn tor_bridges(&self) -> Option<&str> {
+        match self {
+            Http::Plain(c) => c.connector().tor_bridges(),
+            #[cfg(feature = "impersonate")]
+            Http::Browser(c) => c.connector().tor_bridges(),
         }
     }
 }
@@ -393,7 +444,8 @@ async fn build_client(args: &Args) -> Result<Http, Failure> {
     let user_agent = args
         .user_agent
         .clone()
-        .unwrap_or_else(|| format!("cloak-curl/{}", env!("CARGO_PKG_VERSION")));
+        // A browser's, never this program's name and version.
+        .unwrap_or_else(|| cloak_reqwest::persona::BROWSER_UA.to_string());
     builder = builder.reqwest(move |mut b| {
         b = b
             // A fresh connection, and so a fresh pick (unless sticky), per request.

@@ -1,0 +1,48 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+cloak warrant canary
+
+Date: 2026-12-19
+
+As of the date above, the maintainer of cloak states:
+
+1. No warrants, subpoenas, national security letters, court orders or
+   gag orders concerning cloak, its users or its maintainer have been
+   received.
+2. No searches or seizures of the project's assets, accounts,
+   infrastructure or signing keys have taken place.
+3. No one has asked for a backdoor, or for cloak's code, release builds,
+   signing keys or relay to be weakened, and none has been added.
+4. No user data has been disclosed. The relay holds only encrypted
+   messages and keeps nothing that identifies who called it.
+5. The signing key below remains under the maintainer's sole control.
+
+Proof this was written today:
+
+  Bitcoin block 980788
+  0000000000000000000165b33e59de619ce4e083f7a9f490ffb5ca853074e2d3
+
+  Headlines (BBC News, world):
+  - Luigi Mangione sentenced to more than 35 years in prison for killing healthcare CEO
+  - Chinese premiere of Dune: Part Three cancelled
+  - US says thousands of Somali refugees could be deported
+
+The next statement is due by 2027-01-19. If it is late, missing, or isn't
+signed by the key below, assume something is wrong.
+
+A canary can't prove a negative: someone coerced into publishing a false
+statement can still publish one. It only says what the maintainer is
+willing to sign.
+
+Signing key: 3996EED660E2695DB052258D6A6E2EF9D8801F24
+Public key:  https://cloak-rs.com/pubkey.txt
+Check:       gpg --import pubkey.txt && gpg --verify canary.txt
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQQ5lu7WYOJpXbBSJY1qbi752IAfJAUCayZn2AAKCRBqbi752IAf
+JK+nAP9Y+Ymol97zdfWjatWeCGuigqX/iUzC8NA+aNF88qOtEwEA9U4Rn48qZkMN
+x7UsG0ESLcvKsH/UevwdYOTcrdOAnws=
+=t9tg
+-----END PGP SIGNATURE-----

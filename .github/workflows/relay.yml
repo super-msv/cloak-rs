@@ -36,11 +36,20 @@ jobs:
       - name: Check out
         if: steps.creds.outputs.ok == 'true'
         run: eval "$CLONE"
+      - name: Node
+        if: steps.creds.outputs.ok == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
       - name: Tools
         if: steps.creds.outputs.ok == 'true'
+        # Wrangler (which gets the Cloudflare token) at the exact version and
+        # hashes in relay-worker/package-lock.json; Dependabot updates it.
         run: |
           rustup target add wasm32-unknown-unknown
           cargo install -q worker-build --locked --version 0.9.0
+          (cd relay-worker && npm ci --no-audit --no-fund)
       - name: Test
         if: steps.creds.outputs.ok == 'true'
         working-directory: relay-worker
@@ -60,13 +69,14 @@ jobs:
           if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::error title=Relay::No CLOUDFLARE_ACCOUNT_ID secret"; exit 1
           fi
-          if ! npx --yes wrangler@4 deploy 2>&1 | tee deploy.log; then
+          if ! npx --no-install wrangler deploy 2>&1 | tee deploy.log; then
             msg=$(grep -v '^\s*$' deploy.log | tail -25 | awk '{printf "%s%%0A", $0}')
             echo "::error title=wrangler deploy::${msg}"
             exit 1
           fi
-          # A secret salt for the per-client limits' hashes of addresses,
-          # made once (a new one only resets the daily budgets). Never printed.
-          if ! npx --yes wrangler@4 secret list 2>/dev/null | grep -q '"CLIENT_SALT"'; then
-            openssl rand -hex 32 | npx --yes wrangler@4 secret put CLIENT_SALT >/dev/null
+          # The relay keeps no per-client key any more: a salt left from
+          # before (CLIENT_SALT, for hashes of addresses) is deleted.
+          if npx --no-install wrangler secret list 2>/dev/null | grep -q '"CLIENT_SALT"'; then
+            echo y | npx --no-install wrangler secret delete CLIENT_SALT >/dev/null \
+              || echo "::warning title=Relay::Couldn't delete the old CLIENT_SALT secret; delete it by hand"
           fi

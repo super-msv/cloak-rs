@@ -8,12 +8,12 @@ pub use linux::*;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::owner;
+pub use macos::{owner, processes as macos_processes};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::owner;
+pub use windows::{owner, processes as windows_processes};
 
 /// Stands for "no uid" where the system has none (Windows).
 pub const NO_UID: u32 = u32::MAX;
@@ -21,14 +21,7 @@ pub const NO_UID: u32 = u32::MAX;
 /// A user's name, or the uid as text.
 #[cfg(unix)]
 pub fn user_name(uid: u32) -> String {
-    // SAFETY: getpwuid's result is read at once, before any other call.
-    let pw = unsafe { libc::getpwuid(uid) };
-    if pw.is_null() {
-        return uid.to_string();
-    }
-    unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }
-        .to_string_lossy()
-        .into_owned()
+    crate::folders::user_name_of(uid).unwrap_or_else(|| uid.to_string())
 }
 
 #[cfg(windows)]

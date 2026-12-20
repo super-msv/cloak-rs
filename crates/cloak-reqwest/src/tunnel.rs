@@ -29,6 +29,11 @@ use crate::{Obfuscation, WireGuard};
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const TCP_RX_BUFFER: usize = 256 * 1024;
 const TCP_TX_BUFFER: usize = 64 * 1024;
+/// The IP TTL (IPv6 hop limit) of what goes into a tunnel: Windows' 128,
+/// as the browsers cloak impersonates claim Windows. smoltcp's 64 is
+/// Linux's and macOS's, a mismatch a site can see. (The TCP options, in
+/// smoltcp's order and without timestamps, match no system exactly.)
+const HOP_LIMIT: u8 = 128;
 const CHUNK: usize = 16 * 1024;
 const CHANNEL_DEPTH: usize = 16;
 /// Datagrams queued between a tunnel and the entry tunnel it runs over.
@@ -38,6 +43,11 @@ const RELAY_DEPTH: usize = 256;
 pub(crate) enum Host {
     Ip(IpAddr),
     Name(String),
+    /// A name that must resolve to public addresses only: one the VPN's
+    /// resolver answers with this machine's or a private network's
+    /// address is refused (a website's name can't lead into the VPN
+    /// provider's network, or a rebinding attack anywhere private).
+    PublicName(String),
 }
 
 impl Host {
@@ -83,6 +93,13 @@ enum Cmd {
         peer: SocketAddr,
         reply: oneshot::Sender<Result<RelayEnds, String>>,
     },
+    /// Switch to this private key and preshared key (same server), with a
+    /// new handshake: after a post-quantum exchange.
+    Rekey {
+        private_key: crate::Key,
+        psk: crate::Key,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 /// Handle to a running tunnel task.
@@ -96,7 +113,9 @@ pub(crate) struct Tunnel {
 /// Dropping the writer half-closes the connection; dropping the reader
 /// closes it.
 pub struct Stream {
+    /// The writing half.
     pub tx: StreamTx,
+    /// The reading half.
     pub rx: StreamRx,
 }
 
@@ -113,6 +132,37 @@ pub struct StreamRx {
 }
 
 impl Stream {
+    /// The stream as a byte stream (for code that wants `AsyncRead` and
+    /// `AsyncWrite`), pumped by two tasks.
+    pub(crate) fn into_io(self) -> tokio::io::DuplexStream {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (ours, theirs) = tokio::io::duplex(256 * 1024);
+        let (mut read, mut write) = tokio::io::split(theirs);
+        let Stream { tx, mut rx } = self;
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                match read.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(data) = rx.recv().await {
+                if write.write_all(&data).await.is_err() {
+                    break;
+                }
+            }
+            let _ = write.shutdown().await;
+        });
+        ours
+    }
+
     /// A stream fed by something other than a tunnel: what is sent on it
     /// comes out of the receiver, and what goes into the sender is received.
     #[cfg(feature = "tor")]
@@ -167,11 +217,14 @@ impl Drop for StreamRx {
 }
 
 impl Tunnel {
-    /// Brings the tunnel up and waits for the WireGuard handshake to complete.
+    /// Brings the tunnel up and waits for the WireGuard handshake to
+    /// complete; with `quantum`, also for the post-quantum exchange the
+    /// server offers ([`crate::quantum`]), and fails if it does.
     pub async fn start(
         wg: &WireGuard,
         handshake_timeout: Duration,
         bypass: Option<&crate::Bypass>,
+        quantum: bool,
     ) -> Result<Tunnel, String> {
         if let Obfuscation::UdpOverTcp(addr) = wg.obfuscation {
             let (tx, rx) = crate::udp_over_tcp::connect(addr, handshake_timeout, bypass).await?;
@@ -181,7 +234,7 @@ impl Tunnel {
                 wake: None,
                 _entry: None,
             };
-            return Tunnel::launch(wg, Transport::Channel(tcp), handshake_timeout).await;
+            return Tunnel::launch(wg, Transport::Channel(tcp), handshake_timeout, quantum).await;
         }
         let bind: IpAddr = match wg.server {
             SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
@@ -198,7 +251,7 @@ impl Tunnel {
                 .map_err(|e| format!("keeping the tunnel off the VPN route: {e}"))?;
         }
         udp.connect(wg.server).await.map_err(|e| e.to_string())?;
-        Tunnel::launch(wg, Transport::Udp(udp), handshake_timeout).await
+        Tunnel::launch(wg, Transport::Udp(udp), handshake_timeout, quantum).await
     }
 
     /// Like [`Tunnel::start`], with this tunnel's UDP datagrams carried
@@ -209,6 +262,7 @@ impl Tunnel {
         wg: &WireGuard,
         handshake_timeout: Duration,
         entry: &Tunnel,
+        quantum: bool,
     ) -> Result<Tunnel, String> {
         let closed = || "the entry tunnel closed".to_string();
         let (reply, result) = oneshot::channel();
@@ -233,13 +287,14 @@ impl Tunnel {
             obfuscation: Obfuscation::None,
             ..wg.clone()
         };
-        Tunnel::launch(&wg, Transport::Channel(relay), handshake_timeout).await
+        Tunnel::launch(&wg, Transport::Channel(relay), handshake_timeout, quantum).await
     }
 
     async fn launch(
         wg: &WireGuard,
         transport: Transport,
         handshake_timeout: Duration,
+        quantum: bool,
     ) -> Result<Tunnel, String> {
         let (cmd, cmd_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -248,7 +303,7 @@ impl Tunnel {
         tokio::spawn(actor.run(cmd_rx, ready_tx));
 
         // On any error, dropping `cmd` stops the task.
-        match tokio::time::timeout(handshake_timeout, ready_rx).await {
+        let tunnel = match tokio::time::timeout(handshake_timeout, ready_rx).await {
             Ok(Ok(Ok(()))) => Ok(Tunnel { cmd, wake }),
             Ok(Ok(Err(e))) => Err(format!("{}: {e}", wg.remote_label())),
             _ => Err(match wg.obfuscation {
@@ -261,6 +316,56 @@ impl Tunnel {
                      or the connection was cut)"
                 ),
             }),
+        }?;
+        match (quantum, wg.quantum) {
+            (false, _) => {}
+            (true, crate::Quantum::EphemeralPeer(service)) => {
+                // The exchange's own messages need time beyond the handshake.
+                let timeout = handshake_timeout.max(Duration::from_secs(10));
+                crate::quantum::upgrade(&tunnel, wg, service, timeout)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "{}: post-quantum key exchange failed: {e}",
+                            wg.remote_label()
+                        )
+                    })?;
+                tracing::debug!(server = %wg.remote_label(), "post-quantum (ML-KEM-1024) tunnel up");
+            }
+            (true, crate::Quantum::None) => {
+                return Err(format!(
+                    "{}: the server offers no post-quantum key exchange",
+                    wg.remote_label()
+                ));
+            }
+        }
+        Ok(tunnel)
+    }
+
+    /// Switches to `private_key` and `psk` and waits for the new
+    /// handshake.
+    pub(crate) async fn rekey(
+        &self,
+        private_key: crate::Key,
+        psk: crate::Key,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let closed = || "the tunnel closed".to_string();
+        let (reply, result) = oneshot::channel();
+        self.cmd
+            .send(Cmd::Rekey {
+                private_key,
+                psk,
+                reply,
+            })
+            .map_err(|_| closed())?;
+        self.wake.notify_one();
+        match tokio::time::timeout(timeout, result).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(closed()),
+            Err(_) => {
+                Err("no handshake reply with the new keys (the server didn't take them)".into())
+            }
         }
     }
 
@@ -420,6 +525,10 @@ struct Conn {
     handle: SocketHandle,
     /// Present until the TCP handshake finishes.
     reply: Option<Reply>,
+    /// The name's other addresses, tried in turn if this one refuses, and
+    /// the port.
+    rest: Vec<IpAddr>,
+    port: u16,
     from_app: Option<mpsc::Receiver<Bytes>>,
     /// Data taken from `from_app` that the socket had no room for yet.
     pending: Option<Bytes>,
@@ -430,6 +539,8 @@ enum Purpose {
     Connect {
         name: String,
         port: u16,
+        /// Only to public addresses (see [`Host::PublicName`]).
+        public: bool,
         reply: Reply,
     },
     Probe(oneshot::Sender<bool>),
@@ -456,6 +567,13 @@ impl Query {
 struct Actor {
     transport: Transport,
     tunn: Tunn,
+    /// The server's key, and the keepalive, for a new `tunn` on rekeying.
+    peer: PublicKey,
+    keepalive: Option<u16>,
+    /// A rekey waiting for its handshake.
+    rekeyed: Option<oneshot::Sender<Result<(), String>>>,
+    /// A handshake to start (after a rekey).
+    initiate: bool,
     iface: Interface,
     device: Device,
     sockets: SocketSet<'static>,
@@ -518,6 +636,7 @@ impl Actor {
                 udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 32], vec![0; 16 * 1024]),
                 udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 32], vec![0; 16 * 1024]),
             );
+            socket.set_hop_limit(Some(HOP_LIMIT));
             socket.bind(rand::random_range(49152..=65535u16)).ok()?;
             Some((IpAddress::from(*server), sockets.add(socket)))
         });
@@ -525,6 +644,10 @@ impl Actor {
         Actor {
             transport,
             tunn,
+            peer: PublicKey::from(wg.peer_public_key.0),
+            keepalive: wg.keepalive,
+            rekeyed: None,
+            initiate: false,
             iface,
             device,
             sockets,
@@ -589,13 +712,21 @@ impl Actor {
                         let error = self.ingest(&datagram[..len]).await;
                         // A handshake response (message type 2) that fails to
                         // verify won't succeed on retry: report it now.
-                        if let (Some(e), Some(_)) = (error, &ready)
+                        if let (Some(e), Some(_)) = (&error, &ready)
                             && datagram[0] == 2
                         {
                             let _ = ready.take().unwrap().send(Err(format!(
                                 "the server answered the handshake but its reply did not \
                                  verify ({e:?}): it probably expects a preshared key, or \
                                  the configured one is wrong"
+                            )));
+                        }
+                        if let (Some(e), Some(_)) = (&error, &self.rekeyed)
+                            && datagram[0] == 2
+                        {
+                            let _ = self.rekeyed.take().unwrap().send(Err(format!(
+                                "the server's handshake reply with the new keys did not \
+                                 verify ({e:?})"
                             )));
                         }
                         match self.transport.try_recv(&mut datagram) {
@@ -606,10 +737,21 @@ impl Actor {
                     if ready.is_some() && self.tunn.stats().0.is_some() {
                         let _ = ready.take().unwrap().send(Ok(()));
                     }
+                    if self.rekeyed.is_some() && self.tunn.stats().0.is_some() {
+                        let _ = self.rekeyed.take().unwrap().send(Ok(()));
+                    }
                 }
                 _ = wake.notified() => {}
                 cmd = cmds.recv(), if cmds_open => match cmd {
-                    Some(cmd) => self.accept(cmd),
+                    Some(cmd) => {
+                        self.accept(cmd);
+                        if std::mem::take(&mut self.initiate)
+                            && let TunnResult::WriteToNetwork(packet) =
+                                self.tunn.format_handshake_initiation(&mut self.buf, false)
+                        {
+                            let _ = self.transport.send(packet).await;
+                        }
+                    }
                     None => cmds_open = false,
                 },
                 _ = timers.tick() => {
@@ -670,16 +812,39 @@ impl Actor {
 
     fn accept(&mut self, cmd: Cmd) {
         match cmd {
+            Cmd::Rekey {
+                private_key,
+                psk,
+                reply,
+            } => {
+                // A new session from scratch: nothing of the old keys' is
+                // used again, and no packet goes out before the handshake.
+                self.tunn = Tunn::new(
+                    StaticSecret::from(private_key.0),
+                    self.peer,
+                    Some(psk.0),
+                    self.keepalive,
+                    rand::random(),
+                    None,
+                );
+                self.rekeyed = Some(reply);
+                self.initiate = true;
+            }
             Cmd::Connect {
                 host: Host::Ip(addr),
                 port,
                 reply,
             } => self.open(addr, port, reply),
             Cmd::Connect {
-                host: Host::Name(name),
+                host: host @ (Host::Name(_) | Host::PublicName(_)),
                 port,
                 reply,
             } => {
+                let (name, public) = match host {
+                    Host::PublicName(name) => (name, true),
+                    Host::Name(name) => (name, false),
+                    Host::Ip(_) => unreachable!("matched above"),
+                };
                 if self.dns.is_none() {
                     // A configuration problem of this endpoint, not the name's.
                     let _ = reply.send(Err(ConnectError::Tunnel(
@@ -691,6 +856,7 @@ impl Actor {
                 let purpose = Purpose::Connect {
                     name: name.clone(),
                     port,
+                    public,
                     reply,
                 };
                 if let Err(Purpose::Connect { reply, .. }) = self.lookup(&name, qtype, purpose) {
@@ -879,12 +1045,17 @@ impl Actor {
 
     /// Acts on a lookup's outcome; `None` means the resolver never answered.
     fn finish(&mut self, purpose: Purpose, result: Option<dns::Answer>) {
-        let (name, port, reply) = match purpose {
+        let (name, port, public, reply) = match purpose {
             Purpose::Probe(reply) => {
                 let _ = reply.send(result.is_some());
                 return;
             }
-            Purpose::Connect { name, port, reply } => (name, port, reply),
+            Purpose::Connect {
+                name,
+                port,
+                public,
+                reply,
+            } => (name, port, public, reply),
         };
         let not_found = |why: &str| {
             ConnectError::Target(io::Error::new(
@@ -893,10 +1064,26 @@ impl Actor {
             ))
         };
         let error = match result {
-            Some(dns::Answer::Addresses(addrs)) => {
-                self.open(addrs[0], port, reply);
+            Some(dns::Answer::Addresses(addrs))
+                if public && addrs.iter().any(|ip| !crate::address::is_public(*ip)) =>
+            {
+                let ip = addrs.iter().find(|ip| !crate::address::is_public(**ip));
+                ConnectError::Target(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{name} resolves to {}, which is on this machine or a private network, \
+                         so it isn't connected to",
+                        ip.map(|i| i.to_string()).unwrap_or_default()
+                    ),
+                ))
+            }
+            Some(dns::Answer::Addresses(addrs)) if !addrs.is_empty() => {
+                // Every address in turn: a server that refuses on one may
+                // listen on another.
+                self.open_then(addrs[0], addrs[1..].to_vec(), port, reply);
                 return;
             }
+            Some(dns::Answer::Addresses(_)) => not_found("no addresses"),
             Some(dns::Answer::NoSuchName) => not_found("no such host (NXDOMAIN)"),
             Some(dns::Answer::NoData) => not_found(if self.dns_type == dns::TYPE_A {
                 "the name has no IPv4 address"
@@ -921,6 +1108,12 @@ impl Actor {
 
     /// Starts a TCP connection to `addr:port`.
     fn open(&mut self, addr: IpAddr, port: u16, reply: Reply) {
+        self.open_then(addr, Vec::new(), port, reply)
+    }
+
+    /// Starts a TCP connection to `addr:port`, then to each of `rest` in
+    /// turn while they refuse.
+    fn open_then(&mut self, addr: IpAddr, mut rest: Vec<IpAddr>, port: u16, reply: Reply) {
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; TCP_RX_BUFFER]),
             tcp::SocketBuffer::new(vec![0; TCP_TX_BUFFER]),
@@ -928,10 +1121,15 @@ impl Actor {
         // Give up on a peer that stops acknowledging data.
         socket.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
         socket.set_nagle_enabled(false);
+        socket.set_hop_limit(Some(HOP_LIMIT));
 
         self.next_port = self.next_port.checked_add(1).unwrap_or(49152);
         let remote = (IpAddress::from(addr), port);
         if let Err(e) = socket.connect(self.iface.context(), remote, self.next_port) {
+            if !rest.is_empty() {
+                let next = rest.remove(0);
+                return self.open_then(next, rest, port, reply);
+            }
             let e = io::Error::new(io::ErrorKind::AddrNotAvailable, format!("{addr}: {e}"));
             let _ = reply.send(Err(ConnectError::Target(e)));
             return;
@@ -939,6 +1137,8 @@ impl Actor {
         self.conns.push(Conn {
             handle: self.sockets.add(socket),
             reply: Some(reply),
+            rest,
+            port,
             from_app: None,
             pending: None,
             to_app: None,
@@ -957,6 +1157,7 @@ impl Actor {
             progress = true;
         }
 
+        let mut retry: Vec<(IpAddr, Vec<IpAddr>, u16, Reply)> = Vec::new();
         let mut i = 0;
         while i < self.conns.len() {
             let conn = &mut self.conns[i];
@@ -970,6 +1171,12 @@ impl Actor {
                         continue;
                     }
                     State::SynSent | State::SynReceived => socket.abort(),
+                    State::Closed | State::TimeWait if !conn.rest.is_empty() => {
+                        // Refused here: the name's next address.
+                        let mut rest = std::mem::take(&mut conn.rest);
+                        let next = rest.remove(0);
+                        retry.push((next, rest, conn.port, reply));
+                    }
                     State::Closed | State::TimeWait => {
                         // Our socket gives up long after the pool's connect timeout,
                         // so closing here means the destination reset us.
@@ -1081,7 +1288,88 @@ impl Actor {
                 i += 1;
             }
         }
+        for (addr, rest, port, reply) in retry {
+            self.open_then(addr, rest, port, reply);
+            progress = true;
+        }
 
         progress
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On Mullvad's relays a handshake with the parent key unloads the
+    /// ephemeral peer. After a post-quantum rekey, every handshake the
+    /// tunnel makes, the first and any resend, is the ephemeral key's: the
+    /// relay's parent peer can't take one, its ephemeral peer can.
+    #[tokio::test]
+    async fn after_a_rekey_no_handshake_uses_the_parent_key() {
+        let relay = StaticSecret::from([1u8; 32]);
+        let parent = [2u8; 32];
+        let ephemeral = [3u8; 32];
+        let psk = [4u8; 32];
+        let wg = WireGuard {
+            private_key: crate::Key(parent),
+            peer_public_key: crate::Key(PublicKey::from(&relay).to_bytes()),
+            preshared_key: None,
+            server: "192.0.2.1:51820".parse().unwrap(),
+            addresses: vec!["10.64.0.2".parse().unwrap()],
+            dns: vec![],
+            mtu: 1420,
+            keepalive: Some(25),
+            obfuscation: Obfuscation::None,
+            quantum: crate::Quantum::None,
+        };
+        let (tx, _sent) = mpsc::channel(16);
+        let (_incoming, rx) = mpsc::channel(16);
+        let channel = Channel {
+            tx,
+            rx,
+            wake: None,
+            _entry: None,
+        };
+        let mut actor = Actor::new(&wg, Transport::Channel(channel), Arc::new(Notify::new()));
+
+        fn initiation(actor: &mut Actor, force: bool) -> Vec<u8> {
+            match actor
+                .tunn
+                .format_handshake_initiation(&mut actor.buf, force)
+            {
+                TunnResult::WriteToNetwork(p) => p.to_vec(),
+                _ => panic!("no handshake initiation"),
+            }
+        }
+        // Whether the relay's peer for `key` (with `psk`) answers `packet`.
+        let takes = |key: [u8; 32], psk: Option<[u8; 32]>, packet: &[u8]| {
+            let peer = PublicKey::from(&StaticSecret::from(key));
+            let mut side = Tunn::new(relay.clone(), peer, psk, None, 9, None);
+            let mut buf = vec![0u8; 2048];
+            matches!(
+                side.decapsulate(None, packet, &mut buf),
+                TunnResult::WriteToNetwork(_)
+            )
+        };
+
+        let before = initiation(&mut actor, false);
+        assert!(takes(parent, None, &before), "before: the parent's");
+
+        let (reply, _result) = oneshot::channel();
+        actor.accept(Cmd::Rekey {
+            private_key: crate::Key(ephemeral),
+            psk: crate::Key(psk),
+            reply,
+        });
+        assert!(actor.initiate, "the rekey starts a handshake");
+        for force in [false, true, true] {
+            let packet = initiation(&mut actor, force);
+            assert!(
+                !takes(parent, None, &packet),
+                "a handshake with the parent key"
+            );
+            assert!(takes(ephemeral, Some(psk), &packet));
+        }
     }
 }

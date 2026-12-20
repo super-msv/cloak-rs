@@ -4,13 +4,17 @@
 //!
 //! Each mailbox object is named by a hash of its ID ([`box_name`]), and
 //! that hash is all the storage count ([`Quota`]) ever sees. Bytes are
-//! counted as they arrive, against the storage count and the sending
-//! client's daily budget (`crate::limit`), so unfinished uploads count too.
+//! counted as they arrive, against the storage count (so unfinished
+//! uploads count too) and the mailbox's own minute: each mailbox takes so
+//! many items and bytes a minute from everyone together, fewer under load
+//! (`crate::guard::Level`), so a known mailbox can't be flooded from many
+//! places. Nothing is counted per sender.
 
 use serde::Deserialize;
 use worker::*;
 
-use crate::limit::{self, CLIENT_HEADER, hex};
+use crate::guard::Bucket;
+use crate::{hex, load};
 
 /// Largest item, and most a mailbox holds: as in cloak-send's relay.
 const ITEM_MAX: i64 = 32 << 20;
@@ -18,9 +22,6 @@ const WATCH: &str = "watch";
 const NEW: &str = r#"{"new":true}"#;
 const MAILBOX_MAX: i64 = 64 << 20;
 const MAILBOX_ITEMS: i64 = 100;
-/// Most all mailboxes together hold (the free plan allows 5 GB): past it,
-/// the biggest mailbox's oldest items are dropped.
-const STORAGE_MAX: i64 = 4 << 30;
 /// How long complete and unfinished items are kept (milliseconds).
 const KEEP: i64 = 7 * 24 * 3600 * 1000;
 const UNFINISHED: i64 = 3600 * 1000;
@@ -45,7 +46,7 @@ pub fn parse_path(path: &str) -> Option<String> {
 /// The name of mailbox `id`'s object: a hash, so neither the object nor
 /// the storage count keeps the ID itself.
 pub fn box_name(id: &str) -> String {
-    limit::hash("cloak relay mailbox v1", id.as_bytes())
+    crate::hash("cloak relay mailbox v1", id.as_bytes())
 }
 
 fn valid_item(id: &str) -> bool {
@@ -62,9 +63,7 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn now() -> i64 {
-    Date::now().as_millis() as i64
-}
+use crate::now;
 
 fn int(v: &SqlStorageValue) -> i64 {
     match v {
@@ -82,10 +81,8 @@ fn string(v: Option<&SqlStorageValue>) -> Option<String> {
 }
 
 const OK: &str = r#"{"ok":true}"#;
-const OVER_UP: &str = "your address has put too much into mailboxes today; try again tomorrow";
-const OVER_DOWN: &str =
-    "your address has fetched too much from mailboxes today; try again tomorrow";
-const BUSY: &str = "the relay is busy; try again later";
+const MAILBOX_BUSY: &str = "this mailbox is taking in too much right now (the relay limits \
+     each one): try again in a minute";
 const FULL: &str = "the relay is full; try again later";
 
 fn error(e: &str) -> String {
@@ -144,7 +141,46 @@ impl Mailbox {
             "CREATE INDEX IF NOT EXISTS chunks_item ON chunks (item, seq)",
             None,
         )?;
+        // What this mailbox took in this minute: items and bytes.
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS rate (kind TEXT PRIMARY KEY, used REAL NOT NULL, \
+             at INTEGER NOT NULL)",
+            None,
+        )?;
         Ok(())
+    }
+
+    /// Takes `amount` of this mailbox's minute of `kind` ("items" or
+    /// "bytes"), at the isolate's last known level; false if it's used up.
+    /// Awaits nothing, so messages are handled in order.
+    fn take(&self, kind: &str, amount: f64) -> Result<bool> {
+        let level = load::cached();
+        let per_minute = if kind == "items" {
+            level.mailbox_items()
+        } else {
+            level.mailbox_bytes()
+        };
+        let row = self.rows(
+            "SELECT used, at FROM rate WHERE kind = ?",
+            vec![kind.into()],
+        )?;
+        let mut bucket = match row.first() {
+            Some(r) => Bucket {
+                used: match r.first() {
+                    Some(SqlStorageValue::Float(f)) => *f,
+                    Some(v) => int(v) as f64,
+                    None => 0.0,
+                },
+                at: r.get(1).map(int).unwrap_or(0),
+            },
+            None => Bucket::default(),
+        };
+        let ok = bucket.take(now(), amount, per_minute);
+        self.sql().exec(
+            "INSERT OR REPLACE INTO rate (kind, used, at) VALUES (?, ?, ?)",
+            vec![kind.into(), bucket.used.into(), bucket.at.into()],
+        )?;
+        Ok(ok)
     }
 
     fn rows(
@@ -290,12 +326,7 @@ impl Mailbox {
         ))
     }
 
-    /// The key of the client on `ws` (see `crate::limit`).
-    fn client(ws: &WebSocket) -> Option<String> {
-        ws.deserialize_attachment().ok().flatten()
-    }
-
-    async fn chunk(&self, ws: &WebSocket, data: &[u8]) -> Result<Option<String>> {
+    async fn chunk(&self, data: &[u8]) -> Result<Option<String>> {
         if data.len() < 16 {
             return Ok(Some(error("bad chunk")));
         }
@@ -310,6 +341,11 @@ impl Mailbox {
             return Ok(None); // dropped earlier: already answered
         };
         let len = (data.len() - 16) as i64;
+        load::passed(len as u64);
+        if !self.take("bytes", len as f64)? {
+            self.delete(&id).await?;
+            return Ok(Some(error(MAILBOX_BUSY)));
+        }
         let room = if size + len > ITEM_MAX {
             None
         } else {
@@ -338,27 +374,6 @@ impl Mailbox {
         if ahead == 0 {
             return Ok(None);
         }
-        let allowed = match Self::client(ws) {
-            Some(client) => limit::charge(&self.env, &client, true, ahead).await,
-            None => Ok(false),
-        };
-        let refused = match allowed {
-            Ok(true) => None,
-            Ok(false) => Some(OVER_UP),
-            Err(e) => {
-                console_warn!("limiter: {e}");
-                Some(BUSY)
-            }
-        };
-        if let Some(e) = refused {
-            // Not counted by the storage count yet: dropping it is enough.
-            self.sql().exec(
-                "UPDATE items SET counted = counted - ? WHERE id = ?",
-                vec![ahead.into(), id.clone().into()],
-            )?;
-            self.delete(&id).await?;
-            return Ok(Some(error(e)));
-        }
         self.tell_quota("add", &id, ahead, created).await;
         // The count may have dropped this very item to stay under the
         // relay's limit (and then forgot it); if it went some other way
@@ -374,6 +389,18 @@ impl Mailbox {
     }
 
     async fn command(&self, ws: &WebSocket, c: Command) -> Result<()> {
+        if c.op == "put"
+            && valid_item(&c.id)
+            && self
+                .rows(
+                    "SELECT 1 FROM items WHERE id = ?",
+                    vec![c.id.clone().into()],
+                )?
+                .is_empty()
+            && !self.take("items", 1.0)?
+        {
+            return ws.send_with_str(error(MAILBOX_BUSY));
+        }
         if c.op != "list" && !valid_item(&c.id) {
             return ws.send_with_str(error("bad item id"));
         }
@@ -446,18 +473,7 @@ impl Mailbox {
                 let Some(size) = row.first().map(|r| int(&r[0])) else {
                     return ws.send_with_str(error("no such item"));
                 };
-                let allowed = match Self::client(ws) {
-                    Some(client) => limit::charge(&self.env, &client, false, size).await,
-                    None => Ok(false),
-                };
-                match allowed {
-                    Ok(true) => {}
-                    Ok(false) => return ws.send_with_str(error(OVER_DOWN)),
-                    Err(e) => {
-                        console_warn!("limiter: {e}");
-                        return ws.send_with_str(error(BUSY));
-                    }
-                }
+                load::passed(size.max(0) as u64);
                 for row in self.rows(
                     "SELECT data FROM chunks WHERE item = ? ORDER BY seq",
                     vec![id.into()],
@@ -505,6 +521,8 @@ impl DurableObject for Mailbox {
                 vec![box_name(&id).into()],
             )?;
         }
+        // Brings the isolate's level up to date for the limits below.
+        load::level(&self.env).await;
         let pair = WebSocketPair::new()?;
         // `?watch`: told `{"new":true}` when an item arrives, nothing else
         // (an idle socket hibernates, so watching costs nothing).
@@ -513,10 +531,6 @@ impl DurableObject for Mailbox {
                 .accept_websocket_with_tags(&pair.server, &[WATCH]);
         } else {
             self.state.accept_web_socket(&pair.server);
-            // Kept with the socket only, to charge the client's budget.
-            if let Some(client) = req.headers().get(CLIENT_HEADER)? {
-                pair.server.serialize_attachment(client)?;
-            }
         }
         Response::from_websocket(pair.client)
     }
@@ -532,18 +546,21 @@ impl DurableObject for Mailbox {
         }
         match message {
             WebSocketIncomingMessage::Binary(data) => {
-                if let Some(reply) = self.chunk(&ws, &data).await? {
+                if let Some(reply) = self.chunk(&data).await? {
                     ws.send_with_str(reply)?;
                 }
-                Ok(())
             }
             WebSocketIncomingMessage::String(text) => {
                 match serde_json::from_str::<Command>(&text) {
-                    Ok(c) => self.command(&ws, c).await,
-                    Err(_) => ws.send_with_str(error("bad command")),
+                    Ok(c) => self.command(&ws, c).await?,
+                    Err(_) => ws.send_with_str(error("bad command"))?,
                 }
             }
         }
+        // Reports what was counted, at most once a second, and refreshes
+        // the level: after this message is done with.
+        load::level(&self.env).await;
+        Ok(())
     }
 
     async fn websocket_close(
@@ -727,12 +744,16 @@ impl DurableObject for Quota {
                     .var("STORAGE_MAX")
                     .ok()
                     .and_then(|v| v.to_string().parse().ok())
-                    .unwrap_or(STORAGE_MAX);
+                    .unwrap_or(load::STORAGE_MAX);
                 self.evict(max).await?;
             }
             "/remove" => self.remove(&mailbox, &item)?,
             _ => return Response::error("not found", 404),
         }
+        // What all mailboxes hold now, for the load.
+        let total = self.rows("SELECT COALESCE(SUM(size), 0) FROM boxes", vec![])?;
+        load::stored(total.first().map(|r| int(&r[0])).unwrap_or(0).max(0) as u64);
+        load::level(&self.env).await;
         Response::ok("")
     }
 }

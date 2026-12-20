@@ -40,6 +40,8 @@ mod imp {
         ) -> Result<Listener, String> {
             let sock = runtime_dir.join(SOCKET);
             let _ = std::fs::remove_file(&sock);
+            // Before the socket: one without it is an older daemon's.
+            crate::notice::record_pid(runtime_dir);
             let listener =
                 UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
             restrict(&sock, group, user)?;
@@ -54,6 +56,7 @@ mod imp {
     /// Removes the socket after the daemon stops.
     pub fn remove(runtime_dir: &Path) {
         let _ = std::fs::remove_file(runtime_dir.join(SOCKET));
+        let _ = std::fs::remove_file(runtime_dir.join(crate::notice::PID_FILE));
     }
 
     fn restrict(path: &Path, group: Option<&str>, user: Option<&str>) -> Result<(), String> {
@@ -62,26 +65,15 @@ mod imp {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
             .map_err(|e| e.to_string())?;
         if let Some(user) = user {
-            let c = std::ffi::CString::new(user).map_err(|_| "bad control user".to_string())?;
-            // SAFETY: getpwnam with a valid C string; read at once.
-            let pw = unsafe { libc::getpwnam(c.as_ptr()) };
-            if pw.is_null() {
-                return Err(format!("--control-user: no user named `{user}`"));
-            }
-            let uid = unsafe { (*pw).pw_uid };
+            let uid = crate::folders::find_user(user)?
+                .ok_or_else(|| format!("--control-user: no user named `{user}`"))?;
             std::os::unix::fs::chown(path, Some(uid), None).map_err(|e| e.to_string())?;
             if let Some(parent) = path.parent() {
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
             }
         }
         if let Some(group) = group {
-            let c = std::ffi::CString::new(group).map_err(|_| "bad control_group".to_string())?;
-            // SAFETY: getgrnam with a valid C string; read at once.
-            let gr = unsafe { libc::getgrnam(c.as_ptr()) };
-            if gr.is_null() {
-                return Err(format!("control_group: no group named `{group}`"));
-            }
-            let gid = unsafe { (*gr).gr_gid };
+            let gid = crate::folders::group_id(group)?;
             std::os::unix::fs::chown(path, Some(0), Some(gid)).map_err(|e| e.to_string())?;
             // The directory must be reachable too.
             if let Some(parent) = path.parent() {
@@ -123,10 +115,114 @@ mod imp {
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
-                other => return other,
+                other => return other.and_then(trusted),
             }
         }
-        ClientOptions::new().open(&name)
+        ClientOptions::new().open(&name).and_then(trusted)
+    }
+
+    /// Refuses a pipe someone else made under cloak-vpn's name (while it
+    /// wasn't running) to pass off fake status or collect requests: it
+    /// must belong to SYSTEM or an administrator, and so must the process
+    /// serving it, as far as this user may look.
+    fn trusted(pipe: NamedPipeClient) -> io::Result<NamedPipeClient> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+        use windows_sys::Win32::Security::{
+            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        };
+        use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+        let handle = pipe.as_raw_handle() as HANDLE;
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: an open pipe handle and valid out pointers; `sd` is freed
+        // below and `owner` points into it.
+        let err = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        let owner_ok = crate::folders::privileged(owner);
+        // SAFETY: allocated by GetSecurityInfo.
+        unsafe { LocalFree(sd) };
+
+        let mut pid = 0u32;
+        // SAFETY: an open pipe handle.
+        if unsafe { GetNamedPipeServerProcessId(handle, &mut pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if !owner_ok || server_privileged(pid) == Some(false) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the control pipe wasn't made by cloak-vpn (an ordinary program holds its \
+                 name): not trusting it. Restart the computer so cloak-vpn's service \
+                 gets the name first",
+            ));
+        }
+        Ok(pipe)
+    }
+
+    /// Whether process `pid` runs as SYSTEM or elevated; `None` if this
+    /// user can't look (other users' processes, SYSTEM's own token).
+    fn server_privileged(pid: u32) -> Option<bool> {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, IsWellKnownSid, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+            TokenElevation, TokenUser, WinLocalSystemSid,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: plain calls; every handle opened is closed below.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let mut token: HANDLE = std::ptr::null_mut();
+            let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
+            CloseHandle(process);
+            if !opened {
+                return None;
+            }
+            // Room for a TOKEN_USER and its SID, aligned for it.
+            let mut user = [0u64; 16];
+            let mut len = 0u32;
+            let system = GetTokenInformation(
+                token,
+                TokenUser,
+                user.as_mut_ptr().cast(),
+                std::mem::size_of_val(&user) as u32,
+                &mut len,
+            ) != 0
+                && IsWellKnownSid(
+                    (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+                    WinLocalSystemSid,
+                ) != 0;
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let elevated = GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            ) != 0
+                && elevation.TokenIsElevated != 0;
+            CloseHandle(token);
+            Some(system || elevated)
+        }
     }
 
     /// Named pipes take one client per instance: a fresh instance waits

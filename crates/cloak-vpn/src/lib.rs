@@ -1,17 +1,37 @@
-//! `cloak-vpn`: the whole system's traffic through rotating VPN tunnels,
-//! with per-host, per-program and per-user rules, DNS blocking (ads,
-//! trackers, GAFAM, …) and a live monitor. Linux, macOS and Windows.
+#![doc = include_str!("../README.md")]
+//!
+//! # The library
+//!
+//! This crate is mainly a program. Its library is what the `cloak`
+//! command and the desktop app build on: [`main_from`] runs the command
+//! line, and [`config`] is the `vpn.toml` format. The other modules are
+//! shared with those programs and hidden here; they change with them.
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
+pub mod apps;
 pub mod config;
+#[doc(hidden)]
 pub mod control;
+#[doc(hidden)]
 pub mod daemon;
+#[doc(hidden)]
 pub mod doctor;
 mod folders;
+#[doc(hidden)]
 pub mod ipc;
+#[doc(hidden)]
+pub mod leaks;
+#[doc(hidden)]
 pub mod monitor;
+pub mod notice;
+#[doc(hidden)]
 pub mod procinfo;
 pub mod profiles;
+pub mod rescue;
+#[doc(hidden)]
 pub mod service;
+#[doc(hidden)]
 pub mod system;
 
 use std::ffi::OsString;
@@ -25,14 +45,51 @@ use clap::{Parser, Subcommand};
 
 use crate::config::Config;
 use crate::control::{Request, What, parse_duration};
+pub use crate::notice::{Notice, kill_switch_notice, print_notice};
+
+/// `help kill-switch` (or `help offline`) among `args` (after the program
+/// name): everything about getting unstuck, offline.
+pub fn kill_switch_help(args: &[OsString]) -> Option<String> {
+    match args {
+        [help, topic] if help == "help" && (topic == "kill-switch" || topic == "offline") => {
+            Some(rescue::help_text(rescue::Os::this()))
+        }
+        _ => None,
+    }
+}
+
+/// The daemon itself, and the boot-time block (`up --foreground`, `service
+/// run`, `service hold`): no notice, they're what fixes it.
+pub fn is_service_run(args: &[OsString]) -> bool {
+    let has = |w: &str| args.iter().any(|a| a == w);
+    (has("up") && has("--foreground")) || (has("service") && (has("run") || has("hold")))
+}
+
+/// Commands where the notice also says the kill switch is on when all is
+/// well: the bare command, help, `status`.
+pub fn shows_healthy_notice(args: &[OsString]) -> bool {
+    let mut words = args.iter().filter_map(|a| a.to_str());
+    let first = loop {
+        match words.next() {
+            Some("--config") => {
+                words.next();
+            }
+            Some(a) if a.starts_with("--config=") => {}
+            other => break other,
+        }
+    };
+    first.is_none_or(|a| matches!(a, "help" | "-h" | "--help" | "status"))
+}
 
 static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-/// The configuration file in use.
+/// The configuration file in use: `--config`, else `CLOAK_VPN_CONFIG`
+/// (so `cloak doctor` reads the same one), else the usual place.
 pub fn config_path() -> PathBuf {
     CONFIG_PATH
         .get()
         .cloned()
+        .or_else(|| std::env::var_os("CLOAK_VPN_CONFIG").map(PathBuf::from))
         .unwrap_or_else(config::default_path)
 }
 
@@ -54,6 +111,7 @@ pub fn config_path() -> PathBuf {
         cloak-vpn set --country ch            exit in Switzerland from now on\n  \
         cloak-vpn pause blocking 10m          a site is broken? unblock for 10 minutes\n  \
         cloak-vpn allow example.com --for 1h  or just for that site\n  \
+        cloak-vpn app firefox --profile ch    one app through its own VPN profile\n  \
         cloak-vpn monitor github              watch connections that mention github"
 )]
 struct Cli {
@@ -92,9 +150,10 @@ enum Command {
         /// passes on when they were changed while the VPN was off).
         #[arg(long, value_name = "FILE")]
         runtime: Option<PathBuf>,
-        /// Read the key that opens the encrypted credentials from this file
-        /// or pipe (`-`: standard input), as hex: root can't open the
-        /// keychain they're kept in, so whoever starts it hands it over.
+        /// Read the key that opens the encrypted VPN credentials (and
+        /// nothing else in the folder) from this file or pipe (`-`:
+        /// standard input), as hex: root can't open the keychain the
+        /// folder's key is kept in, so whoever starts it hands this over.
         #[arg(long, value_name = "FILE", requires = "credentials")]
         key_from: Option<PathBuf>,
     },
@@ -105,9 +164,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Change VPN options while running, e.g. `set --country ch`. Any option
-    /// of the cloak tools works (--provider, --strategy, --sticky, …).
-    /// Changes last across restarts until `reset`.
+    /// Change VPN options while running, e.g. `set --country ch`. Options
+    /// that choose servers work (--country, --provider, --entry,
+    /// --obfuscate, --strategy, --sticky, a provider's --…-country,
+    /// …); credentials and keys don't (put those in /etc/cloak). Changes
+    /// last across restarts until `reset`.
     #[command(disable_help_flag = true)]
     Set {
         /// Only change this profile (default: every profile in use).
@@ -116,7 +177,7 @@ enum Command {
         /// Where unmatched connections go: a profile, "direct" or "block".
         #[arg(long, value_name = "ROUTE")]
         route: Option<String>,
-        #[arg(long, action = clap::ArgAction::HelpLong)]
+        #[arg(short = 'h', long, action = clap::ArgAction::HelpLong)]
         help: Option<bool>,
         /// VPN options, as for cloak-tunnel: --country ch, --provider mullvad, …
         #[arg(
@@ -179,6 +240,44 @@ enum Command {
         #[arg(long)]
         uid: Option<u32>,
     },
+    /// Route one app: through a VPN profile, directly (around the VPN, an
+    /// explicit opt-in) or blocked. `app list` shows your apps, `app
+    /// running` the apps running now.
+    #[command(after_help = "Examples:\n  \
+        cloak-vpn app firefox --profile ch          Firefox exits in Switzerland\n  \
+        cloak-vpn app flatpak:com.spotify.Client --block\n  \
+        cloak-vpn app /opt/game/game --direct       around the VPN, from your own address\n  \
+        cloak-vpn app firefox --remove              back to the rules and the default\n  \
+        cloak-vpn app list                          your apps and where they go\n  \
+        cloak-vpn app running                       apps running now, to pick from\n\n\
+        An app is recognised by its executable's path and its SHA-256, so a renamed or \
+        copied binary is still blocked; flatpak and snap apps by their id (Linux), .app \
+        bundles by their bundle id (macOS). A direct app goes direct only while its \
+        binary is the one you opted in; once it changes (an update), it goes through \
+        the VPN until you add it again.")]
+    App {
+        /// A name (`firefox`), a path, `flatpak:ID`, `snap:NAME`,
+        /// `bundle:ID` or an `.app`; or `list`, `running`.
+        app: String,
+        /// Through this VPN profile.
+        #[arg(long, value_name = "NAME", group = "route")]
+        profile: Option<String>,
+        /// Through the VPN (the default profile).
+        #[arg(long, group = "route")]
+        vpn: bool,
+        /// Directly, from your own address, around the VPN.
+        #[arg(long, group = "route")]
+        direct: bool,
+        /// Blocked: nothing it sends gets out.
+        #[arg(long, group = "route")]
+        block: bool,
+        /// Take it off the list: rules and the default route decide again.
+        #[arg(long, group = "route")]
+        remove: bool,
+        /// Print JSON (with `list` and `running`).
+        #[arg(long)]
+        json: bool,
+    },
     /// Watch connections and blocked lookups live. Patterns filter like
     /// grep: words match anywhere, `*` is a wildcard, `!word` excludes.
     Monitor {
@@ -236,6 +335,11 @@ enum ServiceAction {
     /// Internal: what the Windows service manager runs.
     #[command(hide = true)]
     Run,
+    /// Internal: the boot-time block, run before the network starts. Puts
+    /// the kill switch up on its own (if it's on in the configuration)
+    /// until cloak-vpn is up; `cloak down` lifts it.
+    #[command(hide = true)]
+    Hold,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy)]
@@ -259,6 +363,10 @@ impl From<WhatArg> for What {
 /// command line again from the current executable (empty for `cloak-vpn`
 /// itself, `["vpn"]` inside `cloak`).
 pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
+    if let Some(text) = kill_switch_help(args.get(1..).unwrap_or_default()) {
+        print!("{text}");
+        return ExitCode::SUCCESS;
+    }
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(e) => e.exit(),
@@ -293,7 +401,7 @@ pub fn main_from(args: Vec<OsString>, reexec: &[&str]) -> ExitCode {
         } = &cli.command
         {
             match read_key(from) {
-                Ok(k) => cloak_reqwest::vault::set_key(dir, k),
+                Ok(k) => cloak_reqwest::vault::set_vpn_key(dir, k),
                 Err(e) => {
                     eprintln!("cloak-vpn: {e}");
                     return ExitCode::from(1);
@@ -418,9 +526,29 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
         }
         Command::Down => down().await,
         Command::Status { json } => {
-            let r = control::request(&runtime_dir(), &Request::Status)
-                .await
-                .map_err(|e| e.to_string())?;
+            let dir = runtime_dir();
+            let r = match control::request(&dir, &Request::Status).await {
+                Ok(r) => r,
+                Err(e) => {
+                    // Also for those who can't read its record, or use a
+                    // socket left by a crash.
+                    let held = (system::leftover(&dir).is_some()
+                        && e.kind() != io::ErrorKind::PermissionDenied)
+                        || notice::detect(&dir).await == Some(Notice::Held);
+                    return Err(if held {
+                        format!(
+                            "cloak-vpn isn't running, but its kill switch is on: nothing gets out \
+                             around the VPN (the local network still works). Start it with `{}` \
+                             (its log says what stopped it), or lift the kill switch with `{}` \
+                             (traffic then goes out directly). `cloak help kill-switch` has more.",
+                            rescue::Os::this().admin("up"),
+                            rescue::Os::this().admin("down"),
+                        )
+                    } else {
+                        e.to_string()
+                    });
+                }
+            };
             if json {
                 println!(
                     "{}",
@@ -491,6 +619,26 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
             .await
         }
         Command::Monitor { patterns, json } => monitor::run(&runtime_dir(), patterns, json).await,
+        Command::App {
+            app,
+            profile,
+            vpn,
+            direct,
+            block,
+            remove,
+            json,
+        } => {
+            let route = if direct {
+                Some(cloak_policy::rules::DIRECT.to_string())
+            } else if block {
+                Some(cloak_policy::rules::BLOCK.to_string())
+            } else if vpn {
+                Some(config::DEFAULT_PROFILE.to_string())
+            } else {
+                profile
+            };
+            app_command(&app, route, remove, json).await
+        }
         Command::Reload => ask(Request::Reload).await,
         Command::Setup => setup().map(|_| ()),
         Command::Service { action } => {
@@ -508,11 +656,30 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
                                 .into(),
                         );
                     }
-                    service::install(reexec, &path)?
+                    let text = service::install(reexec, &path)?;
+                    match rescue::write_files() {
+                        Ok(file) => format!(
+                            "{text}\nIf the kill switch ever blocks the internet: \
+                             `cloak help kill-switch`, also in {}",
+                            file.display()
+                        ),
+                        Err(e) => format!("{text}\nwarning: {e}"),
+                    }
                 }
                 ServiceAction::Uninstall => {
                     need_root()?;
-                    service::uninstall()?
+                    let text = service::uninstall()?;
+                    // A kill switch held at boot, or by a run that stopped
+                    // badly, goes with the service.
+                    let dir = runtime_dir();
+                    if !control::is_up(&dir).await
+                        && let Some(state) = system::leftover(&dir)
+                    {
+                        for w in system::down(&state, &dir) {
+                            eprintln!("cloak-vpn: {w}");
+                        }
+                    }
+                    text
                 }
                 ServiceAction::Status => if service::installed() {
                     "cloak-vpn is installed as a service and starts at boot"
@@ -521,6 +688,10 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
                 }
                 .into(),
                 ServiceAction::Run => unreachable!("handled before the runtime starts"),
+                ServiceAction::Hold => {
+                    need_root()?;
+                    hold_at_boot().await?
+                }
             };
             println!("{text}");
             Ok(())
@@ -553,6 +724,185 @@ async fn run(command: Command, reexec: &[&str]) -> Result<(), String> {
     }
 }
 
+/// `cloak-vpn app`: through the running daemon, or, while it's off, in
+/// the changes it starts with (as root).
+async fn app_command(
+    app: &str,
+    route: Option<String>,
+    remove: bool,
+    json: bool,
+) -> Result<(), String> {
+    use cloak_reqwest::style::{self, Colors};
+    let colors = Colors::for_terminal(io::stdout().is_terminal());
+    let config = Config::load(&config_path())?;
+    let dir = config.network.runtime_dir.clone();
+    let up = control::is_up(&dir).await;
+    let list = || async {
+        if up {
+            control::request(&dir, &Request::Apps)
+                .await
+                .map(|r| r.data)
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(daemon::app_list(&config, &daemon::Runtime::load(&config)))
+        }
+    };
+    let paint = |route: &str, text: &str| match route {
+        cloak_policy::rules::DIRECT => style::tint(text, style::WARNING, colors),
+        cloak_policy::rules::BLOCK => style::tint(text, style::BLOCK, colors),
+        _ => text.to_string(),
+    };
+    match (app, &route, remove) {
+        ("list", None, false) => {
+            let list = list().await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&list).unwrap_or_default()
+                );
+                return Ok(());
+            }
+            let text = daemon::apps_text(&list);
+            let routes: Vec<&str> = list
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| a["route"].as_str().unwrap_or(""))
+                .collect();
+            for (i, line) in text.lines().enumerate() {
+                println!("{}", paint(routes.get(i).copied().unwrap_or(""), line));
+            }
+            if !up {
+                println!(
+                    "{}",
+                    style::dim(
+                        "(cloak-vpn isn't running: these apply when it starts)",
+                        colors
+                    )
+                );
+            }
+            Ok(())
+        }
+        ("running", None, false) => {
+            let running = apps::running();
+            let mine = list().await.unwrap_or_default();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&running).unwrap_or_default()
+                );
+                return Ok(());
+            }
+            let mut out = io::stdout().lock();
+            for r in &running {
+                let route = mine.as_array().into_iter().flatten().find(|a| {
+                    a["path"].as_str() == Some(r.path.as_str())
+                        || (r.id.is_some() && a["id"].as_str() == r.id.as_deref())
+                });
+                let route = route.and_then(|a| a["route"].as_str()).unwrap_or("");
+                let tag = match route {
+                    "" => String::new(),
+                    r => format!(" → {}", paint(r, r)),
+                };
+                let line = format!(
+                    "{:<20} {}{}",
+                    r.name,
+                    style::dim(r.id.as_deref().unwrap_or(&r.path), colors),
+                    tag
+                );
+                use std::io::Write;
+                if writeln!(out, "{line}").is_err() {
+                    break; // e.g. `| head`
+                }
+            }
+            Ok(())
+        }
+        (_, None, false) => {
+            let list = list().await?;
+            let found = list
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|a| a["name"].as_str() == Some(app) || a["id"].as_str() == Some(app));
+            match found {
+                Some(a) => {
+                    let route = a["route"].as_str().unwrap_or("");
+                    println!("{} {}", app, paint(route, &apps::route_words(route)));
+                    Ok(())
+                }
+                None => {
+                    println!(
+                        "{app} has no route of its own: rules and the default decide \
+                         (`cloak explain HOST --program PATH` says where a connection goes)"
+                    );
+                    Ok(())
+                }
+            }
+        }
+        _ => {
+            let request = if remove {
+                Request::AppRemove {
+                    name: app.to_string(),
+                }
+            } else {
+                let route = route.expect("a route");
+                Request::App {
+                    app: apps::resolve(app, &route)?,
+                }
+            };
+            let text = if up {
+                let r = control::request(&dir, &request)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !r.ok {
+                    return Err(r.text);
+                }
+                r.text
+            } else {
+                if !is_admin() {
+                    return Err(format!(
+                        "cloak-vpn isn't running: start it (`{}`), or run this as \
+                         {} to keep it for when it starts",
+                        rescue::Os::this().admin("up"),
+                        if cfg!(windows) {
+                            "Administrator"
+                        } else {
+                            "root"
+                        }
+                    ));
+                }
+                let mut runtime = daemon::Runtime::load(&config);
+                let text = runtime.change(&config, request.clone())?;
+                runtime.adopt(&config)?;
+                format!("{text} (when cloak-vpn starts)")
+            };
+            let first = text.lines().next().unwrap_or_default();
+            let route = match &request {
+                Request::App { app } => app.route.as_str(),
+                _ => "",
+            };
+            println!("{}", paint(route, first));
+            for line in text.lines().skip(1) {
+                println!("{line}");
+            }
+            if route == cloak_policy::rules::DIRECT {
+                println!(
+                    "{}",
+                    style::tint(
+                        &format!(
+                            "Websites it talks to see your real address. Undo: `cloak vpn app \
+                             {app} --vpn` or `--remove`."
+                        ),
+                        style::WARNING,
+                        colors
+                    )
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 fn need_root() -> Result<(), String> {
     if is_admin() {
         Ok(())
@@ -570,6 +920,7 @@ pub fn is_admin() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Running as root, or elevated on Windows.
 #[cfg(windows)]
 pub fn is_admin() -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -700,6 +1051,10 @@ async fn start_background(
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let log_path = dir.join("log");
+    // It names the sites you visit: root's, and control_group's to read.
+    #[cfg(unix)]
+    let log = folders::private_file(&log_path, config.control_group.as_deref())?;
+    #[cfg(not(unix))]
     let log =
         std::fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -771,6 +1126,27 @@ async fn start_background(
     ))
 }
 
+/// `service hold`: the boot-time block. Puts the kill switch up on its own
+/// if the configuration has it on and cloak isn't already up (or holding).
+async fn hold_at_boot() -> Result<String, String> {
+    let mut config = Config::load(&config_path())?;
+    daemon::Runtime::load(&config).advanced.apply(&mut config);
+    if !config.kill_switch {
+        return Ok("the kill switch is off in the configuration: nothing to hold".into());
+    }
+    let dir = config.network.runtime_dir.clone();
+    if control::is_up(&dir).await || system::leftover(&dir).is_some() {
+        return Ok("cloak-vpn is already up or holding its kill switch".into());
+    }
+    let _ = rescue::write_files();
+    system::hold_kill_switch(&config).map_err(|e| format!("holding the kill switch: {e}"))?;
+    Ok(
+        "kill switch on until cloak-vpn is up: nothing gets out around the VPN (the local \
+         network still works); `cloak down` lifts it"
+            .into(),
+    )
+}
+
 async fn up(
     default: Option<String>,
     verbose: bool,
@@ -809,24 +1185,54 @@ async fn up(
     if let Some(file) = runtime {
         daemon::Runtime::read(&file)?.adopt(&config)?;
     }
+    daemon::Runtime::load(&config).advanced.apply(&mut config);
+    // How to get unstuck, on disk, before the kill switch can block.
+    if config.kill_switch
+        && let Err(e) = rescue::write_files()
+    {
+        tracing::warn!("the kill switch's help file: {e}");
+    }
+    // A kill switch left on (by the boot-time block, or a previous run that
+    // didn't stop properly) stays on while cloak starts: cloak's own
+    // requests (server lists, logins) get through it, nothing else does.
+    let held = config.kill_switch && system::leftover(&dir).is_some();
     if let Some(state) = system::leftover(&dir) {
-        tracing::warn!("cleaning up after a previous run that didn't stop properly");
-        for w in system::down(&state, &dir) {
-            tracing::debug!("{w}");
+        if held {
+            tracing::info!("the kill switch is on: it stays on while cloak starts");
+            for w in system::down_keeping_kill_switch(&state, &dir) {
+                tracing::debug!("{w}");
+            }
+            system::hold_kill_switch(&config)
+                .map_err(|e| format!("keeping the kill switch on: {e}"))?;
+        } else {
+            tracing::warn!("cleaning up after a previous run that didn't stop properly");
+            for w in system::down(&state, &dir) {
+                tracing::debug!("{w}");
+            }
         }
     }
 
-    system::check(&config)?;
-    // Found while the network is still untouched: how cloak's own sockets
-    // get around the VPN route.
-    let bypass = system::bypass(&config).map_err(|e| format!("finding the network: {e}"))?;
-    // Servers are fetched now too.
-    let daemon = daemon::Daemon::new(config, Some(bypass.clone())).await?;
-    let config = daemon.config.read().unwrap().clone();
+    let started = async {
+        system::check(&config)?;
+        // Found while the network is still untouched: how cloak's own sockets
+        // get around the VPN route.
+        let bypass = system::bypass(&config).map_err(|e| format!("finding the network: {e}"))?;
+        // Servers are fetched now too.
+        let daemon = daemon::Daemon::new(config, Some(bypass.clone())).await?;
+        let config = daemon.config.read().unwrap().clone();
 
-    let tun = cloak_netstack::Tun::create(&config.network.interface)
-        .map_err(|e| format!("creating {}: {e}", config.network.interface))?;
-    let state = system::up(&config, &tun).map_err(|e| format!("setting up the network: {e}"))?;
+        let tun = cloak_netstack::Tun::create(&config.network.interface)
+            .map_err(|e| format!("creating {}: {e}", config.network.interface))?;
+        let state =
+            system::up(&config, &tun, held).map_err(|e| format!("setting up the network: {e}"))?;
+        Ok::<_, String>((bypass, daemon, config, tun, state))
+    }
+    .await;
+    let (bypass, daemon, config, tun, state) = match started {
+        Ok(s) => s,
+        Err(e) if held => return Err(kept_on(e)),
+        Err(e) => return Err(e),
+    };
     daemon.allow_servers();
     let watcher = tokio::spawn(system::watch(bypass, tun.name().to_string()));
 
@@ -834,11 +1240,36 @@ async fn up(
 
     tracing::info!("stopping");
     watcher.abort();
-    for w in system::down(&state, &dir) {
-        tracing::warn!("{w}");
+    // Turned off on purpose (`cloak down`, a signal, the service stopped):
+    // the network goes back to normal. Stopped by an error, or because the
+    // computer is shutting down: the kill switch stays.
+    let keep = config.kill_switch && (result.is_err() || service::system_shutting_down());
+    if keep {
+        for w in system::down_keeping_kill_switch(&state, &dir) {
+            tracing::warn!("{w}");
+        }
+        match system::hold_kill_switch(&config) {
+            Ok(()) => tracing::info!(
+                "the kill switch stays on until cloak-vpn is up again; `cloak down` lifts it"
+            ),
+            Err(e) => tracing::warn!("keeping the kill switch on: {e}"),
+        }
+    } else {
+        for w in system::down(&state, &dir) {
+            tracing::warn!("{w}");
+        }
     }
     ipc::remove(&dir);
     result
+}
+
+/// After `error` starting with the kill switch held: it stays, and says so.
+fn kept_on(error: String) -> String {
+    format!(
+        "{error}\nThe kill switch stays on, so nothing gets out around the VPN (the local \
+         network still works). Fix the problem and start cloak again (`cloak up`), or lift \
+         the kill switch with `cloak down`."
+    )
 }
 
 async fn serve(
@@ -879,13 +1310,17 @@ async fn serve(
     .map_err(|e| e.to_string())
 }
 
+/// What `down` leaves: said plainly, as it's a change of route.
+const DIRECT_NOW: &str = "your traffic now goes out directly, outside the VPN, as it did before \
+                          cloak (`cloak up` to start it again)";
+
 async fn down() -> Result<(), String> {
     let dir = runtime_dir();
     match control::request(&dir, &Request::Shutdown).await {
         Ok(_) => {
             for _ in 0..150 {
                 if !control::is_up(&dir).await {
-                    println!("cloak-vpn stopped; the network is back to normal");
+                    println!("cloak-vpn stopped and the kill switch is off: {DIRECT_NOW}");
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -899,11 +1334,23 @@ async fn down() -> Result<(), String> {
                 for w in system::down(&state, &dir) {
                     eprintln!("cloak-vpn: {w}");
                 }
+                if system::leftover(&dir).is_some() {
+                    return Err(
+                        "the kill switch or cloak's DNS couldn't be lifted (see above): run \
+                         `cloak down` again, or see `cloak help kill-switch`"
+                            .into(),
+                    );
+                }
                 println!(
-                    "cleaned up after a cloak-vpn that had stopped; the network is back to normal"
+                    "the kill switch is off (cloak-vpn wasn't running; its changes are undone): \
+                     {DIRECT_NOW}"
                 );
                 Ok(())
             }
+            // There, but only root may read it.
+            None if notice::detect(&dir).await.is_some() => Err(need_root()
+                .err()
+                .unwrap_or_else(|| "can't read cloak-vpn's record of the kill switch".into())),
             None => {
                 println!("cloak-vpn isn't running");
                 Ok(())

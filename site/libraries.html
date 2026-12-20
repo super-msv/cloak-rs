@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rust crates and the Python package · cloak</title>
+<meta name="description" content="cloak-reqwest, cloak-send and the other Rust crates, and cloak-requests for Python: requests through a different VPN exit per site, and end-to-end encrypted transfers, in your own programs.">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="canonical" href="https://cloak-rs.com/libraries.html">
+<meta property="og:site_name" content="cloak">
+<meta property="og:title" content="Rust crates and the Python package">
+<meta property="og:description" content="cloak-reqwest, cloak-send and the other Rust crates, and cloak-requests for Python: requests through a different VPN exit per site, and end-to-end encrypted transfers, in your own programs.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://cloak-rs.com/libraries.html">
+<meta property="og:image" content="https://cloak-rs.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="cloak: every site through a different VPN server. Windows, macOS, Linux.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Rust crates and the Python package">
+<meta name="twitter:description" content="cloak-reqwest, cloak-send and the other Rust crates, and cloak-requests for Python: requests through a different VPN exit per site, and end-to-end encrypted transfers, in your own programs.">
+<meta name="twitter:image" content="https://cloak-rs.com/og.png">
+<meta name="theme-color" content="#05040c">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<script src="boot.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<div class="progress" aria-hidden="true"></div>
+<div class="fx" aria-hidden="true"></div>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="./" aria-label="cloak home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><path d="M16 2C8.8 2 4 8.4 4 16.2V30h5.2c.4-4.6 3-8.2 6.8-8.2s6.4 3.6 6.8 8.2H28V16.2C28 8.4 23.2 2 16 2Z" fill="url(#lg)"/><path d="M16 9.5c-3.6 0-6 3-6 6.6 0 1.3.3 2.4.9 3.4 1.4-1.2 3.1-1.9 5.1-1.9s3.7.7 5.1 1.9c.6-1 .9-2.1.9-3.4 0-3.6-2.4-6.6-6-6.6Z" fill="#000"/></svg>
+      cloak
+    </a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="nav">Menu</button>
+    <nav class="nav" id="nav" aria-label="Main">
+      <a href="network.html">Network</a>
+      <a href="messaging.html">Messaging</a>
+      <a href="agents.html">Agent tools</a>
+      <a href="code.html">cloak code</a>
+      <a href="system-vpn.html">System VPN</a>
+      <a href="desktop.html">Desktop</a>
+      <a href="security.html">Security</a>
+      <a href="libraries.html" aria-current="page">Libraries</a>
+      <a href="install.html">Install</a>
+      <a class="btn btn-quiet btn-sm" href="https://github.com/super-msv/cloak-rs">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<section class="page-hero">
+  <canvas class="scene" aria-hidden="true"></canvas>
+  <div class="wrap">
+    <span class="kicker">cargo add · pip install</span>
+    <h1 data-decode><span class="neon-c">Your code,</span> <span class="neon-m">a different exit per site.</span></h1>
+    <p class="lede">The same pool, the same per-site exits and the same end-to-end encryption, inside your own programs: a reqwest client for Rust, a requests-style package for Python, and every building block behind the <code>cloak</code> command.</p>
+  </div>
+</section>
+
+<nav class="toc" aria-label="On this page"><div class="wrap"><b>On this page</b>
+  <a href="#rust">Rust</a><a href="#python">Python</a><a href="#send">Messaging</a><a href="#crates">Every crate</a><a href="#features">Features</a>
+</div></nav>
+
+<section class="band" id="rust">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">cloak-reqwest</span>
+      <h2 data-decode>A reqwest client <em>through the pool.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> cargo add cloak-reqwest
+
+<span class="k">use</span> cloak_reqwest::Client;
+<span class="k">use</span> cloak_reqwest::provider::Mullvad;
+
+<span class="k">let</span> client = Client::builder()
+    .provider(Mullvad::new(&amp;key, &amp;address)?)
+    .countries([<span class="s">"ch"</span>, <span class="s">"se"</span>])
+    .build()
+    .<span class="k">await</span>?;
+<span class="c">// Client derefs to reqwest::Client</span>
+<span class="k">let</span> body = client.get(<span class="s">"https://example.com"</span>).send().<span class="k">await</span>?.text().<span class="k">await</span>?;</pre>
+      <ul>
+        <li><strong>Every provider</strong> cloak knows, plus any WireGuard config, mixed in one pool.</li>
+        <li><strong>Strategies</strong>: round robin, sequential, random, weighted by provider, or your own.</li>
+        <li><strong>Multihop, obfuscation, Tor</strong> (the <code>tor</code> feature) and a browser's TLS fingerprint (the <code>impersonate</code> feature).</li>
+        <li><strong>Below HTTP</strong>: a <code>Connector</code> gives you raw TCP connections through the pool, each site on its own exit, or kept apart by a key of your own with <code>connect_isolated</code>.</li>
+        <li><strong>Errors that say whose fault it is</strong>: the VPN, or the destination.</li>
+      </ul>
+      <p>The whole API, with examples: <a href="https://docs.rs/cloak-reqwest/latest/cloak_reqwest/">docs.rs/cloak-reqwest</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="python">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">cloak-requests</span>
+      <h2 data-decode>The requests API <em>you know.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="p">$</span> pip install cloak-requests
+
+<span class="k">import</span> cloak
+
+cloak.get(<span class="s">"https://ipinfo.io/ip"</span>).text
+s = cloak.Session(country=<span class="s">"ch"</span>, sticky=<span class="s">600</span>)
+print(s.get(<span class="s">"https://ifconfig.co/json"</span>).json())
+
+page = cloak.fetch(<span class="s">"https://example.com/"</span>)      <span class="c"># clean Markdown, as cloak fetch</span>
+found = cloak.search(<span class="s">"rust async"</span>, time_range=<span class="s">"month"</span>)
+
+<span class="k">from</span> cloak <span class="k">import</span> agents
+tools = agents.Tools(<span class="s">"coder"</span>, tools=<span class="s">"web,memory"</span>)   <span class="c"># the agent tools, with their rules</span></pre>
+      <ul>
+        <li>Pre-built wheels for Linux, macOS and Windows, with the browser look built in. No Rust needed.</li>
+        <li>Looks like Chrome to sites by default, or Firefox.</li>
+        <li>Your settings from <code>cloak setup</code> are used as they are.</li>
+        <li><code>cloak.fetch</code>, <code>cloak.search</code> and <code>cloak.Web</code> read the web as <code>cloak fetch</code> does, over Tor when no VPN is set up; <code>cloak.agents</code> gives your own agent the egress policy, audit log, credentials and memory of <a href="agents.html">the agent tools</a>.</li>
+      </ul>
+      <p>The whole API: the <a href="https://github.com/super-msv/cloak-rs/blob/main/docs/python.md">Python guide</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="send">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">cloak-send</span>
+      <h2 data-decode>End to end encrypted, <em>in a few lines.</em></h2>
+    </div>
+    <div class="prose">
+<pre class="snippet"><span class="k">import</span> cloak
+
+cloak.send(<span class="s">"report.pdf"</span>, on_code=print)
+data = cloak.receive(code, as_bytes=<span class="k">True</span>)
+
+cloak.pair(name=<span class="s">"sam"</span>, on_code=print)
+cloak.message(<span class="s">"sam"</span>, <span class="s">"plans are in"</span>)
+<span class="k">for</span> item <span class="k">in</span> cloak.inbox():
+    print(item[<span class="s">"from"</span>], item[<span class="s">"forward_secret"</span>], item[<span class="s">"sender_verified"</span>])
+
+sealed = cloak.seal(data, to=<span class="s">"sam"</span>)          <span class="c"># a standard age file</span></pre>
+      <ul>
+        <li><strong>Over your VPN, or Tor when you have none</strong>, as on the command line. <code>direct=True</code> (or <code>CLOAK_SEND_DIRECT=1</code>) connects to the relay directly, and it then sees your address.</li>
+        <li>Each item says whether it was forward secret and whether its sender is verified.</li>
+        <li>Encrypted settings that can't be opened (a locked keychain) raise <code>ConfigError</code> rather than connect some other way.</li>
+        <li>In Rust: the <a href="https://docs.rs/cloak-send/latest/cloak_send/">cloak-send</a> crate, which also runs a relay.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="crates">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">Every crate</span>
+      <h2 data-decode>Building blocks, <em>documented.</em></h2>
+    </div>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th scope="col">Crate</th><th scope="col">What it is</th></tr></thead>
+      <tbody>
+        <tr><td><a href="https://docs.rs/cloak-reqwest/latest/cloak_reqwest/">cloak-reqwest</a></td><td>HTTP clients and raw TCP connections through the VPN pool, or Tor</td></tr>
+        <tr><td><a href="https://docs.rs/cloak-send/latest/cloak_send/">cloak-send</a></td><td>End-to-end encrypted transfers, chat, contacts, mailboxes, groups, sealing, and the relay</td></tr>
+        <tr><td><a href="https://docs.rs/cloak-web/latest/cloak_web/">cloak-web</a></td><td>Private web fetch and search, cleaned for language models, with tools for agent hosts</td></tr>
+        <tr><td><a href="https://docs.rs/cloak-agents/latest/cloak_agents/">cloak-agents</a></td><td>Agent tools, an egress policy, an encrypted audit log, a credential broker, memory and an MCP server</td></tr>
+        <tr><td><a href="https://docs.rs/cloak-code/latest/cloak_code/">cloak-code</a></td><td>The <code>cloak code</code> coding agent, a program with its parts documented</td></tr>
+        <tr><td><a href="https://docs.rs/cloak-policy/latest/cloak_policy/">cloak-policy</a></td><td>Routing rules and DNS blocklists</td></tr>
+        <tr><td><a href="https://docs.rs/cloak-netstack/latest/cloak_netstack/">cloak-netstack</a></td><td>A userspace TCP/IP stack that turns packets into connections</td></tr>
+        <tr><td><a href="https://docs.rs/cloak-curl/latest/cloak_curl/">cloak-curl</a>, <a href="https://docs.rs/cloak-tunnel/latest/cloak_tunnel/">cloak-tunnel</a>, <a href="https://docs.rs/cloak-vpn/latest/cloak_vpn/">cloak-vpn</a></td><td>The command line tools, as programs of their own and callable as libraries</td></tr>
+        <tr><td><a href="https://crates.io/crates/cloak-cli">cloak-cli</a></td><td>The <code>cloak</code> command: every tool behind one name</td></tr>
+        <tr><td><a href="https://pypi.org/project/cloak-requests/">cloak-requests</a> (PyPI)</td><td>Python: requests through the pool, messaging, fetch and search, and agent tools</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+
+<section class="band" id="features">
+  <div class="wrap doc">
+    <div class="head">
+      <span class="kicker">Features</span>
+      <h2 data-decode>Rust alone, <em>by default.</em></h2>
+    </div>
+    <div class="prose">
+      <p>Every crate builds with nothing but Rust 1.92 or newer. The C parts some dependencies have are built by Cargo with the C compiler Rust already uses.</p>
+      <ul>
+        <li><code>tor</code>: Tor through Arti, pure Rust. On by default in <code>cloak-cli</code> and the Python package.</li>
+        <li><code>impersonate</code>: a browser's TLS fingerprint through BoringSSL. Off by default: it needs CMake, Clang (NASM on Windows) and Rust 1.98. The downloads and Python wheels are built with it.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise">
+  <div class="wrap pager">
+    <a href="security.html"><small>Back</small><b>Security</b></a>
+    <a class="next" href="install.html"><small>Next</small><b>Install</b></a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div><b>Use it</b><a href="network.html">Browse privately</a><a href="agents.html#web">Fetch and search</a><a href="messaging.html">Messages and files</a><a href="code.html">cloak code</a><a href="agents.html">Agent tools</a><a href="system-vpn.html">System VPN and kill switch</a><a href="system-vpn.html#stuck">Internet blocked?</a><a href="desktop.html">The desktop app</a></div>
+      <div><b>Build with it</b><a href="libraries.html">Rust and Python</a><a href="install.html">Install</a><a href="https://github.com/super-msv/cloak-rs/blob/main/CHANGELOG.md">Changelog</a></div>
+      <div><b>Trust it</b><a href="security.html">Security and threat model</a><a href="canary.txt">Warrant canary</a><a href="pubkey.txt">Signing key</a><a href="install.html#verify">Check a download</a><a href="https://github.com/super-msv/cloak-rs">Source code</a></div>
+      <div><b>Read more</b><a href="https://github.com/super-msv/cloak-rs/blob/main/docs/README.md">Documentation</a><a href="https://crates.io/crates/cloak-cli">crates.io</a><a href="https://pypi.org/project/cloak-requests/">PyPI</a><a href="llms.txt">llms.txt</a><a href="llms-full.txt">llms-full.txt</a></div>
+    </div>
+    <span>cloak · open source under the MIT license · no analytics, no cookies, nothing loaded from anyone else</span>
+  </div>
+</footer>
+
+<script src="main.js" defer></script>
+<script src="scenes/libraries.js" defer></script>
+</body>
+</html>

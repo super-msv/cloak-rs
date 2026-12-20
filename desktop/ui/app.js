@@ -159,6 +159,8 @@ function untilGone(at) {
 }
 
 function toast(text, bad) {
+  // Locked: nothing on screen but the lock.
+  if (S.locked) return;
   const t = h("div", { class: "toast" + (bad ? " bad" : ""), role: bad ? "alert" : "status" }, icon(bad ? "alert" : "info"), h("span", { text }));
   const go = () => {
     if (t.classList.contains("out")) return;
@@ -344,16 +346,26 @@ function subtitle(c) {
 
 function renderRoute(st) {
   const b = document.getElementById("route");
+  // Nothing gets out while the kill switch blocks: said here too.
+  if (S.blocked) {
+    b.dataset.route = "blocked";
+    b.lastElementChild.textContent = blockedLine();
+    b.title = "The cloak kill switch is blocking the internet: see the banner at the top.";
+    return;
+  }
   b.dataset.route = st.route;
   const text = {
     vpn: "Through your VPN",
+    tor: "Over Tor",
     direct: "Direct: the relay sees your address",
     connecting: "Connecting",
     offline: "Can't reach the relay",
   }[st.route] || st.route;
   b.lastElementChild.textContent = text;
   b.title = st.route === "direct"
-    ? "The relay can see your IP address (never your messages). Set up your VPN under System VPN, or turn on \u201cNever connect directly\u201d in Settings."
+    ? "The relay can see your IP address (never your messages). Set up your VPN under System VPN, or turn off \u201cConnect to the relay directly when no VPN is set up\u201d in Settings."
+    : st.route === "tor"
+    ? "No VPN set up: messages go over Tor, so the relay doesn't see your address."
     : st.note || "";
 }
 
@@ -392,6 +404,7 @@ function renderTray() {
 function home() {
   leaving();
   S.open = null;
+  call("viewing", { conv: null });
   S.rows.clear();
   renderRail();
   const input = h("input", {
@@ -444,6 +457,7 @@ async function openConv(id) {
   const changed = S.open !== id;
   leaving();
   S.open = id;
+  call("viewing", { conv: id.startsWith("x:") ? null : id });
   S.rows.clear();
   S.msgs.clear();
   S.threads.clear();
@@ -740,6 +754,10 @@ function row(m, c, first, fresh, P) {
     const why = "Not forward secret: sent before forward secrecy was set up with this contact, or while you were away for over a week";
     meta.append(h("span", { class: "fs-mark", title: why, "aria-label": why, role: "img" }, icon("unlock")));
   }
+  if (!m.mine && m.sender_verified === false) {
+    const why = "Sender unverified: it didn't come through your prekeys, so whoever has your identity key could have made it. Expected only right after pairing or linking, or after a week offline.";
+    meta.append(h("span", { class: "fs-mark", title: why, "aria-label": why, role: "img" }, icon("alert")));
+  }
   if (m.expires_at) {
     const gone = `Disappears ${untilGone(m.expires_at)}`;
     meta.append(h("span", { class: "timer-mark", role: "img", title: gone, "aria-label": gone, onmouseenter: (e) => { e.currentTarget.title = `Disappears ${untilGone(m.expires_at)}`; } }, icon("timer")));
@@ -807,6 +825,7 @@ function onMsg({ conv: id, msg, unread }) {
 // Disappearing messages that went: out of the open conversation (drawn
 // again without them, keeping the draft and where you'd scrolled to).
 function onGone({ conv: id, ids }) {
+  if (S.locked) return;
   if (S.open === id && S.main && ids.some((x) => S.msgs.has(x))) {
     const gone = new Set(ids);
     const keep = [...S.msgs.values()].filter((m) => !gone.has(m.id));
@@ -1012,7 +1031,7 @@ function transferEvent(s, ev, done, title, name) {
     const foot = h("div", { class: "foot" });
     if (ev.path) {
       foot.append(h("button", { class: "btn ghost", text: "Show in folder", onclick: () => call("reveal", { path: ev.path }) }));
-      foot.append(h("button", { class: "btn primary", text: "Open", onclick: () => { call("open_file", { path: ev.path }); s.close(); } }));
+      foot.append(h("button", { class: "btn primary", text: "Open", onclick: () => { call("open_file", { path: ev.path }).catch((e) => toast(e.message, true)); s.close(); } }));
     } else foot.append(h("button", { class: "btn primary", text: "Done", onclick: s.close }));
     s.show(...kids, foot);
   }
@@ -1410,12 +1429,30 @@ function sealSheet() {
 }
 
 function devicesSheet() {
-  sheet((s) => {
+  sheet(async (s) => {
     const code = h("input", { class: "input", placeholder: "7-otter-tulip" });
+    let devices = [];
+    try { devices = await call("devices"); } catch (x) { toast(x.message, true); }
+    const list = h("div", { class: "list" });
+    const draw = () => list.replaceChildren(...devices.map((d) => h("div", { class: "li" },
+      icon("devices"),
+      h("div", { class: "txt" }, h("b", { text: d.id }),
+        h("span", { text: d.this ? "This device" : `Last seen ${when(d.seen)}` })),
+      d.this ? h("span", { class: "tag", text: "This device" }) : h("button", { class: "btn small ghost danger ghost-act", text: "Unlink", "aria-label": `Unlink ${d.id}`, onclick: async (e) => {
+        e.currentTarget.disabled = true;
+        try {
+          await call("device_remove", { id: d.id });
+          devices = devices.filter((x) => x.id !== d.id);
+          draw();
+          toast("Unlinked: your contacts stop sending to it. It still has your identity key: if it's lost or stolen, start a new identity.");
+        } catch (x) { toast(x.message, true); }
+      } }))));
+    draw();
     s.show(h("h2", { text: "Your devices" }),
       h("p", { class: "lede", text: S.ov.me.linked
         ? "This identity is linked: messages left for you go to every device, and each shows them once."
         : "Be you on another computer too: same identity, same contacts." }),
+      devices.length > 1 ? list : null,
       h("div", { class: "field" }, h("label", { text: "Link another device to this one" }),
         h("div", {}, h("button", { class: "btn", onclick: () => { s.close(); codeOpen("device"); } }, icon("devices"), "Get a code")),
         h("div", { class: "help", text: "Then type that code in cloak on the other device." })),
@@ -1514,6 +1551,272 @@ function restoreSheet() {
   });
 }
 
+// ---------------------------------------------------------------- lock and wipe
+
+// The quick wipe: Ctrl+Shift+Delete (⌘⇧⌫ on a Mac), here and on the unlock screen.
+function wipeKey(e) {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === "Delete" || e.key === "Backspace")) {
+    e.preventDefault();
+    if (!document.querySelector(".sheet.wipe")) wipeSheet();
+  }
+}
+
+function unlockScreen() {
+  const pass = h("input", { class: "input", type: "password", autocomplete: "current-password", "aria-label": "Passphrase", placeholder: "Passphrase" });
+  const err = h("div");
+  const btn = h("button", { class: "btn primary", text: "Unlock" });
+  const go = async () => {
+    if (!pass.value) return;
+    btn.disabled = true;
+    err.replaceChildren();
+    try { await call("vault_unlock", { passphrase: pass.value }); location.reload(); }
+    catch (x) { err.replaceChildren(errLine(x.message)); btn.disabled = false; pass.select(); }
+  };
+  btn.addEventListener("click", go);
+  pass.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  document.addEventListener("keydown", wipeKey);
+  document.getElementById("app").replaceChildren(h("div", { class: "unlock" },
+    h("img", { src: "logo.svg", alt: "", class: "mark" }),
+    h("h2", { text: "cloak is locked" }),
+    h("p", { class: "lede", text: "Your passphrase opens your identity, contacts and history." }),
+    pass, err, btn));
+  pass.focus();
+}
+
+function lockSheet(kind) {
+  sheet((s) => {
+    const field = (label, auto) => h("input", { class: "input", type: "password", "aria-label": label, placeholder: label, autocomplete: auto });
+    const real = field(kind === "duress" || kind === "duress-off" ? "Your passphrase (the real one)" : "Your passphrase", "current-password");
+    const neu = field(kind === "duress" ? "Duress passphrase" : "New passphrase", "new-password");
+    const again = field("The same again", "new-password");
+    const err = h("div");
+    const go = async () => {
+      err.replaceChildren();
+      const fresh = kind === "lock" || kind === "duress";
+      if (fresh && neu.value !== again.value) { err.replaceChildren(errLine("The two don't match.")); return; }
+      try {
+        if (kind === "lock") await call("vault_lock", { on: true, passphrase: neu.value });
+        else if (kind === "off") await call("vault_lock", { on: false, passphrase: real.value });
+        else await call("vault_duress", { passphrase: real.value, duress: kind === "duress" ? neu.value : null });
+        s.close();
+        lockState();
+        toast({ lock: "Locked: cloak asks for your passphrase when it starts", off: "The passphrase is off", duress: "Duress passphrase set", "duress-off": "No duress passphrase now" }[kind]);
+      } catch (x) { err.replaceChildren(errLine(x.message)); }
+    };
+    const title = { lock: "Lock with a passphrase", off: "Remove the passphrase", duress: "Duress passphrase", "duress-off": "Remove the duress passphrase" }[kind];
+    const lede = {
+      lock: [h("p", { class: "lede", text: "cloak then asks for it when it starts, and so do the cloak commands. Its key leaves your system's keychain. Without the passphrase nothing opens: there's no way back." })],
+      off: [h("p", { class: "lede", text: "The key goes back to your system's keychain, and cloak opens without asking." })],
+      duress: [caution("Entered instead of your passphrase, here or in a cloak command, it opens an empty cloak after destroying everything in this one, for good: your identity, contacts, VPN credentials and history. Nothing on screen tells the difference.",
+        "Use it only when made to unlock. It must be quite unlike your passphrase, so a typo never wipes anything. It can't hide that cloak is installed, or touch copies made before.")],
+      "duress-off": [h("p", { class: "lede", text: "Only your passphrase opens cloak then." })],
+    }[kind];
+    const fields = {
+      lock: [neu, again], off: [real], duress: [real, neu, again], "duress-off": [real],
+    }[kind];
+    fields[fields.length - 1].addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+    s.show(h("h2", { text: title }), ...lede,
+      ...fields.map((f) => h("div", { class: "field" }, f)), err,
+      h("div", { class: "foot" }, h("button", { class: "btn ghost", text: "Cancel", onclick: s.close }),
+        h("button", { class: "btn primary", text: kind.endsWith("off") ? "Remove" : "Save", onclick: go })));
+  });
+}
+
+// ---------------------------------------------------------------- idle lock
+
+const MAC = /Mac/.test(navigator.platform || navigator.userAgent);
+
+// Input in the window, told to the app at most every 10 seconds: it locks
+// after the minutes set without any.
+let lastTouch = 0;
+function touched() {
+  if (S.locked) return;
+  const now = Date.now();
+  if (now - lastTouch < 10000) return;
+  lastTouch = now;
+  call("idle_touch").catch(() => {});
+}
+
+function lockNow() {
+  call("lock_now").catch((x) => toast(x.message, true));
+}
+
+// Whether the app can lock (a passphrase is set): the Lock now button.
+async function lockState() {
+  const info = await call("lock_info").catch(() => null);
+  S.lockable = !!(info && info.lockable);
+  const b = document.getElementById("lock-btn");
+  if (b) b.hidden = !S.lockable;
+  return info;
+}
+
+function idleRow(st, save) {
+  const chips = h("div", { class: "chips idle-chips" });
+  const draw = () => chips.replaceChildren(...[0, 1, 5, 15, 60].map((m) => h("button", {
+    class: "chip", "aria-pressed": st.idle_lock === m ? "true" : "false",
+    text: m === 0 ? "Off" : m === 60 ? "1 hour" : `${m} min`,
+    onclick: () => { st.idle_lock = m; draw(); save(); },
+  })));
+  draw();
+  return h("div", { class: "switch idle-row" }, h("div", { class: "txt" },
+    h("b", { text: "Lock when idle" }),
+    h("span", { text: "After this long without input, cloak forgets the key and shows only the lock. It also locks when your computer sleeps or its screen locks. Live chats go on; what they bring waits, encrypted, until you unlock." }),
+    chips));
+}
+
+function captureRow(st, save) {
+  const t = h("button", { class: "toggle", role: "switch", "aria-checked": "false", "aria-label": "Hide cloak from screen capture" });
+  const text = h("span");
+  const row = h("div", { class: "switch" }, h("div", { class: "txt" }, h("b", { text: "Hide cloak from screen capture" }), text), t);
+  call("lock_info").then((info) => {
+    const on = () => (st.capture_protect === null || st.capture_protect === undefined ? info.capture : st.capture_protect);
+    t.setAttribute("aria-checked", info.capture_supported && on() ? "true" : "false");
+    if (!info.capture_supported) {
+      t.disabled = true;
+      text.textContent = "Not possible on Linux: the system has no way for an app to keep its window out of screenshots, screen recording or screen sharing, so any program on your desktop can capture cloak's window.";
+      return;
+    }
+    text.textContent = "Screenshots, screen recordings and screen sharing show an empty window instead of cloak. On by default when a passphrase locks cloak. It can't stop a camera, or malware in full control of your computer.";
+    t.addEventListener("click", () => {
+      st.capture_protect = !on();
+      t.setAttribute("aria-checked", st.capture_protect ? "true" : "false");
+      save();
+    });
+  }).catch(() => { t.disabled = true; });
+  return row;
+}
+
+// Locked (idle, the system's lock or sleep, or Lock now): nothing of the
+// conversations stays on screen or in the page, only the lock and a count
+// of new messages.
+function lockView(count) {
+  if (S.locked) { lockCount(count); return; }
+  S.locked = true;
+  document.querySelectorAll(".layer, .lightbox").forEach((e) => e.remove());
+  document.getElementById("toasts").replaceChildren();
+  S.open = null; S.main = null; S.th = null; S.ov = null; S.found = null; S.filter = "";
+  S.rows.clear(); S.msgs.clear(); S.threads.clear(); S.badges.clear();
+  for (const l of S.live.values()) { l.msgs = []; l.last = null; }
+  document.getElementById("search").value = "";
+  document.getElementById("main").replaceChildren();
+  document.getElementById("convs").replaceChildren(document.getElementById("pill"));
+  document.getElementById("jobs").replaceChildren();
+  S.trayEls.clear();
+  document.body.classList.add("locked");
+  const pass = h("input", { class: "input", type: "password", autocomplete: "current-password", "aria-label": "Passphrase", placeholder: "Passphrase" });
+  const err = h("div");
+  const btn = h("button", { class: "btn primary", text: "Unlock" });
+  const go = async () => {
+    if (!pass.value) return;
+    btn.disabled = true;
+    err.replaceChildren();
+    try {
+      const r = await call("vault_unlock", { passphrase: pass.value });
+      pass.value = "";
+      if (r && r.fresh) { location.reload(); return; }
+      await unlockView();
+    } catch (x) { err.replaceChildren(errLine(x.message)); btn.disabled = false; pass.select(); }
+  };
+  btn.addEventListener("click", go);
+  pass.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  const view = h("div", { class: "unlock locked-view", id: "locked-view", role: "dialog", "aria-modal": "true", "aria-label": "cloak is locked" },
+    h("img", { src: "logo.svg", alt: "", class: "mark" }),
+    h("h2", { text: "cloak is locked" }),
+    h("p", { class: "lede", text: "Your passphrase opens it again." }),
+    h("p", { class: "lede quiet", id: "locked-count", "aria-live": "polite" }),
+    pass, err, btn);
+  document.body.append(view);
+  lockCount(count);
+  pass.focus();
+}
+
+function lockCount(count) {
+  const c = document.getElementById("locked-count");
+  if (c) c.textContent = count ? `${count} new message${count === 1 ? "" : "s"} waiting` : "";
+}
+
+async function unlockView() {
+  S.locked = false;
+  document.getElementById("locked-view")?.remove();
+  document.body.classList.remove("locked");
+  for (const [id, l] of S.live) {
+    l.msgs = await call("history", { conv: id }).catch(() => []);
+    l.last = l.msgs.length ? l.msgs[l.msgs.length - 1] : null;
+  }
+  lastTouch = 0;
+  touched();
+  await refresh();
+  home();
+  renderTray();
+}
+
+function wipeSheet() {
+  sheet((s) => {
+    s.card.classList.add("wipe");
+    const typed = h("input", { class: "input", "aria-label": "Type wipe", placeholder: "wipe", spellcheck: "false", autocomplete: "off" });
+    const err = h("div");
+    const btn = h("button", { class: "btn solid danger", text: "Wipe now", disabled: true });
+    typed.addEventListener("input", () => { btn.disabled = typed.value.trim().toLowerCase() !== "wipe"; });
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        const r = await call("vault_wipe");
+        s.show(h("h2", { text: "Wiped" }),
+          h("p", { class: "lede", text: `${r.files} file${r.files === 1 ? "" : "s"} destroyed. cloak quits now.` }),
+          r.kill_switch ? caution("The system VPN's kill switch is on. The VPN goes on until it stops; then it can't start again, and nothing reaches the internet until you turn the kill switch off: sudo cloak down (in an Administrator terminal on Windows: cloak down).") : null);
+      } catch (x) { err.replaceChildren(errLine(x.message)); }
+    });
+    s.show(h("h2", { text: "Wipe everything now" }),
+      caution("This destroys your identity, contacts, groups, VPN credentials and message history on this computer, for good. Only a backup you made brings your identity and contacts back.",
+        "cloak quits afterwards. If the system VPN is running it goes on until it stops; then its kill switch, if on, holds the internet until you turn it off (sudo cloak down), which needs nothing that was wiped."),
+      h("div", { class: "field" }, h("label", { text: "Type wipe to go ahead" }), typed), err,
+      h("div", { class: "foot" }, h("button", { class: "btn ghost", text: "Cancel", onclick: s.close }), btn));
+  });
+}
+
+function lockPanel(st, save) {
+  const box = h("div", { class: "panel" });
+  const coverage = h("div", { class: "coverage" });
+  call("vault_state").then((v) => {
+    const row = (title, text, ...buttons) => h("div", { class: "switch" }, h("div", { class: "txt" }, h("b", { text: title }), h("span", { text })), h("div", { style: "display:flex;gap:8px" }, ...buttons));
+    const b = (text, fn, cls = "btn small") => h("button", { class: cls, text, onclick: fn });
+    box.replaceChildren(
+      v.locked
+        ? row("Locked with a passphrase", "cloak asks for it when it starts.", b("Remove", () => lockSheet("off"), "btn small ghost"))
+        : row("Lock with a passphrase", "Asked for when cloak starts, instead of keeping the key in your system's keychain.", b("Lock…", () => lockSheet("lock"))),
+      v.locked ? idleRow(st, save) : row("Lock when idle", "Needs a passphrase: with one, cloak locks itself after a while without input, and when your computer sleeps or its screen locks.", b("Lock…", () => lockSheet("lock"), "btn small ghost")),
+      v.locked ? row("Lock now", "Forgets the key until you enter your passphrase again. Shortcut: " + (MAC ? "⌘L" : "Ctrl+L") + ".", b("Lock now", () => { document.querySelectorAll(".layer").forEach((l) => l.remove()); lockNow(); })) : null,
+      v.locked ? row("Duress passphrase", "Entered instead of yours, it destroys everything here and opens an empty cloak.", b("Set…", () => lockSheet("duress")), b("Remove", () => lockSheet("duress-off"), "btn small ghost")) : null,
+      row("Wipe everything now", "Your identity, contacts, credentials, settings and history, for good. Shortcut: Ctrl+Shift+Delete.", b("Wipe…", wipeSheet, "btn small ghost danger")),
+      coverage);
+  }).catch((x) => box.replaceChildren(errLine(x.message)));
+  call("vault_status").then((st) => coverage.replaceChildren(...coverageRows(st))).catch(() => {});
+  return box;
+}
+
+// What the vault covers: everything of cloak's, but for what's listed
+// here, each with why (as `cloak vault status`).
+function coverageRows(st) {
+  const all = [...st.unencrypted, ...st.cache];
+  const kept = all.filter((f) => f.why);
+  const odd = all.filter((f) => !f.why);
+  const groups = new Map();
+  for (const f of kept) {
+    const top = f.name.includes("/") && !f.name.endsWith(".lock") ? f.name.split("/")[0] + "/" : f.name;
+    const g = groups.get(f.why) || new Set();
+    g.add(top);
+    groups.set(f.why, g);
+  }
+  const duress = !st.locked ? "" : st.duress === true ? " A duress passphrase is set." : st.duress === false ? " No duress passphrase is set." : "";
+  return [
+    h("div", { class: "switch" }, h("div", { class: "txt" },
+      h("b", { text: "What's encrypted" }),
+      h("span", { text: `${st.encrypted} file${st.encrypted === 1 ? "" : "s"}: everything cloak keeps (settings, identity, contacts, credentials, history, cloak code's sessions)${kept.length ? ", but for these:" : "."}${duress}` }))),
+    ...[...groups].map(([why, names]) => h("div", { class: "kept" }, h("code", { text: [...names].join(", ") }), h("span", { text: why }))),
+    odd.length ? caution(`Not encrypted, and should be: ${odd.map((f) => f.name).join(", ")}. Run cloak vault seal to encrypt them.`) : null,
+  ];
+}
+
 function settingsSheet() {
   sheet((s) => {
     const st = { ...S.ov.settings };
@@ -1530,7 +1833,7 @@ function settingsSheet() {
     relay.addEventListener("change", () => { st.relay = relay.value.trim(); save(); });
     const vpnText = S.ov.status.vpn_ready
       ? "Hides your address from the relay, using your VPN provider."
-      : "Set up your VPN provider first, under System VPN: until then the relay sees your address (never your content).";
+      : "Set up your VPN provider first, under System VPN: until then messages go over Tor.";
     const login = h("button", { class: "toggle", role: "switch", "aria-checked": "false", "aria-label": "Start cloak when you log in" });
     call("autostart", { on: null }).then((on) => login.setAttribute("aria-checked", on ? "true" : "false")).catch(() => login.disabled = true);
     login.addEventListener("click", async () => {
@@ -1544,11 +1847,17 @@ function settingsSheet() {
       h("div", { class: "section", text: "Privacy" }),
       h("div", { class: "panel" },
         toggle("vpn", "Connect through your VPN", vpnText),
-        toggle("vpn_only", "Never connect directly", "Without your VPN, stay offline instead of letting the relay see your address."),
-        toggle("notify", "Notifications", "Say who sent something when the window is in the background, never what."),
-        toggle("history", "Keep history on this device", S.ov.history_key === "keychain"
+        toggle("direct", "Connect to the relay directly when no VPN is set up", "Faster than Tor, but the relay sees your address (never your messages). Off: without your VPN, messages go over Tor."),
+        toggle("vpn_only", "Never connect without your VPN", "Without your VPN, stay offline: not over Tor, not directly."),
+        toggle("notify", "Notifications", "Say who sent something when the window is in the background, never what. While cloak is locked, not even who."),
+        captureRow(st, save),
+        toggle("keep_metadata", "Send files with their metadata", "Off: a copy of each photo, PDF or office file is sent without where it was taken, the camera, the author or the software; a folder without its files' times. Your files stay as they are."),
+        toggle("cover", "Cover traffic in live chats", "Send dummy messages at random moments while a live chat is open, and yours among them, so nobody watching can tell when you write. About 1 MB an hour each way; a message waits about a second. It doesn't hide that you're chatting."),
+        toggle("history", "Keep history on this device", S.ov.history_problem ? S.ov.history_problem : S.ov.history_key === "keychain"
           ? "Encrypted on disk, with a key in your system's keychain. Off: conversations are forgotten when you quit."
           : "Encrypted on disk, but this system has no keychain, so its key sits next to it, readable by you alone. Off: forgotten when you quit.")),
+      h("div", { class: "section", text: "Lock and wipe" }),
+      lockPanel(st, save),
       h("div", { class: "section", text: "Running" }),
       h("div", { class: "panel" },
         toggle("tray", "Keep running in the tray", "Closing the window keeps cloak receiving. Quit from the tray icon."),
@@ -1903,6 +2212,120 @@ async function vpnPoll() {
   return S.vpn.info;
 }
 
+// ---------------------------------------------------------------- the kill switch
+
+// While it blocks the internet without a working VPN: a banner over every
+// screen, which can't be closed, with the way out. Everything needed is in
+// the app, as there may be no internet to look anything up.
+function renderBlocked(b) {
+  S.blocked = b;
+  renderVpnEntry();
+  if (S.ov && S.ov.status) renderRoute(S.ov.status);
+  const sub = document.getElementById("vpn-sub");
+  if (sub) sub.textContent = vpnSub(S.vpn.info);
+  const old = document.getElementById("ks-banner");
+  if (!b) {
+    if (old) old.remove();
+    document.body.classList.remove("ks");
+    document.body.style.removeProperty("--ks-h");
+    return;
+  }
+  const lede = b.kind === "held"
+    ? "The VPN isn't running, and its kill switch stops everything else from reaching the internet: websites, mail and updates won't work until you start the VPN or turn the kill switch off."
+    : `The VPN can't connect, and its kill switch stops everything else from reaching the internet.${b.why ? ` Why: ${b.why}` : ""}`;
+  const start = h("button", { class: "ks-btn solid", onclick: () => blockedStart(start) }, icon("power"), h("span", { text: "Start the VPN" }));
+  const banner = h("div", { id: "ks-banner", role: "alert" },
+    h("div", { class: "ks-mark" }, icon("alert")),
+    h("div", { class: "ks-text" },
+      h("strong", { text: "Your internet is blocked by the cloak kill switch" }),
+      h("p", { text: lede })),
+    h("div", { class: "ks-actions" },
+      start,
+      h("button", { class: "ks-btn", text: "Turn the kill switch off", onclick: () => liftSheet() }),
+      h("button", { class: "ks-link", text: "Or do it in a terminal", onclick: () => commandsSheet() })));
+  if (old) old.replaceWith(banner); else document.body.prepend(banner);
+  document.body.classList.add("ks");
+  // What's left of the window for the rest, as the banner wraps.
+  if (!S.blockedSize) {
+    S.blockedSize = new ResizeObserver(() => {
+      const b = document.getElementById("ks-banner");
+      document.body.style.setProperty("--ks-h", (b ? b.offsetHeight : 0) + "px");
+    });
+  }
+  S.blockedSize.disconnect();
+  S.blockedSize.observe(banner);
+}
+
+// The short form, for the VPN's row, its screen and the status line.
+function blockedLine() {
+  return S.blocked && S.blocked.kind === "held" ? "Internet blocked: kill switch on" : "Can't connect: internet blocked";
+}
+
+async function blockedCheck() {
+  try { renderBlocked(await call("vpn_blocked")); } catch { /* not knowable: leave it */ }
+}
+
+async function blockedStart(btn) {
+  await vpnStart(null, btn);
+  await blockedCheck();
+}
+
+// The commands, each with a Copy button: for when the buttons can't (no
+// administrator's password, say).
+function commandList(b, labels = true) {
+  const list = h("div", { class: "ks-cmds" });
+  let last = "";
+  for (const [what, cmd] of b.commands) {
+    if (labels && what !== last) list.append(h("div", { class: "ks-what", text: what }));
+    last = what;
+    list.append(h("div", { class: "ks-cmd" }, h("code", { text: cmd }),
+      h("button", { class: "btn small ghost", text: "Copy", onclick: () => copy(cmd, "the command") })));
+  }
+  return list;
+}
+
+function terminalNote(b) {
+  return h("p", { class: "help", text: (b.platform === "windows"
+    ? "In an Administrator terminal (Start menu, type \"terminal\", right-click it, Run as administrator). "
+    : "In a terminal; each asks for your password. ") + `All of this is also in ${b.help_file}.` });
+}
+
+function commandsSheet() {
+  const b = S.blocked;
+  if (!b) return;
+  sheet((s) => s.show(
+    h("h2", { text: "Get your internet back from a terminal" }),
+    h("p", { class: "lede", text: "The same as the buttons: start the VPN, or turn the kill switch off so your traffic goes out directly, outside the VPN." }),
+    commandList(b), terminalNote(b),
+    h("div", { class: "foot" }, h("button", { class: "btn primary", text: "Done", onclick: s.close }))), { focus: false });
+}
+
+function liftSheet() {
+  const b = S.blocked;
+  sheet((s) => {
+    const err = h("div");
+    const go = h("button", { class: "btn danger solid", text: "Turn it off", onclick: async () => {
+      go.disabled = true; go.textContent = "Waiting for your password…";
+      try {
+        await call("vpn_restore");
+        s.close();
+        toast("The kill switch is off: your traffic goes out directly, outside the VPN");
+      } catch (e) {
+        if (e.message !== "cancelled") err.replaceChildren(errLine(`${e.message}. Use one of the commands below instead.`));
+        go.disabled = false; go.textContent = "Turn it off";
+      }
+      await vpnPoll();
+      await blockedCheck();
+    } });
+    s.show(
+      h("h2", { text: "Turn the kill switch off?" }),
+      h("p", { class: "lede", text: "Your internet works again, but your traffic goes out directly, outside the VPN, so websites see your real address until you start the VPN again. Your system asks for an administrator's password." }),
+      err,
+      b ? h("div", { class: "field" }, h("label", { text: "Or in a terminal" }), commandList({ ...b, commands: b.commands.slice(1, 2) }, false), terminalNote(b)) : null,
+      h("div", { class: "foot" }, h("button", { class: "btn ghost", text: "Cancel", onclick: s.close }), go));
+  }, { focus: false });
+}
+
 function vpnRoute(info) {
   const st = info && info.status;
   if (!st) return "";
@@ -1918,9 +2341,10 @@ function renderVpnEntry() {
   if (!el) return;
   const info = S.vpn.info;
   const state = info ? info.state : "off";
-  el.dataset.state = state;
+  el.dataset.state = S.blocked ? "blocked" : state;
   el.classList.toggle("on", S.open === "vpn");
   el.querySelector(".preview").textContent =
+    S.blocked ? blockedLine() :
     !info ? "Not available" :
     state === "on" ? vpnRoute(info) :
     state === "locked" ? "On, started outside cloak" :
@@ -1933,6 +2357,7 @@ function vpnView() {
   leaving();
   if (S.open !== "vpn") S.vpn.configure = false;
   S.open = "vpn";
+  call("viewing", { conv: null });
   renderRail();
   renderVpnEntry();
   const main = document.getElementById("main");
@@ -2029,6 +2454,7 @@ function drawVpn() {
     if (!st) body.append(h("div", { class: "pending" }, icon("alert"), h("span", { text: S.vpn.offErr || "Loading…" })));
     else if (tab === "hosts") body.append(hostsTab(st));
     else if (tab === "lists") body.append(listsTab(st));
+    else if (tab === "apps") body.append(appsTab(st));
     else if (tab === "rules") body.append(rulesTab(st));
     else body.append(advancedTab(st, info));
   }
@@ -2073,6 +2499,7 @@ function leakCheck() {
 }
 
 function vpnSub(info) {
+  if (S.blocked) return `${blockedLine()}.`;
   if (!info) return "";
   if (info.state === "on") {
     const st = info.status || {};
@@ -2229,7 +2656,7 @@ function eventRow(e, fresh) {
     h("span", { class: "t", text: t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) }),
     h("i", { class: "vdot" }),
     h("span", { class: "hst", text: host(e), title: host(e) }),
-    h("span", { class: "prog", text: e.program || "" }),
+    h("span", { class: "prog", title: e.app || "", text: e.program || "" }),
     h("span", { class: "where", text: e.what === "vpn" ? (e.country ? e.country.toUpperCase() : "VPN") : e.what === "blocked" ? "blocked" : e.what === "failed" ? "failed" : "direct" }));
   el._ev = e;
   return el;
@@ -2275,7 +2702,7 @@ function drawDetail() {
     h("div", { class: "detail-head" }, h("i", { class: "vdot " + e.what }), h("span", { text: what })),
     h("h3", { class: "detail-host", text: e.host }),
     h("div", { class: "kvs" },
-      row("Port", e.port || null), row("Program", e.program), row("Country", e.country && e.country.toUpperCase()),
+      row("Port", e.port || null), row("Program", e.program), row("App", e.app), row("Country", e.country && e.country.toUpperCase()),
       row("Server", e.via), row("Because", e.reason), row("Error", e.error),
       row("At", new Date(e.time).toLocaleTimeString())),
     h("div", { class: "detail-actions" },
@@ -2381,7 +2808,7 @@ function vpnSetup(info) {
 
 // ---------------------------------------------------------------- VPN settings: hosts, blocklists, rules, advanced
 
-const VPN_TABS = [["hosts", "Hosts"], ["lists", "Blocklists"], ["rules", "Rules"], ["advanced", "Advanced"]];
+const VPN_TABS = [["hosts", "Hosts"], ["lists", "Blocklists"], ["apps", "Apps"], ["rules", "Rules"], ["advanced", "Advanced"]];
 
 function fromFile(text) {
   return h("span", { class: "tag", title: "Set in " + (S.vpn.info && S.vpn.info.config_path) + ", which needs an administrator to change", text: text || "config file" });
@@ -2463,6 +2890,77 @@ function routeName(route, st) {
   if (route === "direct") return "Direct";
   if (route === "block") return "Block";
   return (st.profile_names || []).length > 1 ? route : "VPN";
+}
+
+// Per-app routes: an app (by its path, its bytes and its flatpak, snap
+// or bundle id) through a VPN profile, blocked, or direct by opting in.
+function appRouteChip(route, st) {
+  return h("span", { class: "route-chip " + (route === "direct" || route === "block" ? route : "vpn"),
+    title: route === "direct" ? "Direct: sites it talks to see your real address" : "",
+    text: route === "direct" ? "Direct (not private)" : routeName(route, st) });
+}
+
+function appsTab(st) {
+  const apps = st.apps || [];
+  const card = (a) => {
+    const mine = a.source === "yours";
+    return h("div", { class: "rule" + (mine ? "" : " theirs") + (a.route === "direct" ? " warn" : "") },
+      h("div", { class: "rule-n", text: a.running ? "●" : "", title: a.running ? "Running now" : "" }),
+      h("div", { class: "rule-what" },
+        h("b", { text: a.name }),
+        h("span", { class: "mono", text: [a.id, a.path].filter(Boolean).join(" · ") || "by its contents" }),
+        a.changed ? h("span", { class: "help warn-text", text: "Changed since you added it (an update?): it goes through the VPN until you add it again." }) : null),
+      appRouteChip(a.route, st),
+      mine ? h("div", { class: "rule-tools" },
+        h("button", { class: "icon-btn", title: "Remove", "aria-label": "Remove " + a.name, onclick: () => vpnDo({ cmd: "app-remove", name: a.name }, `${a.name} removed: it follows your rules again`) }, icon("trash")))
+        : fromFile());
+  };
+  return h("div", { class: "vtab" },
+    h("section", { class: "vset" },
+      h("div", { class: "section-head" }, h("h3", { text: "Apps" }),
+        h("button", { class: "btn small primary", onclick: () => appSheet(st) }, icon("plus"), "Choose an app")),
+      h("p", { class: "help", text: "Send one app through a profile of its own, block it, or let it go direct. An app is known by its file, its contents and its Flatpak, Snap or bundle id, so a renamed or copied program is still blocked; one that goes direct must be the very program you chose, and goes through the VPN again once it changes. Apps come before your rules." }),
+      h("div", { class: "rules" },
+        ...apps.map(card),
+        !apps.length ? h("div", { class: "rules-empty", text: "No apps of their own yet: every app follows your rules." }) : null)));
+}
+
+function appSheet(st) {
+  sheet((s) => {
+    const title = h("h2", { text: "Choose an app" });
+    let route = (st.profile_names || [])[0] || "block";
+    const routes = [...(st.profile_names || []).map((p) => [p, (st.profile_names || []).length > 1 ? p : "Through the VPN"]), ["block", "Block"], ["direct", "Direct"]];
+    const warn = h("p", { class: "help warn-text" });
+    const showWarn = () => warn.replaceChildren(route === "direct"
+      ? "Direct is not private: the sites this app talks to see your real address, and your network sees where it goes. Only for an app you trust that breaks through a VPN." : "");
+    const other = h("input", { class: "input", placeholder: "/usr/bin/app, firefox, flatpak:org.mozilla.firefox", spellcheck: "false", "aria-label": "Program or id" });
+    const err = h("div");
+    const list = h("div", { class: "panel hostlist" }, h("div", { class: "li empty", text: "Looking for running apps…" }));
+    async function add(arg) {
+      err.replaceChildren();
+      let app;
+      try { app = await call("vpn_app_resolve", { app: arg, route }); }
+      catch (e) { err.replaceChildren(errLine(e.message)); return; }
+      s.close();
+      const where = route === "direct" ? "goes DIRECT, from your real address" : route === "block" ? "is blocked" : `goes through ${routeName(route, st)}`;
+      vpnDo({ cmd: "app", app }, `${app.name} ${where}`);
+    }
+    s.show(title,
+      h("p", { class: "lede", text: "Pick a running app, or give a program's path, its name or its Flatpak, Snap or bundle id." }),
+      h("div", { class: "field" }, h("label", { text: "It goes" }), segmented(routes, route, (v) => { route = v; showWarn(); })),
+      warn, list,
+      h("div", { class: "addline" }, other, h("button", { class: "btn", onclick: () => { const v = other.value.trim(); if (v) add(v); } }, icon("plus"), "Add")),
+      err,
+      h("div", { class: "foot" }, h("button", { class: "btn ghost", text: "Cancel", onclick: s.close })));
+    call("vpn_apps_running").then((running) => {
+      const known = new Map((st.apps || []).map((a) => [a.id || a.path, a.route]));
+      list.replaceChildren(...running.map((r) => h("div", { class: "li" },
+        h("div", { class: "txt" }, h("b", { text: r.name }), h("span", { class: "mono", text: r.id || r.path })),
+        known.has(r.id || r.path) ? appRouteChip(known.get(r.id || r.path), st) : null,
+        h("button", { class: "btn small", text: "Choose", onclick: () => add(r.id || r.path) }))));
+      if (!running.length) list.replaceChildren(h("div", { class: "li empty", text: "No apps found running." }));
+    }).catch((e) => list.replaceChildren(errLine(e.message)));
+  }, { wide: true });
 }
 
 function rulesTab(st) {
@@ -2634,6 +3132,7 @@ function vpnOptions(info) {
 // ---------------------------------------------------------------- start
 
 async function refresh() {
+  if (S.locked) return;
   S.ov = await call("overview");
   applyTheme(S.ov.settings.theme);
   renderRoute(S.ov.status);
@@ -2645,19 +3144,30 @@ async function refresh() {
 }
 
 async function start() {
+  const vault = await call("vault_state").catch(() => null);
+  if (vault && vault.waiting) { unlockScreen(); return; }
+  document.addEventListener("keydown", wipeKey);
   document.getElementById("new-btn").append(icon("plus"));
   document.getElementById("settings-btn").append(icon("gear"));
   document.getElementById("new-btn").addEventListener("click", newMenu);
   document.getElementById("settings-btn").addEventListener("click", settingsSheet);
+  const lockBtn = h("button", { class: "icon-btn", id: "lock-btn", title: `Lock now (${MAC ? "⌘L" : "Ctrl+L"})`, "aria-label": "Lock now", hidden: true, onclick: lockNow }, icon("lock"));
+  document.getElementById("settings-btn").before(lockBtn);
+  lockState();
+  for (const ev of ["keydown", "pointerdown", "pointermove", "wheel", "touchstart"]) {
+    document.addEventListener(ev, touched, { capture: true, passive: true });
+  }
   document.getElementById("route").addEventListener("click", settingsSheet);
   document.getElementById("search").addEventListener("input", (e) => { S.filter = e.target.value; searchMessages(); renderRail(); });
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); document.getElementById("search").focus(); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") { e.preventDefault(); newMenu(); }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "l" && S.lockable && !S.locked) { e.preventDefault(); lockNow(); }
   });
   window.addEventListener("focus", () => { if (S.open && !S.open.startsWith("x:")) call("mark_read", { conv: S.open }); });
 
-  await listen("msg", (e) => onMsg(e.payload));
+  await listen("msg", (e) => { if (!S.locked) onMsg(e.payload); });
+  await listen("locked", (e) => lockView(e.payload.count));
   await listen("convs", () => refresh());
   await listen("gone", (e) => onGone(e.payload));
   await listen("status", (e) => { if (S.ov) S.ov.status = e.payload; renderRoute(e.payload); });
@@ -2678,16 +3188,20 @@ async function start() {
     }
   });
   await listen("vpn-events", (e) => vpnEvents(e.payload));
-  await listen("vpn-changed", () => vpnPoll());
+  await listen("vpn-changed", () => { vpnPoll(); blockedCheck(); });
+  await listen("kill-switch", (e) => renderBlocked(e.payload));
+  await listen("kill-switch-off", () => { if (S.blocked) liftSheet(); });
+  blockedCheck();
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && S.th && !document.querySelector(".layer, .lightbox")) closeThread();
   });
   await refresh();
+  if (S.ov.history_problem) toast(S.ov.history_problem, true);
   setupRail();
   home();
   setupDrop();
   vpnPoll();
-  setInterval(() => { if (S.open !== "vpn") vpnPoll(); }, 5000);
+  setInterval(() => { if (S.open !== "vpn" && !S.locked) vpnPoll(); }, 5000);
 }
 
 start().catch((e) => toast(String(e.message || e), true));

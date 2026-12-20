@@ -69,11 +69,14 @@ def test_file_to_a_path(relay, tmp_path):
 def test_wrong_code(relay):
     codes = queue.Queue()
     sent = in_thread(cloak.send, b"x", on_code=codes.put, relay=relay, direct=True)
-    channel = code_from(codes).split("-")[0]
+    code = code_from(codes)
+    channel = code.split("-")[0]
     with pytest.raises(cloak.CloakError, match="don't match"):
         cloak.receive(f"{channel}-acid-acorn", relay=relay, direct=True)
-    with pytest.raises(cloak.CloakError):
-        sent()
+    # A wrong code doesn't end the transfer: the right one still works
+    # (a code takes 3 tries, each one guess at the words).
+    assert cloak.receive(code, as_bytes=True, relay=relay, direct=True) == b"x"
+    sent()
 
 
 def test_chat(relay):
@@ -160,3 +163,19 @@ def test_seal_and_unseal(tmp_path, monkeypatch):
     monkeypatch.setenv("CLOAK_CONFIG_DIR", str(tmp_path / "someone else"))
     with pytest.raises(cloak.ConfigError, match="wasn't sealed for you"):
         cloak.unseal(sealed)
+
+
+def test_everything_is_exported():
+    import typing
+
+    from cloak import e2e
+
+    for name in e2e.__all__:
+        assert hasattr(e2e, name), name
+        assert getattr(cloak, name) is getattr(e2e, name), name
+    assert {"seal", "unseal"} <= set(e2e.__all__)
+    # The annotations resolve (every name in them is imported).
+    for name in e2e.__all__:
+        obj = getattr(e2e, name)
+        if callable(obj) and not isinstance(obj, type):
+            typing.get_type_hints(obj)

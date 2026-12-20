@@ -97,14 +97,23 @@ jobs:
           - { os: macos-15-intel, target: aarch64-apple-darwin, file: cloak-macos-arm64.tar.gz }
           - { os: macos-15-intel, target: x86_64-apple-darwin, file: cloak-macos-x86_64.tar.gz }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, file: cloak-windows-x86_64.zip, wintun: amd64 }
+          # The Linux build again, on another runner, in another folder and
+          # with another umask: the `reproducible` job checks that it comes
+          # out the same, byte for byte. Not published.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, file: cloak-linux-x86_64.tar.gz, rebuild: true }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
         shell: bash
+        working-directory: ${{ matrix.rebuild && 'elsewhere/to/check/paths' || '.' }}
     env:
       CLOAK_BUILD: ${{ needs.prepare.outputs.build }}
     steps:
+      - name: Folder
+        if: matrix.rebuild
+        working-directory: .
+        run: mkdir -p elsewhere/to/check/paths
       - name: Check out
         run: eval "$CLONE"
       - name: Build settings
@@ -138,9 +147,20 @@ jobs:
       - name: Build
         run: |
           rustup target add ${{ matrix.target }}
-          cargo build --release --locked -p cloak-cli --target ${{ matrix.target }}
+          cargo build --release --locked -p cloak-cli --features impersonate,tor-pt --target ${{ matrix.target }}
+      - name: No simulation hooks
+        # The `sim` features (cloak-send's, cloak-web's, cloak-vpn's) let
+        # cloak-sim replace randomness and the network. Only cloak-sim
+        # turns them on, and only as a dev-dependency: never in a release.
+        run: |
+          if cargo tree --locked -p cloak-cli --features impersonate,tor-pt --target ${{ matrix.target }} \
+              -e features --prefix none | grep 'feature "sim"'; then
+            echo "::error::a simulation feature is on in the release build"
+            exit 1
+          fi
       - name: Package
         run: |
+          if [ -n "${{ matrix.rebuild }}" ]; then umask 077; fi
           mkdir -p dist/cloak
           cp README.md LICENSE* dist/cloak/ 2>/dev/null || true
           if [[ "${{ matrix.target }}" == *windows* ]]; then
@@ -161,17 +181,41 @@ jobs:
           if [[ "${{ matrix.target }}" == *windows* ]]; then
             (cd dist && 7z a -tzip ../${{ matrix.file }} cloak >/dev/null)
           elif tar --version 2>/dev/null | grep -q GNU; then
-            tar -C dist --sort=name --owner=0 --group=0 --numeric-owner -cf - cloak | gzip -9n > ${{ matrix.file }}
+            tar -C dist --sort=name --owner=0 --group=0 --numeric-owner --mode=u+rwX,go+rX,go-w \
+              -cf - cloak | gzip -9n > ${{ matrix.file }}
           else
             tar -C dist --uid 0 --gid 0 --numeric-owner -cf - cloak | gzip -9n > ${{ matrix.file }}
           fi
       - name: Hand over
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-${{ matrix.target }}
-          path: ${{ matrix.file }}
+          name: ${{ matrix.rebuild && 'rebuild' || 'release' }}-${{ matrix.target }}
+          path: ${{ matrix.rebuild && 'elsewhere/to/check/paths/' || '' }}${{ matrix.file }}
           retention-days: 3
           if-no-files-found: error
+
+  # Backs the reproducible-builds claim: the Linux build, made twice on
+  # separate runners, must come out the same.
+  reproducible:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Collect
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: "*-x86_64-unknown-linux-gnu"
+          path: out
+      - name: Compare
+        run: |
+          a=out/release-x86_64-unknown-linux-gnu/cloak-linux-x86_64.tar.gz
+          b=out/rebuild-x86_64-unknown-linux-gnu/cloak-linux-x86_64.tar.gz
+          sha256sum "$a" "$b"
+          if ! cmp -s "$a" "$b"; then
+            echo "::error title=Reproducible build::the two builds of cloak-linux-x86_64.tar.gz differ"
+            exit 1
+          fi
 
   # The desktop app (desktop/, Tauri), unsigned for now: a .deb and an
   # AppImage for Linux, a .dmg per Mac, an installer for Windows.
@@ -223,6 +267,15 @@ jobs:
           # The same as --locked: fails if Cargo.lock doesn't match.
           cargo fetch --locked
           cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+      - name: No simulation hooks
+        # As for the command line: no `sim` feature in what's released.
+        working-directory: desktop
+        run: |
+          if cargo tree --locked --target ${{ matrix.target }} -e features --prefix none \
+              | grep 'feature "sim"'; then
+            echo "::error::a simulation feature is on in the release build"
+            exit 1
+          fi
       - name: Package
         run: |
           b=desktop/target/${{ matrix.target }}/release/bundle

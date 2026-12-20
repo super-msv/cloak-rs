@@ -1,14 +1,24 @@
 [package]
 name = "cloak-vpn"
-description = "A system-wide VPN for Linux that sends each connection through rotating VPN tunnels, with per-host, per-program and per-user rules"
+description = "A system-wide VPN for Linux, macOS and Windows that sends each connection through rotating VPN tunnels, with per-host, per-program and per-user rules"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-readme.workspace = true
+readme = "README.md"
 keywords.workspace = true
 categories = ["command-line-utilities", "network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+# A stand-in for the system (commands, /proc), for simulation tests
+# (cloak-sim). Not for use otherwise.
+sim = []
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
@@ -20,6 +30,7 @@ rand.workspace = true
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.10"
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "fs", "io-util"] }
 toml = "1.2.3"
 tracing.workspace = true
@@ -41,6 +52,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Pipes",
     "Win32_System_Rpc",
     "Win32_System_Threading",
     "Win32_System_Time",

@@ -1,5 +1,6 @@
 //! A chat over a [`Session`]: lines typed on each side, shown on the other.
 
+use crate::cover::Pacer;
 use crate::session::{FRAME_MAX, Kind, Session};
 use crate::transfer::clean;
 
@@ -10,18 +11,56 @@ pub enum Event {
     Message(String),
     /// The other side left.
     Left,
+    /// Something about the chat itself (no cover traffic, say).
+    Note(String),
 }
 
 /// Runs a chat: sends each line from `lines` (until it ends), reports
 /// what the other side says to `on_event`. Ends when either side leaves.
+/// With cover traffic on ([`crate::cover::configure`]), lines go out at
+/// the cover moments.
 pub async fn run(
     session: Session,
+    lines: tokio::sync::mpsc::Receiver<String>,
+    on_event: impl FnMut(Event) + Send,
+) -> Result<(), String> {
+    run_with(session, lines, crate::cover::configured(), on_event).await
+}
+
+/// [`run`], with cover traffic every `cover` on average (see
+/// [`crate::cover`]), or none.
+///
+/// # Examples
+///
+/// ```no_run
+/// # async fn run(session: cloak_send::Session) -> Result<(), String> {
+/// use std::time::Duration;
+/// use cloak_send::chat::{self, Event};
+///
+/// let (lines, rx) = tokio::sync::mpsc::channel(16);
+/// lines.send("hello".to_string()).await.ok();
+/// chat::run_with(session, rx, Some(Duration::from_secs(1)), |event| match event {
+///     Event::Message(text) => println!("them: {text}"),
+///     Event::Note(note) => eprintln!("({note})"),
+///     Event::Left => eprintln!("they left"),
+/// })
+/// .await
+/// # }
+/// ```
+pub async fn run_with(
+    session: Session,
     mut lines: tokio::sync::mpsc::Receiver<String>,
+    cover: Option<std::time::Duration>,
     mut on_event: impl FnMut(Event) + Send,
 ) -> Result<(), String> {
-    let (mut tx, mut rx) = session.split();
+    let (tx, mut rx) = session.split();
+    let (mut tx, note) = Pacer::new(tx, cover);
+    if let Some(note) = note {
+        on_event(Event::Note(note.to_string()));
+    }
     loop {
         tokio::select! {
+            () = tx.due() => tx.fire().await.map_err(|e| e.to_string())?,
             line = lines.recv() => match line {
                 Some(line) => {
                     for chunk in chunks(&line) {
@@ -29,8 +68,7 @@ pub async fn run(
                     }
                 }
                 None => {
-                    let _ = tx.send(Kind::Bye, &[]).await;
-                    tx.close().await;
+                    tx.leave().await;
                     return Ok(());
                 }
             },

@@ -3,9 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::Deserialize;
 
-use super::{
-    BoxFuture, Provider, country_matches, get_json, iso_country, parse_addresses, resolve_hosts,
-};
+use super::{BoxFuture, Fetch, Provider, country_matches, iso_country, parse_addresses};
 use crate::{Endpoint, Key, Result, WireGuard};
 
 /// AzireVPN's public list of locations (<https://www.azirevpn.com/docs/api/locations>;
@@ -28,6 +26,17 @@ const DNS: &str = "10.0.0.1";
 /// Each location is a hostname pool (e.g. `se-sto.azirevpn.net`), resolved when
 /// the provider loads; WireGuard listens on port 51820, as in vopono's
 /// AzireVPN support.
+///
+/// # Examples
+///
+/// ```
+/// # fn run() -> cloak_reqwest::Result<()> {
+/// use cloak_reqwest::provider::AzireVpn;
+///
+/// let key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+/// let azire = AzireVpn::new(key, "10.0.12.34")?.country("SE");
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug)]
 pub struct AzireVpn {
     private_key: Key,
@@ -86,6 +95,7 @@ impl AzireVpn {
                     mtu: 1420,
                     keepalive: Some(25),
                     obfuscation: Default::default(),
+                    quantum: Default::default(),
                 },
             });
         }
@@ -94,10 +104,16 @@ impl AzireVpn {
 }
 
 impl Provider for AzireVpn {
-    fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+    fn name(&self) -> Option<&str> {
+        Some("azirevpn")
+    }
+
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
         Box::pin(async move {
-            let list = self.select(get_json(http, SERVERS_URL).await?);
-            let ips = resolve_hosts(list.iter().map(|l| l.pool.clone())).await;
+            let list = self.select(fetch.json("azirevpn", SERVERS_URL).await?);
+            let ips = fetch
+                .resolve_hosts(list.iter().map(|l| l.pool.clone()))
+                .await;
             Ok(self.endpoints_from(list, &ips))
         })
     }
@@ -163,7 +179,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn fetches_live_server_list() {
-        let endpoints = azire().endpoints(&reqwest::Client::new()).await.unwrap();
+        let endpoints = azire()
+            .endpoints(&Fetch::direct(None).unwrap())
+            .await
+            .unwrap();
         assert!(endpoints.len() > 30, "{}", endpoints.len());
     }
 }

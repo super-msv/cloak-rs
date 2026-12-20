@@ -15,6 +15,7 @@ use crate::session::{FRAME_MAX, Kind, Session};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum What {
+    /// A single file.
     File,
     /// A folder, sent as a tar stream.
     Folder,
@@ -36,11 +37,14 @@ pub enum What {
     Reaction,
     /// How long messages last from now on (see [`crate::timer`]).
     Timer,
+    /// The sender's new identity key (see [`crate::rotate`]).
+    Rotate,
 }
 
 /// The sender's first message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
+    /// What kind of thing it is.
     pub what: What,
     /// File or folder name (no path), as the sender has it.
     #[serde(default)]
@@ -89,30 +93,88 @@ impl Offer {
     }
 }
 
-/// Text from the other side, made safe to print: no terminal control
-/// sequences, no right-to-left overrides.
+/// Marks what was received (a file, or everything in a folder) as coming
+/// from elsewhere, as a browser marks a download, so the system warns
+/// before running it or opening it with macros: the Mark of the Web
+/// (`Zone.Identifier`, zone 3: the internet) on Windows, the quarantine
+/// attribute on macOS. Nothing on other systems. Best effort: a file
+/// system without them still keeps the file.
+pub fn mark_received(path: &Path) {
+    let Ok(meta) = path.symlink_metadata() else {
+        return;
+    };
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            mark_received(&entry.path());
+        }
+    } else if meta.is_file() {
+        mark_file(path);
+    }
+}
+
+#[cfg(windows)]
+fn mark_file(path: &Path) {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+#[cfg(target_os = "macos")]
+fn mark_file(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Flags; when, in hex; the app that saved it.
+    let value = format!("0081;{secs:08x};cloak;");
+    // SAFETY: valid C strings and a buffer of the length given.
+    unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        );
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn mark_file(_: &Path) {}
+
+/// Text from the other side, made safe to print on one line: escape
+/// sequences (with what they carry), control characters and bidi
+/// controls removed, line breaks and tabs as spaces
+/// ([`cloak_reqwest::safe::line`]).
 pub fn clean(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-            if (c.is_control() && c != '\t') || bidi {
-                '\u{FFFD}'
-            } else {
-                c
-            }
-        })
-        .collect()
+    cloak_reqwest::safe::line(text).into_owned()
 }
 
 /// What to send.
 #[derive(Debug, Clone)]
 pub enum Source {
+    /// A file at this path.
     File(PathBuf),
+    /// A folder at this path, sent as a tar stream with its files as they
+    /// are, their times and permissions, but never their owners (uid and
+    /// gid 0, no user or group names).
     Folder(PathBuf),
+    /// A folder at this path, sent as a tar stream with each file's
+    /// metadata removed, and no times, owners or permissions (see
+    /// [`crate::strip`]).
+    StrippedFolder(PathBuf),
+    /// Standard input, as a stream.
     Stdin,
     /// Data in memory, offered as a file with this name.
     Bytes {
+        /// The name to offer it as.
         name: String,
+        /// The contents.
         data: bytes::Bytes,
     },
 }
@@ -133,6 +195,7 @@ impl Source {
         })
     }
 
+    /// What to tell the receiver about it (name, size).
     pub fn offer(&self) -> io::Result<Offer> {
         let name = |p: &Path| {
             std::fs::canonicalize(p)
@@ -148,7 +211,7 @@ impl Source {
                 resume: true,
                 reply_to: None,
             },
-            Source::Folder(p) => Offer {
+            Source::Folder(p) | Source::StrippedFolder(p) => Offer {
                 what: What::Folder,
                 name: name(p),
                 size: None,
@@ -172,7 +235,19 @@ impl Source {
         })
     }
 
-    pub(crate) async fn reader(&self) -> io::Result<Pin<Box<dyn AsyncRead + Send>>> {
+    /// The bytes that go out for it: a folder as a tar stream (built on a
+    /// blocking thread, so call it inside a Tokio runtime).
+    ///
+    /// ```no_run
+    /// # async fn run() -> std::io::Result<()> {
+    /// use cloak_send::transfer::Source;
+    /// use tokio::io::AsyncReadExt;
+    ///
+    /// let mut tar = Vec::new();
+    /// Source::Folder("photos".into()).reader().await?.read_to_end(&mut tar).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn reader(&self) -> io::Result<Pin<Box<dyn AsyncRead + Send>>> {
         Ok(match self {
             Source::File(p) => Box::pin(tokio::fs::File::open(p).await?),
             Source::Stdin => Box::pin(tokio::io::stdin()),
@@ -182,19 +257,38 @@ impl Source {
                 let dir = p.clone();
                 let handle = Handle::current();
                 tokio::task::spawn_blocking(move || {
-                    let mut tar = tar::Builder::new(BlockingWriter {
+                    let w = BlockingWriter {
                         inner: writer,
                         handle,
-                    });
-                    tar.follow_symlinks(false);
-                    let result = tar.append_dir_all(".", &dir).and_then(|()| tar.finish());
-                    if let Err(e) = result {
+                    };
+                    if let Err(e) = crate::strip::tar_folder(&dir, w, true) {
+                        tracing::warn!("reading {}: {e}", dir.display());
+                    }
+                });
+                Box::pin(reader)
+            }
+            Source::StrippedFolder(p) => {
+                let (writer, reader) = tokio::io::duplex(256 * 1024);
+                let dir = p.clone();
+                let handle = Handle::current();
+                tokio::task::spawn_blocking(move || {
+                    let w = BlockingWriter {
+                        inner: writer,
+                        handle,
+                    };
+                    if let Err(e) = crate::strip::tar_folder(&dir, w, false) {
                         tracing::warn!("reading {}: {e}", dir.display());
                     }
                 });
                 Box::pin(reader)
             }
         })
+    }
+
+    /// This, with its metadata removed (see [`crate::strip::source`]), and
+    /// what was removed, for each file worth a word.
+    pub fn stripped(&self) -> Result<(Source, Vec<crate::strip::Report>), String> {
+        crate::strip::source(self)
     }
 }
 
@@ -288,15 +382,44 @@ pub async fn send(
         sent = from;
         progress(sent, total);
     }
+    // With the total padded (`cloak send --pad`): what this session sends
+    // (content, then zeros) is cut into full frames at fixed places, so
+    // every frame's size follows from the padded total alone.
+    let from = sent;
+    let mut padding = None;
     loop {
         let n = read_full(&mut reader, &mut buf).await.map_err(proto)?;
         if n == 0 {
             break;
         }
         hash.update(&buf[..n]);
-        session.send(Kind::Data, &buf[..n]).await.map_err(proto)?;
+        let mut extra = 0;
+        if n < buf.len() && session.pads_total() {
+            let here = sent + n as u64 - from;
+            let left = crate::pad::item_size(here, u64::MAX) - here;
+            extra = left.min((FRAME_MAX - n) as u64) as usize;
+            padding = Some(left - extra as u64);
+        }
+        session
+            .send_padded(Kind::Data, &buf[..n], extra)
+            .await
+            .map_err(proto)?;
         sent += n as u64;
         progress(sent, total);
+    }
+    if session.pads_total() {
+        let mut left = padding.unwrap_or_else(|| {
+            let here = sent - from;
+            crate::pad::item_size(here, u64::MAX) - here
+        });
+        while left > 0 {
+            let n = left.min(FRAME_MAX as u64) as usize;
+            session
+                .send_padded(Kind::Pad, &[], n)
+                .await
+                .map_err(proto)?;
+            left -= n as u64;
+        }
     }
     if let Some(total) = total
         && sent != total
@@ -350,6 +473,7 @@ pub enum Target {
     File(PathBuf),
     /// A folder at this path (must not exist).
     Folder(PathBuf),
+    /// Standard output.
     Stdout,
 }
 
@@ -365,6 +489,7 @@ impl Target {
             (What::Group, _) => return Err("that's a group update, not a file".into()),
             (What::Reaction, _) => return Err("that's a reaction, not a file".into()),
             (What::Timer, _) => return Err("that's a timer setting, not a file".into()),
+            (What::Rotate, _) => return Err("that's a change of key, not a file".into()),
             (What::Device, _) => {
                 return Err("that's for linking a device: use `cloak devices link`".into());
             }
@@ -454,6 +579,10 @@ impl Sink {
                         let mut entry = entry?;
                         let kind = entry.header().entry_type();
                         if kind.is_file() || kind.is_dir() {
+                            // A sender that left the times out sends 0:
+                            // the files are then dated now, not 1970.
+                            let dated = entry.header().mtime().is_ok_and(|t| t != 0);
+                            entry.set_preserve_mtime(dated);
                             entry.unpack_in(&dir)?;
                         }
                     }
@@ -539,7 +668,9 @@ impl Sink {
                         ),
                     ));
                 }
-                tokio::fs::rename(&part, &path).await
+                tokio::fs::rename(&part, &path).await?;
+                mark_received(&path);
+                Ok(())
             }
             Sink::Folder(mut w, task, part, path) => {
                 let _ = w.shutdown().await;
@@ -559,7 +690,9 @@ impl Sink {
                         ),
                     ));
                 }
-                std::fs::rename(&part, &path)
+                std::fs::rename(&part, &path)?;
+                mark_received(&path);
+                Ok(())
             }
         }
     }
@@ -752,7 +885,13 @@ mod tests {
         assert_eq!(offer("report.pdf").safe_name().unwrap(), "report.pdf");
         assert_eq!(offer("../../etc/passwd").safe_name().unwrap(), "passwd");
         assert_eq!(offer("C:\\x\\a.txt").safe_name().unwrap(), "a.txt");
-        assert_eq!(offer("a\x1b[2Jb").safe_name().unwrap(), "a\u{FFFD}[2Jb");
+        assert_eq!(offer("a\x1b[2Jb").safe_name().unwrap(), "ab");
+        assert_eq!(
+            offer("a\x1b]0;title\x07\u{202e}fdp.exe")
+                .safe_name()
+                .unwrap(),
+            "afdp.exe"
+        );
         assert_eq!(offer("x:y").safe_name().unwrap(), "x_y");
         assert!(offer("..").safe_name().is_none());
         assert_eq!(offer(".bash_profile").safe_name().unwrap(), "bash_profile");
@@ -766,8 +905,9 @@ mod tests {
 
     #[test]
     fn cleaned_text() {
-        assert_eq!(clean("hi\tthere"), "hi\tthere");
-        assert_eq!(clean("a\x1b]0;x\x07b"), "a\u{FFFD}]0;x\u{FFFD}b");
-        assert_eq!(clean("abc\u{202E}def"), "abc\u{FFFD}def");
+        assert_eq!(clean("hi\tthere\nyou"), "hi there you");
+        assert_eq!(clean("a\x1b]0;x\x07b"), "ab");
+        assert_eq!(clean("a\x1b]52;c;eA==\x1b\\b\u{9b}2Jc"), "abc");
+        assert_eq!(clean("abc\u{202E}def"), "abcdef");
     }
 }

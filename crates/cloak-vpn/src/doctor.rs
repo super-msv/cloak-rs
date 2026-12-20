@@ -242,11 +242,197 @@ async fn network_checks(vpn: &VpnArgs, compare_direct: bool) -> (Vec<Check>, Dae
             None
         };
         checks.push(judge_ipv6(block_ipv6, kill_switch, probe));
+        checks.extend(judge_udp(
+            status["udp"].as_str().unwrap_or("block"),
+            status["direct_stun"].as_bool().unwrap_or(false),
+        ));
+        #[cfg(target_os = "linux")]
+        checks.extend(forwarding_check(kill_switch));
     }
+    let kill_switch = match &daemon {
+        Daemon::Up(status) => status["kill_switch"].as_bool().unwrap_or(false),
+        _ => false,
+    };
+    checks.push(judge_routes(&route_leaks(&daemon), kill_switch));
     (checks, daemon)
 }
 
-async fn vpn_client(vpn: &VpnArgs) -> Result<Client, String> {
+/// UDP that `udp = "direct"` lets out from your own address.
+pub fn judge_udp(udp: &str, direct_stun: bool) -> Option<Check> {
+    if udp != "direct" {
+        return None;
+    }
+    Some(if direct_stun {
+        check(
+            "udp",
+            Level::Fail,
+            "UDP: goes out directly, from your own address (udp = \"direct\"), STUN \
+             included (direct_stun = true): any website can learn your real address \
+             through your browser's WebRTC",
+        )
+    } else {
+        check(
+            "udp",
+            Level::Warn,
+            "UDP: goes out directly, from your own address (udp = \"direct\"): games, \
+             calls and QUIC show it to whoever they talk to. STUN stays blocked, so \
+             websites can't learn it through WebRTC (set udp = \"block\" to keep it hidden)",
+        )
+    })
+}
+
+/// Whether this computer forwards traffic for containers and VMs.
+#[cfg(target_os = "linux")]
+fn forwarding_check(kill_switch: bool) -> Option<Check> {
+    let on = |p: &str| std::fs::read_to_string(p).is_ok_and(|t| t.trim() == "1");
+    let forwarding =
+        on("/proc/sys/net/ipv4/ip_forward") || on("/proc/sys/net/ipv6/conf/all/forwarding");
+    let mut bridges: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().join("bridge").is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    bridges.sort();
+    judge_forwarding(forwarding, &bridges, kill_switch)
+}
+
+pub fn judge_forwarding(forwarding: bool, bridges: &[String], kill_switch: bool) -> Option<Check> {
+    if !forwarding && bridges.is_empty() {
+        return None;
+    }
+    let what = if bridges.is_empty() {
+        "this computer forwards traffic".to_string()
+    } else {
+        format!("this computer has network bridges ({})", bridges.join(", "))
+    };
+    Some(check(
+        "forwarding",
+        Level::Warn,
+        if kill_switch {
+            format!(
+                "Containers and VMs: {what}. The system VPN carries their connections and \
+                 the kill switch covers them, but `programs` and `users` rules can't tell \
+                 them apart"
+            )
+        } else {
+            format!(
+                "Containers and VMs: {what}. The system VPN carries their connections while \
+                 it runs, but with the kill switch off they go out directly if it stops \
+                 (kill_switch = true in the config)"
+            )
+        },
+    ))
+}
+
+/// Routes that take addresses on the internet around the VPN, as the
+/// network may push them (TunnelVision).
+fn route_leaks(daemon: &Daemon) -> Vec<String> {
+    let status = match daemon {
+        Daemon::Up(s) => Some(s),
+        _ => None,
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let iface = status
+            .and_then(|s| s["interface"].as_str())
+            .unwrap_or("cloak0");
+        tool_output("ip", &["-4", "route", "show", "table", "main"])
+            .map(|t| crate::system::route_leaks(&t, iface))
+            .unwrap_or_default()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = status;
+        tool_output("netstat", &["-rn", "-f", "inet"])
+            .map(|t| macos_route_leaks(&t))
+            .unwrap_or_default()
+    }
+    #[cfg(windows)]
+    {
+        let gateway = status
+            .and_then(|s| s["dns_server"].as_str())
+            .unwrap_or("10.89.0.1");
+        tool_output("route.exe", &["print", "-4"])
+            .map(|t| windows_route_leaks(&t, gateway))
+            .unwrap_or_default()
+    }
+}
+
+/// What a system tool printed, if it ran.
+fn tool_output(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Wide routes for the internet on a real interface, from macOS's
+/// `netstat -rn -f inet` (cloak's and other VPNs' utun routes aside).
+pub fn macos_route_leaks(table: &str) -> Vec<String> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let (dest, netif) = (*words.first()?, *words.get(3)?);
+            if dest == "default" || netif.starts_with("utun") {
+                return None;
+            }
+            let (addr, len) = crate::system::parse_prefix(dest)?;
+            (len < 8 && !crate::system::private_v4(addr))
+                .then(|| crate::system::route_leak_text(dest, line, false))
+        })
+        .collect()
+}
+
+/// The same from Windows' `route print -4`, apart from cloak's own routes
+/// (through `gateway`).
+pub fn windows_route_leaks(table: &str, gateway: &str) -> Vec<String> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let [dest, mask, via, ..] = words.as_slice() else {
+                return None;
+            };
+            let addr: Ipv4Addr = dest.parse().ok()?;
+            let len = u32::from(mask.parse::<Ipv4Addr>().ok()?).leading_ones();
+            if len == 0 || *via == gateway || len >= 8 || crate::system::private_v4(addr) {
+                return None;
+            }
+            Some(crate::system::route_leak_text(
+                &format!("{addr}/{len}"),
+                line,
+                false,
+            ))
+        })
+        .collect()
+}
+
+pub fn judge_routes(leaks: &[String], kill_switch: bool) -> Check {
+    if leaks.is_empty() {
+        return check(
+            "routes",
+            Level::Ok,
+            "Routes: the network doesn't route any of the internet around the VPN",
+        );
+    }
+    check(
+        "routes",
+        if kill_switch {
+            Level::Warn
+        } else {
+            Level::Fail
+        },
+        format!("Routes: {}", leaks.join("; ")),
+    )
+}
+
+pub(crate) async fn vpn_client(vpn: &VpnArgs) -> Result<Client, String> {
     if cloak_reqwest::envfile::locked() {
         return Err("your settings are encrypted and their key isn't available \
                     (is the keychain locked?)"
@@ -260,7 +446,7 @@ async fn vpn_client(vpn: &VpnArgs) -> Result<Client, String> {
         .map_err(|e| e.to_string())
 }
 
-async fn fetch(http: &reqwest::Client, url: &str) -> Result<String, String> {
+pub(crate) async fn fetch(http: &reqwest::Client, url: &str) -> Result<String, String> {
     let response = http
         .get(url)
         .timeout(TIMEOUT)
@@ -405,7 +591,7 @@ async fn probe_ipv6() -> Probe {
 }
 
 /// The DNS servers the system is set to use, if this system says.
-fn system_dns_servers() -> Option<Vec<IpAddr>> {
+pub(crate) fn system_dns_servers() -> Option<Vec<IpAddr>> {
     let output = |program: &str, args: &[&str]| -> Option<String> {
         let out = std::process::Command::new(program)
             .args(args)
@@ -1133,6 +1319,51 @@ mod tests {
             judge_ipv6(true, true, Some(Probe::Stopped("refused".into()))).level,
             Level::Ok
         );
+    }
+
+    #[test]
+    fn judges_direct_udp_and_forwarding() {
+        assert!(judge_udp("block", true).is_none());
+        let c = judge_udp("direct", false).unwrap();
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.text.contains("STUN stays blocked"), "{}", c.text);
+        assert_eq!(judge_udp("direct", true).unwrap().level, Level::Fail);
+
+        assert!(judge_forwarding(false, &[], true).is_none());
+        let c = judge_forwarding(true, &["docker0".into(), "virbr0".into()], true).unwrap();
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.text.contains("docker0, virbr0"), "{}", c.text);
+        let c = judge_forwarding(true, &[], false).unwrap();
+        assert!(c.text.contains("kill_switch = true"), "{}", c.text);
+    }
+
+    #[test]
+    fn finds_routes_around_the_vpn() {
+        let mac = "Routing tables\n\nInternet:\n\
+                   Destination        Gateway            Flags               Netif Expire\n\
+                   default            192.168.1.1        UGScg                 en0\n\
+                   0/1                10.89.0.1          UGScg               utun4\n\
+                   0/1                192.168.1.66       UGSc                  en0\n\
+                   128.0/1            192.168.1.66       UGSc                  en0\n\
+                   10.8/16            192.168.1.1        UGSc                  en0\n\
+                   192.168.1          link#11            UCS                   en0      !\n";
+        let found = macos_route_leaks(mac);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("0/1") && found[0].contains("192.168.1.66"));
+        let win = "IPv4 Route Table\n\
+                   Active Routes:\n\
+                   Network Destination        Netmask          Gateway       Interface  Metric\n\
+                   0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.20     25\n\
+                   0.0.0.0        128.0.0.0        10.89.0.1        10.89.0.2      1\n\
+                   0.0.0.0        128.0.0.0     192.168.1.66    192.168.1.20     25\n\
+                   128.0.0.0        128.0.0.0     192.168.1.66    192.168.1.20     25\n\
+                   192.168.1.0    255.255.255.0         On-link    192.168.1.20    281\n";
+        let found = windows_route_leaks(win, "10.89.0.1");
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].starts_with("the network routes 0.0.0.0/1"));
+        assert_eq!(judge_routes(&[], false).level, Level::Ok);
+        assert_eq!(judge_routes(&found, true).level, Level::Warn);
+        assert_eq!(judge_routes(&found, false).level, Level::Fail);
     }
 
     #[test]

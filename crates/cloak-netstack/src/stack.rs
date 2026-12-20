@@ -59,6 +59,7 @@ pub enum Upstream {
     Tcp(TcpStream),
 }
 
+/// A boxed, sendable future, as [`Handler`] methods return.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// How to answer a DNS lookup.
@@ -96,6 +97,7 @@ pub struct Config {
     pub gateway: Ipv4Addr,
     /// Prefix length of the TUN device's subnet.
     pub prefix: u8,
+    /// The TUN device's MTU.
     pub mtu: usize,
 }
 

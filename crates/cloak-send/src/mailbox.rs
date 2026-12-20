@@ -14,7 +14,24 @@
 //!   one of them, an X25519 key of the sender's own and ML-KEM-768:
 //!   forward secret and post-quantum. A slot to the long-term key alone,
 //!   `K`, is neither: it's there when the recipient has no prekeys, or one
-//!   of their devices hasn't (see [`crate::prekey`]).
+//!   of their devices hasn't (see [`crate::prekey`]). A sender that knows
+//!   a device has prekeys keeps using its last weekly one until it
+//!   expires, whatever the relay does, and says so when it can't
+//!   ([`Delivery`]).
+//! - **Who sent it.** A prekey slot can only be made with the sender's key
+//!   or the prekey's secret: not with the recipient's long-term key alone.
+//!   A long-term slot can (Noise `K` authenticates by DH(sender,
+//!   recipient), which the recipient's key computes too). So an item read
+//!   through a long-term slot is marked as from an unverified sender
+//!   ([`Collected::sender_verified`]), and refused outright once the
+//!   reading device has had prekeys out for the sender for longer than
+//!   the relay keeps items (a genuine sender would have used them): a
+//!   stolen identity key alone can't pose as a contact to a device that's
+//!   in regular use. Group changes aren't taken from unverified senders.
+//! - **Deniable.** Nothing in an item is signed: the recipient can tell it
+//!   came from the sender, but can't prove it to anyone else (they could
+//!   have made it themselves). Group items, in contrast, carry Ed25519
+//!   signatures (see [`crate::group`]).
 //! - After the slots, a [`Header`], then the content in encrypted chunks
 //!   and a SHA-256 checksum of it, as in a live transfer.
 //! - Best effort: a full mailbox, or a relay out of room, drops the oldest
@@ -26,16 +43,19 @@
 //!   (in the encrypted header), so the recipient can tell when the relay
 //!   dropped or held some back ([`missing`]).
 //!
-//! An item's first chunk: a version byte, the number of slots, each slot
-//! (a byte saying which kind, [`LONG_TERM`] or [`PREKEY`], its length, and
-//! for a prekey its ID, the sender's fresh X25519 key and the ML-KEM
-//! ciphertext, all in the Noise prologue, then the Noise message), then
-//! the header, encrypted with the content key (XChaCha20-Poly1305, nonce
-//! 0). Each later chunk is encrypted the same way, numbered from 1.
+//! An item's first chunk: a version byte, then the slots, encrypted
+//! (XChaCha20-Poly1305, a random nonce in front) with a key from the
+//! pair's shared secret, so the relay sees neither how many devices the
+//! recipient has, nor which kinds of slot there are, nor prekey IDs. There
+//! are always nine (`SLOTS_MAX`), each the same size: a byte saying which kind
+//! (`EMPTY`, `LONG_TERM` or `PREKEY`), its length, and for a prekey
+//! its ID, the sender's fresh X25519 key and the ML-KEM ciphertext (all in
+//! the Noise prologue), then the Noise message, padded. Then the header,
+//! encrypted with the content key (XChaCha20-Poly1305, nonce 0). Each
+//! later chunk is encrypted the same way, numbered from 1.
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -54,21 +74,38 @@ use crate::transfer::{self, Offer, Progress, Sink, Source, Target, What};
 
 const ONE_WAY: &str = "Noise_K_25519_ChaChaPoly_SHA256";
 const ONE_WAY_PSK: &str = "Noise_Kpsk0_25519_ChaChaPoly_SHA256";
-const PROLOGUE: &[u8] = b"cloak-send mailbox v3";
-/// The item format.
-const VERSION: u8 = 3;
-/// What the content key encrypts is bound to.
-const ITEM_AAD: &[u8] = b"cloak-send item v3";
+const PROLOGUE: &[u8] = b"cloak-send mailbox v4";
+/// The item format: 5 pads every frame inside (the type, the content,
+/// zeros, and how many zeros in 2 bytes), and cuts the content and its
+/// padding into frames at fixed places, so the relay sees chunk sizes that
+/// follow from the padded size alone. Items in format 4 (0.7) are still
+/// read.
+const VERSION: u8 = 5;
+/// What the content key encrypts is bound to (with the format, so an item
+/// can't be passed off as the other format).
+const ITEM_AAD: &[u8] = b"cloak-send item v5";
+const ITEM_AAD_V4: &[u8] = b"cloak-send item v4";
+/// What the slots are encrypted with is bound to.
+const SLOTS_AAD: &[u8] = b"cloak-send slots v4";
+/// No slot: filler.
+const EMPTY: u8 = 0;
 /// A slot to the recipient's long-term key alone: no forward secrecy.
 const LONG_TERM: u8 = 1;
 /// A slot to one of the recipient's prekeys (and their long-term key).
 const PREKEY: u8 = 2;
-/// Most slots in an item.
+/// Slots in every item, used or not, so the relay can't count the
+/// recipient's devices.
 const SLOTS_MAX: usize = crate::prekey::DEVICES_MAX + 1;
+/// A slot's body, the same size whatever its kind: a prekey slot's prefix
+/// and a one-way Noise message (an ephemeral key, and the 32-byte content
+/// key with its tag).
+const SLOT_BODY: usize = crate::prekey::PREFIX + 32 + 32 + 16;
+/// A slot: its kind, its body's length and the body (padded).
+const SLOT: usize = 1 + 2 + SLOT_BODY;
 /// Room for the header, Noise's overhead and the checksum in an item.
 const OVERHEAD: u64 = 64 * 1024;
 /// Largest content an item can carry.
-pub const CONTENT_MAX: u64 = relay::ITEM_MAX - OVERHEAD - (relay::ITEM_MAX / FRAME_MAX as u64) * 17;
+pub const CONTENT_MAX: u64 = relay::ITEM_MAX - OVERHEAD - (relay::ITEM_MAX / FRAME_MAX as u64) * 19;
 
 /// Whether `id` can name an item: letters and digits, up to 64.
 pub fn valid_id(id: &str) -> bool {
@@ -80,10 +117,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::sim::now()
 }
 
 /// How far off a clock may be, or how long an upload may take, around the
@@ -93,7 +127,7 @@ pub(crate) const SLACK: u64 = 2 * 3600;
 
 /// The mailbox for items from `from` to `to` on epoch `day`; `me` is one
 /// of the two.
-fn mailbox_id(
+pub(crate) fn mailbox_id(
     me: &Identity,
     other: &PublicKey,
     from: &PublicKey,
@@ -118,23 +152,24 @@ pub(crate) fn closed(day: u64, now: u64) -> bool {
     (day + 1) * EPOCH + SLACK < now
 }
 
-/// When a watcher on epoch `day`'s mailbox moves on to the next day's: a
-/// little after midnight, at random, so not every watcher at once.
+/// When a watcher on epoch `day`'s mailbox stops watching it: at a random
+/// time in the first hours of the next day, its own for each watcher, so
+/// the relay doesn't see all of someone's watches change at once.
 fn rollover(day: u64) -> u64 {
-    (day + 1) * EPOCH + rand::random_range(0..600)
+    (day + 1) * EPOCH + crate::sim::random_range(0..SLACK)
 }
 
 /// A short random pause between checking one mailbox and the next, so the
 /// relay doesn't see all of one person's mailboxes opened in one burst.
 pub async fn gap() {
-    let ms = rand::random_range(200..1500);
+    let ms = crate::sim::random_range(200..1500);
     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
 }
 
 /// Puts `list` in a random order (which mailboxes to check first).
 pub fn shuffle<T>(list: &mut [T]) {
     use rand::seq::SliceRandom;
-    list.shuffle(&mut rand::rng());
+    list.shuffle(&mut crate::sim::rng());
 }
 
 /// What a mailbox item says about itself (encrypted, like the rest).
@@ -144,6 +179,7 @@ pub struct Header {
     pub id: String,
     /// When it was sent (Unix seconds, by the sender's clock).
     pub at: u64,
+    /// What it is: a file, a message, a reaction…
     #[serde(flatten)]
     pub offer: Offer,
     /// The sending device's number for it, counting up from 1 for each
@@ -205,7 +241,7 @@ pub(crate) fn next_number(dir: Option<&Path>, scope: &str) -> Option<(String, u6
     let _lock = SENT.lock().unwrap_or_else(|e| e.into_inner());
     let mut sent = Sent::load(dir);
     if sent.stream.is_empty() {
-        sent.stream = hex(&rand::random::<[u8; 8]>());
+        sent.stream = hex(&crate::sim::random::<[u8; 8]>());
         if let Err(e) = sent.save(dir) {
             tracing::warn!("numbering items: {e}");
             return None;
@@ -225,6 +261,20 @@ pub(crate) fn numbered(dir: Option<&Path>, scope: &str, n: u64) {
     *next = (*next).max(n + 1);
     if let Err(e) = sent.save(dir) {
         tracing::warn!("numbering items: {e}");
+    }
+}
+
+/// Moves this device's numbering for `old` to `new` (a contact's key
+/// changed, see [`crate::rotate`]): it goes on from where it was.
+pub(crate) fn rename_scope(dir: &Path, old: &str, new: &str) {
+    let _lock = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sent = Sent::load(dir);
+    if let Some(n) = sent.next.remove(old) {
+        let e = sent.next.entry(new.to_string()).or_insert(1);
+        *e = (*e).max(n);
+        if let Err(e) = sent.save(dir) {
+            tracing::warn!("numbering items: {e}");
+        }
     }
 }
 
@@ -250,7 +300,9 @@ impl Header {
 
 /// What to leave.
 pub enum Content<'a> {
+    /// A file, folder or stream.
     Source(&'a Source),
+    /// A text message.
     Message(&'a str),
     /// A group's state and the sender's key for it (see [`crate::group`]).
     Group(&'a [u8]),
@@ -260,6 +312,8 @@ pub enum Content<'a> {
     Reply(&'a str, &'a str),
     /// A change of the disappearing-messages timer (see [`set_timer`]).
     Timer(&'a crate::timer::Setting),
+    /// A change of the sender's identity key (see [`crate::rotate`]).
+    Rotate(&'a [u8]),
 }
 
 /// A connection to a mailbox.
@@ -283,6 +337,15 @@ fn ws_error(e: impl std::fmt::Display) -> String {
     format!("the relay connection failed: {e}")
 }
 
+/// How long the relay may stay silent while a command waits on it: past
+/// this the connection is taken for dead (a tunnel that moved, a relay
+/// gone without closing it), not waited on for good.
+const QUIET: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn silent() -> String {
+    "the relay stopped answering".into()
+}
+
 impl Mailbox {
     async fn open(link: &Link, id: &str) -> Result<Mailbox, String> {
         let ws = net::connect_mailbox(&link.relay, &link.route, id)
@@ -293,13 +356,17 @@ impl Mailbox {
 
     async fn command(&mut self, op: &str, item: &str) -> Result<(), String> {
         let text = serde_json::json!({ "op": op, "id": item }).to_string();
-        self.ws.send(Message::text(text)).await.map_err(ws_error)
+        tokio::time::timeout(QUIET, self.ws.send(Message::text(text)))
+            .await
+            .map_err(|_| silent())?
+            .map_err(ws_error)
     }
 
     /// The next reply.
     async fn reply(&mut self) -> Result<Reply, String> {
         loop {
-            match self.ws.next().await {
+            let next = tokio::time::timeout(QUIET, self.ws.next());
+            match next.await.map_err(|_| silent())? {
                 Some(Ok(Message::Text(text))) => {
                     let reply: Reply = serde_json::from_str(&text)
                         .map_err(|_| "a bad reply from the relay".to_string())?;
@@ -327,13 +394,17 @@ impl Mailbox {
         let mut frame = Vec::with_capacity(16 + data.len());
         frame.extend_from_slice(item);
         frame.extend_from_slice(data);
-        self.ws.send(Message::binary(frame)).await.map_err(ws_error)
+        tokio::time::timeout(QUIET, self.ws.send(Message::binary(frame)))
+            .await
+            .map_err(|_| silent())?
+            .map_err(ws_error)
     }
 
     /// The next chunk of an item being fetched, or None at its end.
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
         loop {
-            match self.ws.next().await {
+            let next = tokio::time::timeout(QUIET, self.ws.next());
+            match next.await.map_err(|_| silent())? {
                 Some(Ok(Message::Binary(data))) => return Ok(Some(data.to_vec())),
                 Some(Ok(Message::Text(text))) => {
                     return match serde_json::from_str::<Reply>(&text) {
@@ -364,14 +435,35 @@ fn noise_error(e: snow::Error) -> String {
 pub(crate) struct Frames {
     cipher: XChaCha20Poly1305,
     n: u64,
+    /// Format 5: padding inside each frame.
+    padded: bool,
 }
 
 impl Frames {
     fn new(key: &[u8; 32]) -> Frames {
+        Frames::of(key, VERSION)
+    }
+
+    /// For an item in format `version` (4 or 5).
+    fn of(key: &[u8; 32], version: u8) -> Frames {
         Frames {
             cipher: XChaCha20Poly1305::new(key.into()),
             n: 0,
+            padded: version >= 5,
         }
+    }
+
+    fn aad(&self) -> &'static [u8] {
+        if self.padded { ITEM_AAD } else { ITEM_AAD_V4 }
+    }
+
+    /// Seals `plain` with `extra` zeros of padding inside (format 5).
+    fn seal_padded(&mut self, plain: &[u8], extra: usize) -> Vec<u8> {
+        let mut p = Vec::with_capacity(plain.len() + extra + 2);
+        p.extend_from_slice(plain);
+        p.resize(plain.len() + extra, 0);
+        p.extend_from_slice(&(extra as u16).to_be_bytes());
+        self.seal_raw(&p)
     }
 
     fn nonce(&mut self) -> XNonce {
@@ -382,29 +474,34 @@ impl Frames {
     }
 
     fn seal(&mut self, plain: &[u8]) -> Vec<u8> {
+        if self.padded {
+            return self.seal_padded(plain, 0);
+        }
+        self.seal_raw(plain)
+    }
+
+    fn seal_raw(&mut self, plain: &[u8]) -> Vec<u8> {
         let nonce = self.nonce();
+        let aad = self.aad();
         self.cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: plain,
-                    aad: ITEM_AAD,
-                },
-            )
+            .encrypt(&nonce, Payload { msg: plain, aad })
             .expect("encrypts")
     }
 
+    /// The frame's content (its padding taken off, in format 5).
     fn open(&mut self, sealed: &[u8]) -> Option<Vec<u8>> {
         let nonce = self.nonce();
-        self.cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: sealed,
-                    aad: ITEM_AAD,
-                },
-            )
-            .ok()
+        let aad = self.aad();
+        let mut plain = self
+            .cipher
+            .decrypt(&nonce, Payload { msg: sealed, aad })
+            .ok()?;
+        if self.padded {
+            let n = plain.len().checked_sub(2)?;
+            let pad = u16::from_be_bytes([plain[n], plain[n + 1]]) as usize;
+            plain.truncate(n.checked_sub(pad)?);
+        }
+        Some(plain)
     }
 }
 
@@ -436,12 +533,63 @@ fn slot(
         .write_message(content_key, &mut out)
         .map_err(noise_error)?;
     let body = [prefix, &out[..n]].concat();
+    assert!(body.len() <= SLOT_BODY, "a slot fits");
     let len = u16::try_from(body.len()).expect("a slot is small");
-    Ok([&[mode][..], &len.to_be_bytes(), &body].concat())
+    let mut slot = [&[mode][..], &len.to_be_bytes(), &body].concat();
+    slot.resize(SLOT, 0);
+    Ok(slot)
+}
+
+/// The key an item's slots are encrypted with, for items from `from` to
+/// `to` (`me` is one of the two).
+fn slots_key(me: &Identity, other: &PublicKey, from: &PublicKey, to: &PublicKey) -> [u8; 32] {
+    derive(&pair_kdf(me, other), b"cloak-send item slots", &[from, to])
+}
+
+/// The slots, as they go in an item: [`SLOTS_MAX`] of them (empty ones
+/// added), encrypted with `key`.
+fn seal_slots(key: &[u8; 32], mut slots: Vec<Vec<u8>>) -> Vec<u8> {
+    slots.resize(SLOTS_MAX, vec![EMPTY; SLOT]);
+    let nonce: [u8; 24] = crate::sim::random();
+    let sealed = XChaCha20Poly1305::new(key.into())
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &slots.concat(),
+                aad: SLOTS_AAD,
+            },
+        )
+        .expect("encrypts");
+    [&nonce[..], &sealed].concat()
+}
+
+/// How long the slots are in an item.
+const SEALED_SLOTS: usize = 24 + SLOTS_MAX * SLOT + 16;
+
+/// How an item was left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delivery {
+    /// Only their prekeys can open it: forward secret and post-quantum.
+    pub forward_secret: bool,
+    /// Why not, if not.
+    pub why: Option<crate::prekey::Why>,
+}
+
+impl Delivery {
+    /// A warning to show about it, if there's reason to (prekeys were
+    /// expected, and none could be used): about `name`.
+    pub fn warning(&self, name: &str) -> Option<String> {
+        let why = self.why.filter(|w| w.warn())?;
+        Some(format!(
+            "not forward secret: {} (it can be read with their long-term key alone)",
+            why.describe(name)
+        ))
+    }
 }
 
 /// Leaves `content` in `to`'s mailbox. Fails if it's larger than
-/// [`CONTENT_MAX`] (that needs a live transfer).
+/// [`CONTENT_MAX`] (that needs a live transfer). A reason to warn (see
+/// [`Delivery::warning`]) is logged; [`leave_checked`] returns it.
 pub async fn leave(
     link: &Link,
     me: &Identity,
@@ -462,10 +610,29 @@ pub async fn leave_as(
     id: Option<&str>,
     progress: Progress<'_>,
 ) -> Result<(), String> {
-    put(link, me, to, content, id, now(), progress).await
+    let d = leave_checked(link, me, to, content, id, false, progress).await?;
+    if let Some(w) = d.warning(&to.name) {
+        tracing::warn!("{w}");
+    }
+    Ok(())
+}
+
+/// Like [`leave_as`], saying how it went. With `require_fs`, refuses (and
+/// leaves nothing) if it wouldn't be forward secret.
+pub async fn leave_checked(
+    link: &Link,
+    me: &Identity,
+    to: &Contact,
+    content: Content<'_>,
+    id: Option<&str>,
+    require_fs: bool,
+    progress: Progress<'_>,
+) -> Result<Delivery, String> {
+    put(link, me, to, content, id, now(), require_fs, progress).await
 }
 
 /// Leaves an item as if at time `at` (in that day's mailbox).
+#[allow(clippy::too_many_arguments)]
 async fn put(
     link: &Link,
     me: &Identity,
@@ -473,8 +640,9 @@ async fn put(
     content: Content<'_>,
     id: Option<&str>,
     at: u64,
+    require_fs: bool,
     progress: Progress<'_>,
-) -> Result<(), String> {
+) -> Result<Delivery, String> {
     let too_big = || {
         format!(
             "too big to leave in a mailbox (at most {} MB): send it while they're online",
@@ -524,6 +692,16 @@ async fn put(
                     Box::pin(std::io::Cursor::new(data)),
                 )
             }
+            Content::Rotate(data) => (
+                Offer {
+                    what: What::Rotate,
+                    name: String::new(),
+                    size: Some(data.len() as u64),
+                    resume: false,
+                    reply_to: None,
+                },
+                Box::pin(std::io::Cursor::new(data.to_vec())),
+            ),
             Content::Timer(s) => {
                 let data = s.to_bytes();
                 (
@@ -544,7 +722,7 @@ async fn put(
     let id = match id {
         Some(id) if valid_id(id) => id.to_string(),
         Some(_) => return Err("an item ID is letters and digits, up to 64".into()),
-        None => hex(&rand::random::<[u8; 16]>()),
+        None => hex(&crate::sim::random::<[u8; 16]>()),
     };
     let scope = contact_scope(&to.key);
     let (stream, seq) = next_number(me.dir(), &scope).unwrap_or_default();
@@ -570,9 +748,9 @@ async fn put(
     // A slot for each of their devices' prekeys, and one for their
     // long-term key if a device has none.
     let targets = crate::prekey::take(link, me, to).await?;
-    let content_key: [u8; 32] = rand::random();
+    let content_key: [u8; 32] = crate::sim::random();
     let mut slots = Vec::new();
-    let mut long_term = targets.long_term;
+    let mut why = targets.why;
     for p in &targets.prekeys {
         match crate::prekey::to_prekey(me, &to.key, p) {
             Some((prefix, psk)) => slots.push(slot(
@@ -583,27 +761,51 @@ async fn put(
                 Some(&psk),
                 &content_key,
             )?),
-            None => long_term = true,
+            None => {
+                why.get_or_insert(crate::prekey::Why::NewDevice);
+            }
         }
     }
-    if long_term || slots.is_empty() {
+    if slots.is_empty() {
+        why.get_or_insert(crate::prekey::Why::NoPrekeys);
+    }
+    let delivery = Delivery {
+        forward_secret: why.is_none(),
+        why,
+    };
+    if require_fs && let Some(why) = why {
+        return Err(format!(
+            "not sent: it wouldn't be forward secret, because {}",
+            why.describe(&to.name)
+        ));
+    }
+    if why.is_some() {
         slots.push(slot(me, &to.key, LONG_TERM, &[], None, &content_key)?);
     }
     let mut frames = Frames::new(&content_key);
-    let mut first = vec![VERSION, slots.len() as u8];
-    first.extend(slots.concat());
+    let mut first = vec![VERSION];
+    first.extend(seal_slots(
+        &slots_key(me, &to.key, me.public(), &to.key),
+        slots,
+    ));
     first.extend(frames.seal(&header_json));
 
-    let item: [u8; 16] = rand::random();
+    let item: [u8; 16] = crate::sim::random();
     let item_hex = hex(&item);
     let name = mailbox_id(me, &to.key, me.public(), &to.key, epoch(at));
     let mut mailbox = Mailbox::open(link, &name).await?;
     mailbox.call("put", &item_hex).await?;
     mailbox.chunk(&item, &first).await?;
 
+    // The content, then zeros up to a Padmé size (so the relay can't tell
+    // a reaction from a message, or one file from another of nearly the
+    // same size), cut into frames of FRAME_MAX bytes: the last piece of
+    // content is padded inside its frame, so no frame's size depends on
+    // anything but the padded size.
     let mut plain = vec![0u8; FRAME_MAX + 1];
     let mut hash = Sha256::new();
     let mut sent = 0u64;
+    let mut padding = None;
     loop {
         plain[0] = Kind::Data as u8;
         let got = transfer::read_full(&mut reader, &mut plain[1..])
@@ -618,8 +820,14 @@ async fn put(
             return Err(too_big());
         }
         hash.update(&plain[1..1 + got]);
+        let mut extra = 0;
+        if got < FRAME_MAX {
+            let left = crate::pad::item_size(sent, CONTENT_MAX) - sent;
+            extra = left.min((FRAME_MAX - got) as u64) as usize;
+            padding = Some(left - extra as u64);
+        }
         mailbox
-            .chunk(&item, &frames.seal(&plain[..1 + got]))
+            .chunk(&item, &frames.seal_padded(&plain[..1 + got], extra))
             .await?;
         progress(sent, total);
     }
@@ -630,14 +838,12 @@ async fn put(
             total.unwrap()
         ));
     }
-    // Zeros up to a Padmé size, so the relay can't tell a reaction from a
-    // message, or one file from another of nearly the same size.
-    let mut padding = crate::pad::item_size(sent, CONTENT_MAX) - sent;
+    let mut padding = padding.unwrap_or_else(|| crate::pad::item_size(sent, CONTENT_MAX) - sent);
     while padding > 0 {
         let n = padding.min(FRAME_MAX as u64) as usize;
-        let mut frame = vec![0u8; 1 + n];
-        frame[0] = Kind::Pad as u8;
-        mailbox.chunk(&item, &frames.seal(&frame)).await?;
+        mailbox
+            .chunk(&item, &frames.seal_padded(&[Kind::Pad as u8], n))
+            .await?;
         padding -= n as u64;
     }
     let mut end = vec![Kind::End as u8];
@@ -648,7 +854,7 @@ async fn put(
     if seq > 0 {
         numbered(me.dir(), &scope, seq);
     }
-    Ok(())
+    Ok(delivery)
 }
 
 /// A group mailbox, by its ID: items of raw chunks that every member
@@ -662,7 +868,7 @@ impl RawBox {
 
     /// Leaves an item made of `chunks`; its ID.
     pub(crate) async fn put(&mut self, chunks: &[Vec<u8>]) -> Result<String, String> {
-        let item: [u8; 16] = rand::random();
+        let item: [u8; 16] = crate::sim::random();
         self.put_as(item, chunks).await?;
         Ok(hex(&item))
     }
@@ -716,13 +922,17 @@ impl RawBox {
 /// Told by the relay when `from` leaves something new. Open it before
 /// collecting, then wait with [`changed`](Watcher::changed): nothing that
 /// arrives in between is missed. Idle, it costs the relay nothing.
-/// Waits on an optional watcher: without one, a while (to try opening one
-/// again).
-pub(crate) async fn changed(watcher: &mut Option<Watcher>, limit: std::time::Duration) -> bool {
+/// Waits on an optional watcher (at `pace`): without one, a while (to try
+/// opening one again).
+pub(crate) async fn changed(
+    watcher: &mut Option<Watcher>,
+    limit: std::time::Duration,
+    pace: Pace,
+) -> bool {
     match watcher {
-        Some(w) => w.changed(limit).await,
+        Some(w) => w.changed(limit, pace).await,
         None => {
-            let secs = rand::random_range(20..40);
+            let secs = crate::sim::random_range(20..40);
             tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
             false
         }
@@ -735,29 +945,159 @@ pub const RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
 /// [`RECHECK`], randomly a quarter more or less, so checks don't come
 /// like clockwork.
 pub fn recheck() -> std::time::Duration {
-    RECHECK.mul_f64(rand::random_range(0.75..1.25))
+    RECHECK.mul_f64(crate::sim::random_range(0.75..1.25))
 }
 
-/// Watches a mailbox: today's (see [`EPOCH`]). After midnight it closes,
-/// like a dropped connection: collect, then open a new one, on the new
-/// day's.
+/// The most a notification is acted on after it comes, by default: see
+/// [`fetch_delay`].
+pub const FETCH_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Set by [`set_fetch_delay`], in ms; `u64::MAX`: not set.
+static FETCH_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Sets the most a notification waits before it's acted on (see
+/// [`fetch_delay`]), over `CLOAK_SEND_FETCH_DELAY`. Zero: at once.
+pub fn set_fetch_delay(max: std::time::Duration) {
+    FETCH_DELAY_MS.store(
+        max.as_millis().min(u64::MAX as u128 - 1) as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The most a notification waits in an open chat: see [`Pace::Chat`].
+pub const CHAT_FETCH_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How soon a [`Watcher`] acts on the relay saying something arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// Collecting in the background: a random 3 seconds to a minute (see
+    /// [`fetch_delay`]), so the fetch can't be matched to the watching
+    /// connection by its timing.
+    Background,
+    /// A chat on screen, someone waiting for the reply: 0 to 3 seconds
+    /// ([`CHAT_FETCH_DELAY`], or less if [`set_fetch_delay`] or
+    /// `CLOAK_SEND_FETCH_DELAY` says less). The timing then says a little
+    /// more, but a live conversation already shows the relay when two
+    /// people are talking.
+    Chat,
+}
+
+/// How long to wait between the relay saying something arrived and
+/// fetching it, at `pace`. In the background: random, from a few seconds
+/// up to [`FETCH_DELAY`] (or what [`set_fetch_delay`] or
+/// `CLOAK_SEND_FETCH_DELAY`, in seconds, says), so the fetch can't be
+/// matched to the watching connection by its timing.
+pub fn fetch_delay(pace: Pace) -> std::time::Duration {
+    use std::time::Duration;
+    let set = FETCH_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
+    let max = if set != u64::MAX {
+        Duration::from_millis(set)
+    } else {
+        std::env::var("CLOAK_SEND_FETCH_DELAY")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .map_or(FETCH_DELAY, |s| Duration::from_secs_f64(s.min(3600.0)))
+    };
+    if max.is_zero() {
+        return max;
+    }
+    match pace {
+        Pace::Background => {
+            let min = Duration::from_secs(3).min(max / 2);
+            max.mul_f64(crate::sim::random_range(0.0..1.0)).max(min)
+        }
+        Pace::Chat => max
+            .min(CHAT_FETCH_DELAY)
+            .mul_f64(crate::sim::random_range(0.0..1.0)),
+    }
+}
+
+/// Watches a contact's or group's mailbox: today's (see [`EPOCH`]). Each
+/// watcher moves on to the next day's at its own random time, so the relay
+/// doesn't see all of someone's watches change at midnight: the next day's
+/// mailbox is watched from a random time in the last hours of the day, and
+/// today's until a random time in the first hours of the next (senders'
+/// clocks differ), so nothing left around midnight waits for a recheck.
 pub struct Watcher {
+    link: Link,
     ws: Option<Ws>,
-    /// When to move on to the next day's mailbox (Unix seconds).
+    /// When to stop watching it (Unix seconds).
     until: u64,
+    /// The next day's mailbox.
+    next: Option<Next>,
+    /// The mailbox ID for a day.
+    ids: Option<std::sync::Arc<dyn Fn(u64) -> String + Send + Sync>>,
+    /// News that came, to be told at this time (after its fetch delay):
+    /// kept here so a wait that's dropped meanwhile doesn't lose it.
+    news: Option<tokio::time::Instant>,
+}
+
+/// The next day's mailbox of a [`Watcher`].
+struct Next {
+    day: u64,
+    id: String,
+    /// When to start watching it, and stop.
+    from: u64,
+    until: u64,
+    ws: Option<Ws>,
+}
+
+impl Next {
+    fn new(day: u64, id: String) -> Next {
+        Next {
+            day,
+            id,
+            from: (day * EPOCH).saturating_sub(crate::sim::random_range(0..SLACK)),
+            until: rollover(day),
+            ws: None,
+        }
+    }
+}
+
+/// What a [`Watcher`] was waiting for when it woke.
+enum Woke {
+    News,
+    Ended,
+    NextEnded,
+    Timer,
 }
 
 impl Watcher {
+    /// Starts watching for live items from `from`, through `link`.
     pub async fn open(link: &Link, me: &Identity, from: &Contact) -> Result<Watcher, String> {
-        let day = epoch(now());
-        let id = mailbox_id(me, &from.key, &from.key, me.public(), day);
-        Watcher::watch(link, &id, rollover(day)).await
+        let (me, key) = (me.clone(), from.key);
+        Watcher::open_days(
+            link,
+            std::sync::Arc::new(move |day| mailbox_id(&me, &key, &key, me.public(), day)),
+        )
+        .await
     }
 
-    /// Watches the mailbox with this ID (a group's today, from
-    /// [`crate::group::Group::mailbox_id`]).
-    pub async fn open_id(link: &Link, id: &str) -> Result<Watcher, String> {
-        Watcher::watch(link, id, rollover(epoch(now()))).await
+    /// Starts watching a group's current mailboxes (see
+    /// [`crate::group::Group::mailbox_id_on`]). They change when its
+    /// members do ([`crate::group::Group::epoch_number`]): open a new
+    /// watcher then.
+    pub async fn open_group(link: &Link, group: &crate::group::Group) -> Result<Watcher, String> {
+        let group = group.clone();
+        Watcher::open_days(
+            link,
+            std::sync::Arc::new(move |day| group.mailbox_id_on(day)),
+        )
+        .await
+    }
+
+    /// Watches today's mailbox of `ids` (its ID for a day), and the next
+    /// day's around the change of day.
+    async fn open_days(
+        link: &Link,
+        ids: std::sync::Arc<dyn Fn(u64) -> String + Send + Sync>,
+    ) -> Result<Watcher, String> {
+        let day = epoch(now());
+        let mut w = Watcher::watch(link, &ids(day), rollover(day)).await?;
+        w.next = Some(Next::new(day + 1, ids(day + 1)));
+        w.ids = Some(ids);
+        Ok(w)
     }
 
     async fn watch(link: &Link, id: &str, until: u64) -> Result<Watcher, String> {
@@ -765,53 +1105,153 @@ impl Watcher {
             .await
             .map_err(|e| e.to_string())?;
         Ok(Watcher {
+            link: link.clone(),
             ws: Some(ws),
             until,
+            next: None,
+            ids: None,
+            news: None,
         })
     }
 
     /// Whether it's still connected and on today's mailbox (else open a
     /// new one).
     pub fn is_open(&self) -> bool {
-        self.ws.is_some() && now() < self.until
+        self.ws.is_some()
+            && (now() < self.until || self.next.as_ref().is_some_and(|n| n.ws.is_some()))
     }
 
     /// Waits until something may have arrived (then collect), at most
-    /// `limit`. False if the connection ended, or the day did: collect,
-    /// then open a new one.
-    pub async fn changed(&mut self, limit: std::time::Duration) -> bool {
-        let left = std::time::Duration::from_secs(self.until.saturating_sub(now()));
-        let Some(ws) = self.ws.as_mut().filter(|_| !left.is_zero()) else {
-            self.ws = None;
-            return false;
-        };
-        let rolls = left < limit;
-        let deadline = tokio::time::sleep(limit.min(left));
-        tokio::pin!(deadline);
-        let mut ping = tokio::time::interval(std::time::Duration::from_secs(45));
-        ping.tick().await;
+    /// `limit`. False if the connection ended, or the day did and there's
+    /// no next day's watch: collect, then open a new one.
+    ///
+    /// When the relay says something arrived, it waits a random
+    /// [`fetch_delay`] at `pace` before saying so.
+    pub async fn changed(&mut self, limit: std::time::Duration, pace: Pace) -> bool {
+        use std::time::Duration;
+        let deadline = tokio::time::Instant::now() + limit;
         loop {
-            tokio::select! {
-                () = &mut deadline => {
-                    if rolls {
-                        break;
+            if let Some(at) = self.news {
+                tokio::time::sleep_until(at).await;
+                self.news = None;
+                return true;
+            }
+            let t = now();
+            // Today's watch is over: the next day's takes over.
+            if t >= self.until {
+                match self.next.take() {
+                    Some(n) if n.ws.is_some() => {
+                        self.ws = n.ws;
+                        self.until = n.until;
+                        self.next = self
+                            .ids
+                            .as_ref()
+                            .map(|ids| Next::new(n.day + 1, ids(n.day + 1)));
+                        // A new day: worth a look.
+                        return true;
                     }
-                    return true;
-                }
-                _ = ping.tick() => {
-                    if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        break;
+                    _ => {
+                        self.ws = None;
+                        return false;
                     }
                 }
-                msg = ws.next() => match msg {
-                    Some(Ok(Message::Text(_))) => return true,
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    Some(Ok(_)) => {}
-                },
+            }
+            if let Some(n) = self.next.as_mut()
+                && n.ws.is_none()
+                && t >= n.from
+            {
+                match net::watch_mailbox(&self.link.relay, &self.link.route, &n.id).await {
+                    Ok(ws) => n.ws = Some(ws),
+                    // Tried again a little later.
+                    Err(_) => n.from = t + crate::sim::random_range(30..90),
+                }
+            }
+            let Some(ws) = self.ws.as_mut() else {
+                return false;
+            };
+            // Wake for the end of today's watch, or the start of the next.
+            let mut wake = self.until;
+            if let Some(n) = self.next.as_ref().filter(|n| n.ws.is_none()) {
+                wake = wake.min(n.from);
+            }
+            let timer =
+                tokio::time::Instant::now() + Duration::from_secs(wake.saturating_sub(t).max(1));
+            let woke = {
+                let next_ws = self.next.as_mut().and_then(|n| n.ws.as_mut());
+                wait(ws, next_ws, deadline.min(timer)).await
+            };
+            match woke {
+                Woke::News => {
+                    self.news = Some(tokio::time::Instant::now() + fetch_delay(pace));
+                }
+                Woke::Ended => {
+                    self.ws = None;
+                    return false;
+                }
+                Woke::NextEnded => {
+                    if let Some(n) = self.next.as_mut() {
+                        n.ws = None;
+                        n.from = now() + crate::sim::random_range(30..90);
+                    }
+                }
+                Woke::Timer if tokio::time::Instant::now() >= deadline => return true,
+                Woke::Timer => {}
             }
         }
-        self.ws = None;
-        false
+    }
+}
+
+/// Waits on a watch (and the next day's, if open) until news, either one
+/// ends, or `until`. Keeps them alive with pings meanwhile.
+async fn wait(ws: &mut Ws, mut next: Option<&mut Ws>, until: tokio::time::Instant) -> Woke {
+    enum Event {
+        Timer,
+        Ping,
+        Today(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+        Next(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+    }
+    let deadline = tokio::time::sleep_until(until);
+    tokio::pin!(deadline);
+    let mut ping = tokio::time::interval(std::time::Duration::from_secs(45));
+    ping.tick().await;
+    loop {
+        let event = {
+            let next_msg = async {
+                match next.as_mut() {
+                    Some(n) => n.next().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = &mut deadline => Event::Timer,
+                _ = ping.tick() => Event::Ping,
+                msg = ws.next() => Event::Today(msg),
+                msg = next_msg => Event::Next(msg),
+            }
+        };
+        match event {
+            Event::Timer => return Woke::Timer,
+            Event::Ping => {
+                if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    return Woke::Ended;
+                }
+                if let Some(n) = next.as_mut()
+                    && n.send(Message::Ping(Vec::new().into())).await.is_err()
+                {
+                    return Woke::NextEnded;
+                }
+            }
+            Event::Today(msg) => match msg {
+                Some(Ok(Message::Text(_))) => return Woke::News,
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Woke::Ended,
+                Some(Ok(_)) => {}
+            },
+            Event::Next(msg) => match msg {
+                Some(Ok(Message::Text(_))) => return Woke::News,
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Woke::NextEnded,
+                Some(Ok(_)) => {}
+            },
+        }
     }
 }
 
@@ -829,6 +1269,7 @@ pub enum Choice {
 
 /// An item collected from a mailbox.
 pub struct Collected {
+    /// What the item says about itself.
     pub header: Header,
     /// Where it was saved ([`Choice::Save`]).
     pub saved: Option<Target>,
@@ -838,6 +1279,11 @@ pub struct Collected {
     /// when it could be read with your long-term key alone (it had a slot
     /// for it).
     pub forward_secret: bool,
+    /// Read through one of your prekeys, so only the sender (or whoever
+    /// has that prekey's secret) could have made it. False when read with
+    /// your long-term key: whoever has your identity key could have made
+    /// it as well. Show it as "sender unverified".
+    pub sender_verified: bool,
 }
 
 impl Collected {
@@ -850,8 +1296,8 @@ impl Collected {
 
 /// Sets how long messages between you and `to` last (0: for good), here
 /// and on their side: a [`What::Timer`] item tells them (and your other
-/// devices), and each side shows it (see [`crate::timer`]). `dir` is the
-/// contacts folder.
+/// devices), and each side shows it (see [`crate::timer`]). If it can't
+/// be sent, nothing changes here either. `dir` is the contacts folder.
 pub async fn set_timer(
     link: &Link,
     me: &Identity,
@@ -864,9 +1310,12 @@ pub async fn set_timer(
     }
     let scope = contact_scope(&to.key);
     let me = me.clone().in_dir(dir);
-    crate::timer::set(dir, &scope, secs, now());
+    let at = now();
     let setting = crate::timer::Setting { secs, scope: None };
     leave(link, &me, to, Content::Timer(&setting), &mut |_, _| {}).await?;
+    // Only once it's on its way: a change they never get would leave the
+    // two sides disagreeing.
+    crate::timer::set(dir, &scope, secs, at);
     if me.linked() {
         let you = Contact {
             name: "you".into(),
@@ -921,6 +1370,9 @@ struct SeenFile {
 struct Stream {
     /// The highest number seen.
     top: u64,
+    /// The lowest (0: as `top`, in files from before it was kept).
+    #[serde(default)]
+    bottom: u64,
     /// Numbers below it that haven't arrived (the most recent few).
     #[serde(default)]
     gaps: std::collections::BTreeSet<u64>,
@@ -974,7 +1426,8 @@ impl Seen {
     /// group's): a number past the next one leaves a gap, counted as
     /// missing until it arrives (or it's reported). The first number from
     /// a device is taken as it is: what came before may simply be older
-    /// than this side (a new device), or expired.
+    /// than this side (a new device), or expired. A lower one coming later
+    /// (from another day's mailbox, read after) leaves gaps the same way.
     pub(crate) fn note(&mut self, scope: &str, sender: &PublicKey, header: &Header) {
         let stream_ok = !header.stream.is_empty()
             && header.stream.len() <= 32
@@ -992,6 +1445,7 @@ impl Seen {
                 key,
                 Stream {
                     top: n,
+                    bottom: n,
                     gaps: Default::default(),
                     at: t,
                 },
@@ -1000,6 +1454,9 @@ impl Seen {
             return;
         };
         let missing = f.missing.entry(scope.to_string()).or_insert(0);
+        if s.bottom == 0 {
+            s.bottom = s.top;
+        }
         if n > s.top {
             *missing += n - s.top - 1;
             s.gaps
@@ -1011,6 +1468,15 @@ impl Seen {
         } else if s.gaps.remove(&n) {
             // Late, but here.
             *missing = missing.saturating_sub(1);
+        } else if n < s.bottom {
+            // Earlier than anything seen yet: what's between is missing.
+            *missing += s.bottom - n - 1;
+            s.gaps
+                .extend((n + 1).max(s.bottom.saturating_sub(GAPS_MAX as u64))..s.bottom);
+            while s.gaps.len() > GAPS_MAX {
+                s.gaps.pop_first();
+            }
+            s.bottom = n;
         } else {
             return;
         }
@@ -1024,9 +1490,21 @@ impl Seen {
     }
 
     /// How many items in `scope` were found missing since last asked.
+    /// The gaps counted are forgotten with it: one of them arriving late
+    /// after all mustn't take one off a gap found since (which would then
+    /// never be reported).
     pub(crate) fn take_missing(&mut self, scope: &str) -> u64 {
         let n = self.file.missing.remove(scope).unwrap_or(0);
         if n > 0 {
+            let prefix = format!("{scope}/");
+            for (_, s) in self
+                .file
+                .streams
+                .iter_mut()
+                .filter(|(k, _)| k.starts_with(&prefix))
+            {
+                s.gaps.clear();
+            }
             let _ = self.save();
         }
         n
@@ -1045,7 +1523,13 @@ pub fn missing(dir: &Path, from: &PublicKey) -> u64 {
 /// happens to each. `dir` is where the seen items are remembered (the
 /// contacts folder). Afterwards, [`missing`] tells whether some never
 /// came. Timer changes ([`What::Timer`]) are always taken, applied, and
-/// returned too, to be shown ([`crate::timer::notice`]).
+/// returned too, to be shown ([`crate::timer::notice`]); so are key
+/// changes ([`What::Rotate`], see [`crate::rotate`]), whose data is then
+/// what became of them, in words.
+///
+/// While this identity's previous key is kept (see [`crate::rotate`]),
+/// what was left for it is collected too; and while a contact's earlier
+/// key may still have items waiting, so is what they left from it.
 pub async fn collect(
     link: &Link,
     me: &Identity,
@@ -1086,16 +1570,49 @@ async fn collect_at(
         tracing::warn!("prekeys for {}: {e}", from.name);
     }
     let mut seen = Seen::load(dir);
-    let mut boxes: Vec<(u64, String)> = days(at)
-        .map(|day| {
-            let id = mailbox_id(me, &from.key, &from.key, me.public(), day);
-            (day, id)
+    // This key and, while it's kept, the one it replaced (yourself under
+    // each, for your other devices); and their earlier keys.
+    let mut pairs = vec![(me.clone(), from.clone())];
+    if let Some(prev) = me.previous() {
+        let them = if &from.key == me.public() {
+            Contact {
+                key: *prev.public(),
+                ..from.clone()
+            }
+        } else {
+            from.clone()
+        };
+        pairs.push((prev, them));
+    }
+    if &from.key != me.public() {
+        for old in crate::rotate::older(dir, &from.key) {
+            let them = Contact {
+                key: old,
+                ..from.clone()
+            };
+            pairs.push((me.clone(), them));
+        }
+    }
+    let mut boxes: Vec<(u64, String, usize)> = pairs
+        .iter()
+        .enumerate()
+        .flat_map(|(n, (me, from))| {
+            days(at).map(move |day| {
+                let id = mailbox_id(me, &from.key, &from.key, me.public(), day);
+                (day, id, n)
+            })
         })
-        .filter(|(_, id)| !seen.has(&format!("done:{id}")))
+        .filter(|(_, id, _)| !seen.has(&format!("done:{id}")))
         .collect();
     shuffle(&mut boxes);
     let mut collected = Vec::new();
-    for (day, id) in boxes {
+    for (i, (day, id, n)) in boxes.into_iter().enumerate() {
+        let (me, from) = (&pairs[n].0, &pairs[n].1);
+        // Each on its own connection (and, through a VPN or Tor, its own
+        // exit), with pauses: not all of them in one burst.
+        if i > 0 {
+            gap().await;
+        }
         match collect_box(
             link,
             me,
@@ -1166,6 +1683,10 @@ async fn collect_box(
                 if c.header.offer.what == What::Timer {
                     take_timer(dir, me, from, &c);
                 }
+                let mut c = c;
+                if c.header.offer.what == What::Rotate {
+                    crate::rotate::take(dir, me, from, &mut c);
+                }
                 if linked {
                     seen.add(&had(&item.id))?;
                 } else {
@@ -1214,34 +1735,51 @@ pub(crate) enum First {
     /// Only for prekeys this device doesn't have: ones it deleted
     /// already, or another linked device's.
     Unknown,
+    /// Only the long-term key opens it, though this device has had
+    /// prekeys out for the sender long enough that they'd have been used:
+    /// it could have been made with this identity's key alone (see
+    /// [`crate::prekey::long_term_suspect`]).
+    Suspect,
     /// Not from them, or damaged.
     Bad,
 }
 
 /// A slot: its kind and body.
-type Slot<'a> = (u8, &'a [u8]);
+type Slot = (u8, Vec<u8>);
 
-/// The slots in an item's first chunk, and what follows them.
-fn slots(chunk: &[u8]) -> Option<(Vec<Slot<'_>>, &[u8])> {
+/// The slots in an item's first chunk from `from` (opened with the pair's
+/// key), and what follows them.
+fn slots<'a>(me: &Identity, from: &Contact, chunk: &'a [u8]) -> Option<(Vec<Slot>, &'a [u8], u8)> {
     let (&version, rest) = chunk.split_first()?;
-    let (&n, mut rest) = rest.split_first()?;
-    if version != VERSION || n == 0 || n as usize > SLOTS_MAX {
+    if !(4..=VERSION).contains(&version) || rest.len() < SEALED_SLOTS {
         return None;
     }
+    let (sealed, rest) = rest.split_at(SEALED_SLOTS);
+    let (nonce, sealed) = sealed.split_at(24);
+    let key = slots_key(me, &from.key, &from.key, me.public());
+    let plain = XChaCha20Poly1305::new((&key).into())
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: sealed,
+                aad: SLOTS_AAD,
+            },
+        )
+        .ok()?;
     let mut out = Vec::new();
-    for _ in 0..n {
-        let (&mode, r) = rest.split_first()?;
+    for s in plain.chunks(SLOT) {
+        let (&mode, r) = s.split_first()?;
         let len = u16::from_be_bytes(r.get(..2)?.try_into().ok()?) as usize;
-        let body = r.get(2..2 + len)?;
-        out.push((mode, body));
-        rest = &r[2 + len..];
+        if mode != EMPTY {
+            out.push((mode, r.get(2..2 + len)?.to_vec()));
+        }
     }
-    Some((out, rest))
+    Some((out, rest, version))
 }
 
 /// Opens the first chunk of an item from `from`, with the prekeys kept in
 /// `dir`: through a slot for one of them if there is one, else the slot
-/// for the long-term key.
+/// for the long-term key (unless that's suspect).
 pub(crate) fn open_first(
     me: &Identity,
     from: &Contact,
@@ -1249,9 +1787,12 @@ pub(crate) fn open_first(
     chunk: &[u8],
 ) -> Result<First, String> {
     use crate::prekey::{Found, PREFIX};
-    let Some((slots, header)) = slots(chunk) else {
+    let Some((slots, header, version)) = slots(me, from, chunk) else {
         return Ok(First::Bad);
     };
+    if slots.is_empty() {
+        return Ok(First::Bad);
+    }
     let long_term = slots.iter().any(|(m, _)| *m == LONG_TERM);
     let mut opened = None;
     for (mode, body) in &slots {
@@ -1274,6 +1815,9 @@ pub(crate) fn open_first(
     {
         let b = snow::Builder::new(ONE_WAY.parse().expect("valid Noise name"));
         match open_slot(b, me, from, LONG_TERM, &[], body) {
+            Some(_) if crate::prekey::long_term_suspect(dir, &from.key)? => {
+                return Ok(First::Suspect);
+            }
             Some(key) => opened = Some((key, false, None)),
             None => return Ok(First::Bad),
         }
@@ -1285,7 +1829,7 @@ pub(crate) fn open_first(
             First::Unknown
         });
     };
-    let mut frames = Frames::new(&key);
+    let mut frames = Frames::of(&key, version);
     let Some(header) = frames
         .open(header)
         .and_then(|h| serde_json::from_slice::<Header>(&h).ok())
@@ -1364,7 +1908,7 @@ async fn fetch(
                 mailbox,
                 *frames,
                 *header,
-                prekey && !long_term,
+                (prekey && !long_term, prekey),
                 from,
                 seen,
                 choose,
@@ -1386,6 +1930,25 @@ async fn fetch(
             drain(mailbox).await?;
             Ok((Fetched::Drop, None))
         }
+        First::Suspect => {
+            tracing::warn!(
+                "an item said to be from {} that could have been made with your key alone \
+                 (it didn't use your prekeys): refused. If this keeps happening, your key \
+                 may have been stolen",
+                from.name
+            );
+            drain(mailbox).await?;
+            // Left for your other devices, in case one can read it
+            // through its prekeys.
+            Ok((
+                if me.linked() {
+                    Fetched::Seen
+                } else {
+                    Fetched::Drop
+                },
+                None,
+            ))
+        }
         First::Bad => {
             // Not from them (only they and you can find this mailbox, so
             // this would be the relay), or damaged.
@@ -1405,7 +1968,7 @@ async fn fetch_rest(
     mailbox: &mut Mailbox,
     mut frames: Frames,
     header: Header,
-    forward_secret: bool,
+    (forward_secret, sender_verified): (bool, bool),
     from: &Contact,
     seen: &mut Seen,
     choose: &mut (dyn FnMut(&Header) -> Result<Choice, String> + Send),
@@ -1422,9 +1985,11 @@ async fn fetch_rest(
         drain(mailbox).await?;
         return Ok(Fetched::Seen);
     }
-    // A timer change is always taken (see [`collect`]).
+    // A timer change, or a key change, is always taken (see [`collect`]).
     let chosen = if header.offer.what == What::Timer {
         Ok(Choice::Memory(4096))
+    } else if header.offer.what == What::Rotate {
+        Ok(Choice::Memory(16 * 1024))
     } else {
         choose(&header)
     };
@@ -1518,6 +2083,7 @@ async fn fetch_rest(
         },
         data,
         forward_secret,
+        sender_verified,
     })))
 }
 
@@ -1567,6 +2133,7 @@ mod tests {
             Content::Message(text),
             None,
             at,
+            false,
             &mut |_, _| {},
         )
         .await
@@ -1607,6 +2174,42 @@ mod tests {
             mailbox_id(&a, &pb, &pa, &pb, 9),
             mailbox_id(&a, &pb, &pa, &pb, 10)
         );
+    }
+
+    #[test]
+    fn watchers_switch_days_at_their_own_times() {
+        let day = 20_000;
+        let mut froms = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let n = Next::new(day, String::new());
+            assert!(n.from <= day * EPOCH && n.from >= day * EPOCH - SLACK);
+            assert!(n.until >= (day + 1) * EPOCH && n.until < (day + 1) * EPOCH + SLACK);
+            froms.insert(n.from);
+        }
+        assert!(froms.len() > 40, "spread over hours, not all at once");
+    }
+
+    #[test]
+    fn fetch_delays_are_random_and_bounded() {
+        use std::time::Duration;
+        set_fetch_delay(Duration::from_secs(10));
+        let delays: Vec<_> = (0..100).map(|_| fetch_delay(Pace::Background)).collect();
+        assert!(
+            delays
+                .iter()
+                .all(|d| *d >= Duration::from_secs(3) && *d <= Duration::from_secs(10))
+        );
+        assert!(delays.iter().any(|d| *d != delays[0]));
+        // In an open chat: a few seconds at most, still random.
+        let chat: Vec<_> = (0..100).map(|_| fetch_delay(Pace::Chat)).collect();
+        assert!(chat.iter().all(|d| *d <= CHAT_FETCH_DELAY));
+        assert!(chat.iter().any(|d| *d != chat[0]));
+        // Never more than what's set.
+        set_fetch_delay(Duration::from_secs(1));
+        assert!((0..100).all(|_| fetch_delay(Pace::Chat) <= Duration::from_secs(1)));
+        set_fetch_delay(Duration::ZERO);
+        assert_eq!(fetch_delay(Pace::Background), Duration::ZERO);
+        assert_eq!(fetch_delay(Pace::Chat), Duration::ZERO);
     }
 
     #[test]
@@ -1714,12 +2317,130 @@ mod tests {
         let mut again = Seen::load(&d);
         assert_eq!(again.take_missing("c:x"), 1);
         assert_eq!(again.take_missing("c:x"), 0);
-        // Reported, then here after all: not counted again.
+        // Reported (7), then a new gap (9), then 7 after all: 9 is still
+        // missing, and 7 isn't counted again.
+        again.note("c:x", &from, &h(10, "aa"));
+        again.note("c:x", &from, &h(7, "aa"));
+        assert_eq!(again.take_missing("c:x"), 1, "9 is still missing");
         again.note("c:x", &from, &h(7, "aa"));
         assert_eq!(again.take_missing("c:x"), 0);
         // A huge jump is counted, without remembering every number.
         again.note("c:x", &from, &h(1_000_000, "aa"));
-        assert_eq!(again.take_missing("c:x"), 1_000_000 - 9);
+        assert_eq!(again.take_missing("c:x"), 1_000_000 - 11);
+    }
+
+    /// A relay that stops answering (a tunnel that moved, a relay gone
+    /// without closing the connection) fails a command after a while,
+    /// rather than holding it for good; so does one that never finishes
+    /// the WebSocket handshake (found by the simulation: a cut link hung a
+    /// collect for good).
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_relay_fails_in_time() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // The first finishes the handshake and goes quiet; the second
+            // never answers at all.
+            let (s, _) = listener.accept().await.unwrap();
+            let _quiet = tokio_tungstenite::accept_async(s).await.unwrap();
+            let (_mute, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let link = Link::new(
+            RelayUrl::parse(&format!("ws://{addr}")).unwrap(),
+            Route::Direct,
+        );
+        let id = "ab".repeat(32);
+        let mut b = RawBox::open(&link, &id).await.unwrap();
+        let e = b.list().await.unwrap_err();
+        assert!(e.contains("stopped answering"), "{e}");
+        let e = RawBox::open(&link, &id).await.err().unwrap();
+        assert!(e.contains("didn't answer"), "{e}");
+    }
+
+    /// A timer change that can't be sent changes nothing here either:
+    /// otherwise the two sides would disagree (found by the
+    /// simulation's `mailboxes` scenario).
+    #[tokio::test]
+    async fn a_timer_change_that_fails_changes_nothing() {
+        let (alex, sam_c, ..) = two("timer-fails");
+        let da = alex.dir().unwrap().to_path_buf();
+        // Nothing listens there.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let link = Link::new(
+            RelayUrl::parse(&format!("ws://{addr}")).unwrap(),
+            Route::Direct,
+        );
+        assert!(set_timer(&link, &alex, &sam_c, &da, 3600).await.is_err());
+        assert_eq!(crate::timer::for_contact(&da, &sam_c.key), 0);
+    }
+
+    /// A restored device doesn't use the contacts' one-time prekeys it had
+    /// taken before the backup: they may have been used since, and an item
+    /// to a used one can't be read (found by the
+    /// simulation's `mailboxes` scenario).
+    #[tokio::test]
+    async fn a_restore_takes_fresh_prekeys() {
+        let link = relay().await;
+        let (alex, sam_c, ds, sam, alex_c) = two("restore-prekeys");
+        let da = alex.dir().unwrap().to_path_buf();
+        let t = now();
+        read(&link, &sam, &alex_c, &ds, t).await;
+        say(&link, &alex, &sam_c, "a", t).await;
+        assert!(crate::prekey::theirs_kept(&da) > 0);
+        let mut file = Vec::new();
+        crate::backup::write(&da, "correct horse battery", &mut file).unwrap();
+        // The kept ones are used, and sam reads (deleting their secrets).
+        for text in ["b", "c", "d", "e"] {
+            say(&link, &alex, &sam_c, text, t).await;
+        }
+        assert_eq!(read(&link, &sam, &alex_c, &ds, t).await.len(), 5);
+        crate::backup::restore(&da, "correct horse battery", &mut &file[..], true).unwrap();
+        assert_eq!(crate::prekey::theirs_kept(&da), 0);
+        let alex = Identity::load_or_create(&da).unwrap();
+        say(&link, &alex, &sam_c, "f", t).await;
+        assert_eq!(
+            read_fs(&link, &sam, &alex_c, &ds).await,
+            [("f".into(), true)]
+        );
+    }
+
+    /// Mailboxes are read in a random order: a later day's item may come
+    /// first. The numbers between it and an earlier one read after are
+    /// missing all the same (found by the
+    /// simulation's `mailboxes` scenario).
+    #[test]
+    fn an_earlier_item_read_later_leaves_gaps() {
+        let d = dir("earlier");
+        let mut seen = Seen::load(&d);
+        let from = [8u8; 32];
+        let h = |seq: u64| Header {
+            id: hex(&rand::random::<[u8; 8]>()),
+            at: now(),
+            offer: Offer {
+                what: What::Message,
+                name: String::new(),
+                size: Some(0),
+                resume: false,
+                reply_to: None,
+            },
+            seq,
+            stream: "aa".into(),
+            timer: 0,
+            pad: String::new(),
+        };
+        seen.note("c:y", &from, &h(9));
+        seen.note("c:y", &from, &h(5));
+        assert_eq!(seen.take_missing("c:y"), 3);
+        // One of them after all, and a repeat: no more missing.
+        seen.note("c:y", &from, &h(7));
+        seen.note("c:y", &from, &h(5));
+        assert_eq!(seen.take_missing("c:y"), 0);
+        // Older than the first seen, further back: counted too.
+        seen.note("c:y", &from, &h(3));
+        assert_eq!(seen.take_missing("c:y"), 1);
     }
 
     /// The chunks of every item in today's mailbox from `me` to `to`, as
@@ -1756,7 +2477,7 @@ mod tests {
                 true
             }
             First::Unknown => false,
-            First::Bad => panic!("damaged"),
+            First::Bad | First::Suspect => panic!("damaged"),
         };
         assert!(opens(&ds));
         // The long-term key alone (sam on a device without the prekeys)
@@ -1930,11 +2651,221 @@ mod tests {
         }
     }
 
+    async fn say_checked(
+        link: &Link,
+        me: &Identity,
+        to: &Contact,
+        text: &str,
+        require_fs: bool,
+    ) -> Result<Delivery, String> {
+        leave_checked(
+            link,
+            me,
+            to,
+            Content::Message(text),
+            None,
+            require_fs,
+            &mut |_, _| {},
+        )
+        .await
+    }
+
+    /// The relay deleting a contact's prekeys doesn't make a sender fall
+    /// back to their long-term key: the last weekly one is used until it
+    /// expires. Once it has, the sender warns, and `require_fs` refuses.
+    #[tokio::test]
+    async fn stripped_prekeys_are_not_a_silent_downgrade() {
+        let link = relay().await;
+        let (alex, sam_c, ds, sam, alex_c) = two("strip");
+        let t = now();
+        read(&link, &sam, &alex_c, &ds, t).await;
+        let d = say_checked(&link, &alex, &sam_c, "one", false)
+            .await
+            .unwrap();
+        assert!(d.forward_secret && d.warning("sam").is_none());
+        // The relay empties sam's box; alex has used up the one-time
+        // prekeys it took, and reads the box again.
+        crate::prekey::strip(&link, &alex, &sam_c.key).await;
+        for i in 0..5 {
+            let d = say_checked(&link, &alex, &sam_c, &format!("{i}"), true)
+                .await
+                .unwrap();
+            assert!(d.forward_secret, "{i}");
+        }
+        let got = read_fs(&link, &sam, &alex_c, &ds).await;
+        assert_eq!(got.len(), 6);
+        assert!(got.iter().all(|(_, fs)| *fs));
+        // A week on, with sam not seen since: the prekeys expired.
+        crate::prekey::strip(&link, &alex, &sam_c.key).await;
+        crate::prekey::expire_theirs(alex.dir().unwrap(), &sam_c.key);
+        let e = say_checked(&link, &alex, &sam_c, "secret", true)
+            .await
+            .unwrap_err();
+        assert!(e.contains("forward secret"), "{e}");
+        let d = say_checked(&link, &alex, &sam_c, "anyway", false)
+            .await
+            .unwrap();
+        assert!(!d.forward_secret);
+        assert_eq!(d.why, Some(crate::prekey::Why::Expired));
+        assert!(d.warning("sam").unwrap().contains("over a week"));
+        // Only the one sent anyway arrived, and it says so.
+        assert_eq!(
+            read_fs(&link, &sam, &alex_c, &ds).await,
+            [("anyway".into(), false)]
+        );
+    }
+
+    /// An item only the long-term key opens could have been made by
+    /// whoever stole that key. Marked as such at first; refused once the
+    /// recipient has had prekeys out for longer than the relay keeps
+    /// items.
+    #[tokio::test]
+    async fn a_long_term_only_item_is_refused_once_prekeys_are_established() {
+        let link = relay().await;
+        let (alex, sam_c, ds, sam, alex_c) = two("kci");
+        let t = now();
+        // sam has prekeys out for alex on this relay. On another, alex
+        // finds none (as someone holding sam's key would make it).
+        read(&link, &sam, &alex_c, &ds, t).await;
+        let other = relay().await;
+        let alex_elsewhere = alex.clone().in_dir(&dir("kci-alex-2"));
+        say(&other, &alex_elsewhere, &sam_c, "who sent this?", t).await;
+        let got = collect(
+            &other,
+            &sam,
+            &alex_c,
+            &ds,
+            &mut |_| Ok(Choice::Memory(1 << 20)),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        // New prekeys: taken, but as from an unverified sender.
+        assert_eq!(got.len(), 1);
+        assert!(!got[0].sender_verified && !got[0].forward_secret);
+        // Through prekeys: verified.
+        say(&link, &alex, &sam_c, "hi", t).await;
+        let got = collect(
+            &link,
+            &sam,
+            &alex_c,
+            &ds,
+            &mut |_| Ok(Choice::Memory(1 << 20)),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(got[0].sender_verified && got[0].forward_secret);
+        // Prekeys out for over the relay's keeping time: refused.
+        crate::prekey::backdate(&ds, &alex_c.key, 10 * EPOCH);
+        let third = relay().await;
+        let alex_third = alex.clone().in_dir(&dir("kci-alex-3"));
+        say(&third, &alex_third, &sam_c, "forged", t).await;
+        let copy = copies(&third, &alex_third, &sam_c).await.remove(0);
+        assert!(matches!(
+            open_first(&sam, &alex_c, &ds, &copy[0]).unwrap(),
+            First::Suspect
+        ));
+        assert!(read(&third, &sam, &alex_c, &ds, t).await.is_empty());
+        // And it's gone, not left to try again.
+        assert!(copies(&third, &alex_third, &sam_c).await.is_empty());
+    }
+
+    /// Every item's slots take the same room, encrypted: the relay can't
+    /// tell how many devices the recipient has, or which kind of slots.
+    #[tokio::test]
+    async fn the_slots_hide_the_devices() {
+        let link = relay().await;
+        let (alex, sam_c, ds, sam, alex_c) = two("hide");
+        let t = now();
+        // No prekeys: a long-term slot.
+        say(&link, &alex, &sam_c, "a", t).await;
+        let first = copies(&link, &alex, &sam_c).await.remove(0)[0].len();
+        read(&link, &sam, &alex_c, &ds, t).await;
+        // Two devices with prekeys.
+        let d2 = dir("hide-2");
+        let sam2 = Identity::from_secret(*sam.secret(), true).in_dir(&d2);
+        read(&link, &sam2, &alex_c, &d2, t).await;
+        let alex2 = alex.clone().in_dir(&dir("hide-alex-2"));
+        say(&link, &alex2, &sam_c, "b", t).await;
+        let lens: Vec<usize> = copies(&link, &alex, &sam_c)
+            .await
+            .iter()
+            .map(|c| c[0].len())
+            .collect();
+        assert_eq!(lens, [first]);
+        // The version, the slots, and the header (padded, with the padding
+        // length and its tag).
+        assert_eq!(first, 1 + SEALED_SLOTS + 256 + 2 + 16);
+        // Someone without the pair's secret can't open the slots.
+        let copy = copies(&link, &alex, &sam_c).await.remove(0);
+        let stranger = Contact {
+            name: "x".into(),
+            key: *Identity::generate().public(),
+        };
+        assert!(slots(&sam, &stranger, &copy[0]).is_none());
+        assert!(slots(&sam, &alex_c, &copy[0]).is_some());
+    }
+
+    /// Unlinking a device: contacts stop sending to it.
+    #[tokio::test]
+    async fn an_unlinked_device_is_not_sent_to() {
+        let link = relay().await;
+        let (alex, sam_c, ds, sam, alex_c) = two("unlink");
+        let t = now();
+        let sam1 = sam.as_linked();
+        let d2 = dir("unlink-2");
+        let sam2 = Identity::from_secret(*sam.secret(), true).in_dir(&d2);
+        read(&link, &sam1, &alex_c, &ds, t).await;
+        crate::prekey::linking(&ds).unwrap();
+        read(&link, &sam2, &alex_c, &d2, t).await;
+        // sam1 learns of sam2 from its prekeys.
+        read(&link, &sam1, &alex_c, &ds, t).await;
+        let list = crate::prekey::devices(&ds).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list[0].this && !list[1].this);
+        let id2 = list[1].id.clone();
+        assert!(crate::prekey::remove_device(&ds, &list[0].id[..4]).is_err());
+        assert!(crate::prekey::remove_device(&ds, "zz").is_err());
+        assert_eq!(crate::prekey::remove_device(&ds, &id2[..6]).unwrap(), id2);
+        assert_eq!(crate::prekey::devices(&ds).unwrap().len(), 1);
+        // sam1's next check says so; alex reads the box again.
+        read(&link, &sam1, &alex_c, &ds, t).await;
+        let alex2 = alex.clone().in_dir(&dir("unlink-alex-2"));
+        say(&link, &alex2, &sam_c, "only sam1", t).await;
+        let copy = copies(&link, &alex, &sam_c).await.pop().unwrap();
+        assert!(matches!(
+            open_first(&sam2, &alex_c, &d2, &copy[0]).unwrap(),
+            First::Unknown
+        ));
+        assert_eq!(
+            read_fs(&link, &sam1, &alex_c, &ds).await,
+            [("only sam1".into(), true)]
+        );
+    }
+
     #[test]
     fn old_seen_files_still_load() {
         let d = dir("old-seen");
         crate::contacts::write_secret(&d.join("seen.json"), r#"{"abc": 1, "box:def": 2}"#).unwrap();
         let seen = Seen::load(&d);
         assert!(seen.has("abc") && seen.has("box:def"));
+    }
+
+    /// Format 5 frames carry their padding inside, and take it off when
+    /// opened; format 4 (0.7) frames still open; neither opens as the
+    /// other.
+    #[test]
+    fn item_formats() {
+        let key = [9u8; 32];
+        let (mut w5, mut r5) = (Frames::of(&key, 5), Frames::of(&key, 5));
+        let sealed = w5.seal_padded(&[Kind::Data as u8, 1, 2, 3], 1000);
+        assert_eq!(sealed.len(), 4 + 1000 + 2 + 16);
+        assert_eq!(r5.open(&sealed).unwrap(), vec![Kind::Data as u8, 1, 2, 3]);
+        let (mut w4, mut r4) = (Frames::of(&key, 4), Frames::of(&key, 4));
+        let old = w4.seal(&[Kind::End as u8, 7]);
+        assert_eq!(r4.open(&old).unwrap(), vec![Kind::End as u8, 7]);
+        assert!(Frames::of(&key, 5).open(&old).is_none());
+        assert!(Frames::of(&key, 4).open(&sealed).is_none());
     }
 }

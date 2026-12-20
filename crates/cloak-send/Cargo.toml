@@ -3,12 +3,17 @@ name = "cloak-send"
 description = "End-to-end encrypted file transfer, chat, messages and port sharing, with a short code or paired contacts, live or offline, through cloak's VPN tunnels"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-readme.workspace = true
+readme = "README.md"
 keywords = ["encryption", "file-transfer", "wormhole", "privacy", "vpn"]
 categories = ["command-line-utilities", "cryptography", "network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["cli"]
@@ -22,6 +27,9 @@ cli = [
 ]
 # `--tor`: reach the relay over Tor (Arti), instead of a VPN or through it.
 tor = ["cloak-reqwest/tor"]
+# For simulation tests (`crates/cloak-sim`): lets a test replace the clock,
+# the randomness and how the relay is dialed. Adds no dependencies.
+sim = []
 
 [dependencies]
 bytes = "1.12.2"
@@ -51,7 +59,19 @@ rpassword = { version = "7.5.5", optional = true }
 ed25519-dalek = "2.2.0"
 chacha20poly1305 = "0.10.1"
 ml-kem = "0.3.8"
+# Removing metadata from photos, PDFs and office files (`strip`): pure Rust.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+lopdf = { version = "0.48", default-features = false }
+flate2 = "1.1.11"
+crc32fast = "1.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 bytes = "1"
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[[example]]
+name = "send_file"
+required-features = ["tor"]

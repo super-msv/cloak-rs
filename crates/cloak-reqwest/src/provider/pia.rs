@@ -5,7 +5,7 @@ use std::time::Duration;
 use boringtun::x25519::{PublicKey, StaticSecret};
 use serde::Deserialize;
 
-use super::{BoxFuture, Provider, country_matches, iso_country, parse_addresses};
+use super::{BoxFuture, Fetch, Provider, country_matches, iso_country, parse_addresses};
 use crate::{Endpoint, Error, Key, Result, WireGuard};
 
 /// Exchanges a PIA username and password for a token valid 24 hours
@@ -39,6 +39,15 @@ const ADD_KEY_PORT: u16 = 1337;
 /// That is one request per region (about 200 without a
 /// [`country`](Self::country) filter), each time the client is built. Regions
 /// whose server does not answer are skipped with a warning.
+///
+/// # Examples
+///
+/// ```
+/// use cloak_reqwest::provider::Pia;
+///
+/// // Registers a fresh key on one server per region at build time; keep it small.
+/// let pia = Pia::new("p1234567", "<password>").country("DE").country("NL");
+/// ```
 #[derive(Clone)]
 pub struct Pia {
     username: String,
@@ -124,11 +133,12 @@ impl Pia {
 }
 
 /// An HTTP client for the WireGuard key API of these servers: trusts only
-/// PIA's CA, and reaches each server by its certificate name (`cn`) at its IP.
-fn add_key_client(servers: &[(Region, Server)]) -> Result<reqwest::Client> {
+/// PIA's CA, and reaches each server by its certificate name (`cn`) at its
+/// IP (through `fetch`'s tunnel, if any). Servers without an IP must have
+/// been left out: their names would be looked up.
+fn add_key_client(fetch: &Fetch, servers: &[(Region, Server)]) -> Result<reqwest::Client> {
     let ca = reqwest::Certificate::from_pem(CA.as_bytes())?;
     let mut builder = reqwest::Client::builder()
-        .no_proxy()
         .tls_certs_only([ca])
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15));
@@ -137,7 +147,7 @@ fn add_key_client(servers: &[(Region, Server)]) -> Result<reqwest::Client> {
             builder = builder.resolve(&server.cn, SocketAddr::new(ip, ADD_KEY_PORT));
         }
     }
-    Ok(builder.build()?)
+    fetch.client_by_address(builder)
 }
 
 /// Registers a fresh key on one server (`connect_to_wireguard_with_token.sh`).
@@ -187,25 +197,25 @@ async fn add_key(
             mtu: 1420,
             keepalive: Some(25),
             obfuscation: Default::default(),
+            quantum: Default::default(),
         },
     })
 }
 
 impl Provider for Pia {
-    fn endpoints<'a>(&'a self, http: &'a reqwest::Client) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
+    fn name(&self) -> Option<&str> {
+        Some("pia")
+    }
+
+    fn endpoints<'a>(&'a self, fetch: &'a Fetch) -> BoxFuture<'a, Result<Vec<Endpoint>>> {
         Box::pin(async move {
-            let token = self.token(http).await?;
-            let text = http
-                .get(SERVERS_URL)
-                .send()
-                .await?
-                .error_for_status()?
-                .text()
-                .await?;
+            let token = self.token(fetch.http()).await?;
+            let text = fetch.text("pia", SERVERS_URL).await?;
             let list: ServerList = serde_json::from_str(text.lines().next().unwrap_or(""))
                 .map_err(|e| Error::Config(format!("PIA server list: {e}")))?;
-            let servers = self.select(list);
-            let client = add_key_client(&servers)?;
+            let mut servers = self.select(list);
+            servers.retain(|(_, s)| s.ip.parse::<IpAddr>().is_ok());
+            let client = add_key_client(fetch, &servers)?;
 
             let mut tasks = tokio::task::JoinSet::new();
             for (region, server) in servers {
@@ -349,7 +359,7 @@ mod tests {
             .unwrap();
         let list: ServerList = serde_json::from_str(text.lines().next().unwrap()).unwrap();
         let servers = Pia::new("x", "y").country("US").select(list);
-        let client = add_key_client(&servers).unwrap();
+        let client = add_key_client(&Fetch::direct(None).unwrap(), &servers).unwrap();
         let mut errors = Vec::new();
         for (region, server) in servers.iter().take(10) {
             match add_key(&client, "invalid-token", region, server).await {
