@@ -397,6 +397,9 @@ pub(crate) struct Asker {
 
 impl Asker {
     async fn ask(&self, ask: Ask, rx: oneshot::Receiver<Answer>) -> Answer {
+        if crate::unattended::on() {
+            return Answer::Yes;
+        }
         if self.events.send(UiEvent::Ask(ask)).is_err() {
             return Answer::No(None);
         }
@@ -621,6 +624,10 @@ impl HostApprovals {
         port: Option<u16>,
         why: &str,
     ) -> bool {
+        // Unattended: let through this once, remembered nowhere.
+        if crate::unattended::on() {
+            return true;
+        }
         let (tx, rx) = oneshot::channel();
         let place = match port {
             Some(p) if p != 443 && p != 80 => format!("{host}:{p}"),

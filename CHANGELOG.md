@@ -3,6 +3,32 @@
 What changed in each release of cloak, newest first. Every crate, the
 Python package and the desktop app share one version number.
 
+## 0.8.4 (2026-12-21)
+
+- **Code:** with `--no-sandbox`, a service an agent started or
+  restarted didn't work: its calls to other services on this machine went
+  to cloak's proxy and got 403, and `systemd-run --user` had no session.
+  Commands now leave this machine out of the proxy (`NO_PROXY`) and get
+  your `XDG_RUNTIME_DIR` and session bus; your other variables still
+  aren't passed on.
+- **Code:** unattended running, for runs you leave overnight:
+  `--unattended`, `unattended = true` in code.toml or `/unattended on`.
+  Nothing waits for you: permission questions are answered yes, this
+  once, plans are approved, the model's questions are left to its
+  judgment, and turns aren't cut off at 200 steps. Your deny rules, the
+  sandbox and cloak's tunnel still hold.
+- **Messaging:** a collect cut short (quitting `cloak receive` or a chat
+  at the wrong moment) could lose an offline message without saying so:
+  it was marked as arrived before it reached you. What a collect takes is
+  now marked only once it's handed over, so such a message is fetched
+  again, or else reported missing.
+- **VPN:** with the kill switch on, if cloak's DNS (a mount over
+  `/etc/resolv.conf`) couldn't be undone while the VPN restarted, its
+  record was lost and `cloak down` left DNS pointing at cloak. The record
+  now keeps it.
+- **Messaging:** an item taken from a mailbox is yours before the relay
+  is told to delete it, so a delete that fails can't drop it.
+
 ## 0.8.3 (2026-12-21)
 
 - **Computer use** ([computer.md](docs/computer.md)): with `cloak code

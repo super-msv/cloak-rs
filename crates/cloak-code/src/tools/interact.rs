@@ -80,6 +80,9 @@ pub async fn ask(
     choices: Vec<Choice>,
     other: Option<String>,
 ) -> Result<Reply, Output> {
+    if crate::unattended::on() {
+        return Ok(crate::unattended::reply(purpose));
+    }
     let Some(events) = &ctx.events else {
         return Err(Output::error(NOBODY));
     };
@@ -197,7 +200,7 @@ impl Tool for ExitPlan {
                 outcome,
             });
         };
-        if ctx.events.is_none() {
+        if ctx.events.is_none() && !crate::unattended::on() {
             record("not asked: nobody at the terminal (-p)".into());
             return Output::ok(
                 "Nobody can approve a plan in this mode (cloak-code -p): it's saved with the \
@@ -225,10 +228,15 @@ impl Tool for ExitPlan {
             Ok(Reply::Chose(i)) if i < APPROVALS.len() => {
                 let to = APPROVALS[i].0;
                 *ctx.mode.lock().unwrap() = to;
-                record(format!("approved: {}", to.name()));
+                let (by, who) = if crate::unattended::on() {
+                    (" (unattended)", "It was approved unattended")
+                } else {
+                    ("", "The user approved the plan")
+                };
+                record(format!("approved{by}: {}", to.name()));
                 Output::ok(format!(
-                    "The user approved the plan and switched to {} mode ({}). Plan mode is \
-                     over: carry the plan out now, keeping the to-do list current.",
+                    "{who} and switched to {} mode ({}). Plan mode is over: carry the plan \
+                     out now, keeping the to-do list current.",
                     to.name(),
                     APPROVALS[i].2
                 ))

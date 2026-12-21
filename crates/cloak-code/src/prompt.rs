@@ -59,6 +59,11 @@ pub fn build(p: &Parts<'_>) -> String {
          command's environment; you never see values, and any that would appear in output are \
          replaced with [credential NAME]. Never ask the user to paste a secret.\n",
     );
+    if crate::unattended::on() {
+        s.push_str("\n# Unattended\n");
+        s.push_str(crate::unattended::PROMPT);
+        s.push('\n');
+    }
     s.push_str("\n# Environment\n");
     // Paths as `~/...`: never your home folder's (or user) name.
     s.push_str(&format!(

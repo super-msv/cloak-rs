@@ -685,6 +685,11 @@ pub struct Config {
     /// judgment (a plan stays a plan).
     #[serde(default, deserialize_with = "duration_secs")]
     pub question_timeout: Option<u64>,
+    /// Nothing waits for you: questions answer themselves (see
+    /// [`crate::unattended`]). Only your own code.toml or
+    /// `--unattended` sets it.
+    #[serde(default)]
+    pub unattended: bool,
     /// Memory.
     #[serde(default)]
     pub memory: MemoryConfig,
@@ -1507,6 +1512,10 @@ mode = "ask"                 # ask, accept-edits, auto, plan
 #                            # (unset: waits)
 # question_timeout = "30m"   # the model's own questions: unanswered, left to
 #                            # its judgment after this (unset: waits)
+# unattended = false         # true: nothing waits for you (overnight runs):
+#                            # every question is answered yes, this once,
+#                            # plans approved, auto mode; deny rules still
+#                            # refuse. Or --unattended, /unattended on
 # direct = false             # cloud models directly, not through the VPN/Tor
 # statusline = "my-status"   # its first line replaces the footer's second row:
 #                            # gets the session as JSON on stdin, runs sandboxed
@@ -1752,6 +1761,16 @@ mod tests {
         assert!(parse("[ui]\nagents = \"above\"\n").unwrap().ui.agents == AgentsLayout::Above);
         assert!(parse("[ui]\nagents = \"sideways\"\n").is_err());
         assert_eq!(parse("").unwrap().ui.agents, AgentsLayout::Below);
+    }
+
+    #[test]
+    fn only_your_own_settings_run_unattended() {
+        assert!(parse("unattended = true\n").unwrap().unattended);
+        assert!(!parse("").unwrap().unattended);
+        let mut c = parse("").unwrap();
+        let w = apply_project(&mut c, "unattended = true\n").unwrap();
+        assert!(!c.unattended);
+        assert!(w.iter().any(|w| w.contains("unattended")), "{w:?}");
     }
 
     #[test]

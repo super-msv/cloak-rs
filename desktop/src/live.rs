@@ -74,7 +74,8 @@ pub async fn live_watch(app: AppHandle, viewer: State<'_, Viewer>, id: String) -
 fn send(viewer: &Viewer, r: Request) -> Res<()> {
     let open = viewer.open.lock().unwrap();
     let (_, tx) = open.as_ref().ok_or("no computer is being watched")?;
-    tx.send(r).map_err(|_| "that computer has stopped".to_string())
+    tx.send(r)
+        .map_err(|_| "that computer has stopped".to_string())
 }
 
 /// Pauses the watched agent (`true`) or lets it go on.

@@ -88,7 +88,7 @@ pub fn to_rgb(data: &[u8], (w, h): (u32, u32), stride: u32, bgr: bool, flip: boo
     for y in 0..h {
         let row = if flip { h - 1 - y } else { y };
         let start = (row * stride) as usize;
-        for px in data[start..start + (w * 4) as usize].chunks_exact(4) {
+        for px in data[start..start + (w * 4) as usize].as_chunks::<4>().0 {
             if bgr {
                 rgb.extend_from_slice(&[px[2], px[1], px[0]]);
             } else {

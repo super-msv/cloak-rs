@@ -953,6 +953,10 @@ impl ToolHost {
             decision = Decision::Ask(w);
             verdict.sticky = true;
         }
+        // Unattended, a question is answered yes, this once.
+        if matches!(decision, Decision::Ask(_)) && crate::unattended::on() {
+            decision = Decision::Allow;
+        }
         match decision {
             Decision::Allow => {}
             Decision::Deny(why) => {
@@ -1352,6 +1356,23 @@ impl Agent {
     pub fn set_mode(&mut self, mode: Mode) {
         *self.host.mode.lock().unwrap() = mode;
         self.notes.push(mode.note().to_string());
+    }
+
+    /// Turns unattended running on or off, and tells the model with the
+    /// next message (on: auto mode, unless plan or "nothing leaves").
+    pub fn set_unattended(&mut self, on: bool) {
+        crate::unattended::set(on);
+        if on {
+            let mode = crate::unattended::start_mode(Some(self.host.mode()));
+            *self.host.mode.lock().unwrap() = mode;
+            self.notes.push(crate::unattended::PROMPT.to_string());
+        } else {
+            self.notes.push(
+                "Unattended running is off: the user is back, and tools ask as the mode \
+                 says; questions to the user get answers again."
+                    .into(),
+            );
+        }
     }
 
     /// The tools as they are now: MCP servers come, go and change their
@@ -1805,7 +1826,14 @@ impl Agent {
         });
         self.save_step();
         let mut stop_blocks = 0;
-        for _ in 0..MAX_STEPS {
+        // Unattended, a turn runs until it's done: only the budgets you
+        // set (`--max-turns`, `--max-cost`, a goal's) stop it.
+        let steps = if crate::unattended::on() {
+            usize::MAX
+        } else {
+            MAX_STEPS
+        };
+        for _ in 0..steps {
             self.deliver_steering();
             self.sync_tools();
             if self
@@ -2606,6 +2634,39 @@ mod tests {
         );
     }
 
+    /// Unattended, nothing asks, and so nobody agrees to their own
+    /// screen: it's refused, nothing seen or sent.
+    #[tokio::test]
+    async fn the_real_desktop_is_refused_unattended() {
+        crate::unattended::set_for_test(true);
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::new(vec![
+            turn("", vec![("computer", json!({"action": "screenshot"}))]),
+            turn("ok", vec![]),
+        ]));
+        let (mut a, screen) =
+            with_computer(dir.path(), fake.clone(), crate::computer::Mode::Desktop);
+        let events = run(&mut a, "look", vec![]).await;
+        crate::unattended::set_for_test(false);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, UiEvent::Notice { text } if text.starts_with("asked: "))),
+            "{events:?}"
+        );
+        assert!(screen.inputs().is_empty());
+        let seen = fake.seen.lock().unwrap();
+        let next = format!("{:?}", seen[1].2);
+        assert!(next.contains("unattended run"), "{next}");
+        assert!(
+            !seen[1]
+                .2
+                .iter()
+                .flat_map(|m| &m.content)
+                .any(|b| matches!(b, Block::Image { .. }))
+        );
+    }
+
     #[tokio::test]
     async fn reads_edits_and_answers() {
         let dir = tempfile::tempdir().unwrap();
@@ -2894,6 +2955,47 @@ mod tests {
                 .any(|e| matches!(e, UiEvent::Notice { text } if text.contains("untrusted")))
         );
         assert!(events.iter().any(|e| matches!(e, UiEvent::Notice { text } if text.starts_with("asked: Shell rm -rf build"))));
+    }
+
+    #[tokio::test]
+    async fn unattended_nothing_asks_but_deny_rules_hold() {
+        crate::unattended::set_for_test(true);
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::new(vec![
+            turn(
+                "",
+                vec![
+                    ("write", json!({"path": "made.txt", "content": "hi"})),
+                    ("write", json!({"path": "secret.txt", "content": "no"})),
+                    ("ask_user", json!({"question": "Which one?"})),
+                ],
+            ),
+            turn("done", vec![]),
+        ]));
+        // Ask mode and nobody at the terminal (-p): each would be refused.
+        let mut a = agent(dir.path(), fake.clone(), Mode::Ask, false);
+        a.host
+            .remember(
+                List::Deny,
+                Rule::parse("write(secret.txt)").unwrap(),
+                Scope::Session,
+            )
+            .unwrap();
+        let events = run(&mut a, "go", vec![]).await;
+        crate::unattended::set_for_test(false);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, UiEvent::Notice { text } if text.starts_with("asked:"))),
+            "{events:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("made.txt")).unwrap(),
+            "hi"
+        );
+        assert!(!dir.path().join("secret.txt").exists(), "deny rules hold");
+        let sent = format!("{:?}", a.session.messages);
+        assert!(sent.contains("running unattended"), "{sent}");
     }
 
     #[tokio::test]

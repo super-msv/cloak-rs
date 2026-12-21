@@ -521,6 +521,7 @@ pub async fn approve(
     match verdict.decision {
         Decision::Allow => Answer::Yes,
         Decision::Deny(why) => Answer::No(Some(why)),
+        Decision::Ask(_) if crate::unattended::on() => Answer::Yes,
         Decision::Ask(why) => {
             if !host.interactive {
                 let then = if verdict.sticky {

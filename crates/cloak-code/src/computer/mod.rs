@@ -444,6 +444,10 @@ impl Computers {
 const NEVER: &str = "the computer tool can't use your own desktop: [computer] real_desktop = \
      \"never\" in your code.toml (use the sandboxed desktop: --computer sandbox)";
 
+const UNATTENDED: &str = "the computer tool doesn't use your own desktop in an unattended \
+     run unless you said so beforehand: [computer] real_desktop = \"allow\" in your code.toml, \
+     or --computer sandbox for a desktop of its own. Carry on without it";
+
 fn options(s: &Settings) -> Options {
     Options {
         size: s.size,
@@ -568,6 +572,15 @@ impl Tool for ComputerTool {
         let settings = self.0.settings();
         if settings.mode == Mode::Desktop && settings.real_desktop == RealDesktop::Never {
             return Output::error(NEVER);
+        }
+        // Unattended, nobody can agree to their own screen: it's refused,
+        // not granted, unless the setting allows it.
+        if settings.mode == Mode::Desktop
+            && settings.real_desktop == RealDesktop::Ask
+            && !self.0.granted()
+            && crate::unattended::on()
+        {
+            return Output::error(UNATTENDED);
         }
         let action = match Action::parse(&input) {
             Ok(a) => a,

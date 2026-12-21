@@ -104,6 +104,21 @@ pub fn short(n: u64) -> String {
 pub fn badge(m: Mode, pal: &Palette) -> String {
     // A new mode gets its own arm and colour here, and a place in
     // `Mode::CYCLE`.
+    let b = mode_badge(m, pal);
+    if crate::unattended::on() {
+        return format!(
+            "{b}{}",
+            text::paint(
+                " · unattended, nothing asks",
+                St::fg(pal.block()).bold(),
+                pal
+            )
+        );
+    }
+    b
+}
+
+fn mode_badge(m: Mode, pal: &Palette) -> String {
     match m {
         Mode::Ask => text::paint("ask before edits", St::dim(), pal),
         Mode::AcceptEdits => text::paint("⏵⏵ accept edits on", St::fg(pal.ok()).bold(), pal),

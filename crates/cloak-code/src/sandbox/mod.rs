@@ -611,6 +611,30 @@ impl Policy {
         }
     }
 
+    /// The environment a command gets with no sandbox (`--no-sandbox`,
+    /// `[sandbox] enabled = false`): the clean one ([`Policy::env`]: none
+    /// of your other variables, which may hold tokens), with what
+    /// services need to work as they do from your terminal: your session
+    /// (`XDG_RUNTIME_DIR`, the session bus, for `systemd-run --user`),
+    /// and this machine left out of cloak's proxy (`NO_PROXY`), since
+    /// nothing holds commands to the proxy here and a connection to this
+    /// machine never leaves it.
+    pub fn env_unsandboxed(&self, extra: &[(String, String)]) -> Vec<(String, String)> {
+        let mut env = self.env(&[]);
+        for k in SESSION {
+            if let Ok(v) = std::env::var(k) {
+                env.push((k.to_string(), v));
+            }
+        }
+        if matches!(self.net, Net::Proxy { .. }) {
+            env.retain(|(k, _)| k != "NO_PROXY" && k != "no_proxy");
+            env.push(("NO_PROXY".into(), LOOPBACK.into()));
+            env.push(("no_proxy".into(), LOOPBACK.into()));
+        }
+        env.extend(extra.iter().cloned());
+        env
+    }
+
     /// The environment a command gets: a few safe variables from ours,
     /// the proxy, and `extra` (secrets it referenced). Nothing that names
     /// you or this machine: the user, locale and time zone are the
@@ -689,6 +713,14 @@ impl Policy {
         env
     }
 }
+
+/// What `NO_PROXY` leaves out of cloak's proxy without a sandbox: this
+/// machine.
+pub const LOOPBACK: &str = "localhost,127.0.0.1,::1";
+
+/// Your session's variables commands get without a sandbox, so services
+/// they start or restart (`systemd-run --user`, `systemctl --user`) work.
+const SESSION: &[&str] = &["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
 /// The user name commands see by default (`USER`, `LOGNAME`; `USERNAME`
 /// on Windows; and in the full sandbox, `whoami`): not yours. `[identity]
@@ -1479,6 +1511,13 @@ impl Sandbox {
             }
             #[cfg(target_os = "macos")]
             Level::MacProfile => Ok(macos::command(policy, argv, cwd, env)),
+            // No sandbox: as your terminal runs it.
+            Level::Off(_) => {
+                let mut cmd = tokio::process::Command::new(&argv[0]);
+                cmd.args(&argv[1..]).current_dir(cwd).env_clear();
+                cmd.envs(policy.env_unsandboxed(env));
+                Ok(cmd)
+            }
             _ => {
                 let mut cmd = tokio::process::Command::new(&argv[0]);
                 cmd.args(&argv[1..]).current_dir(cwd).env_clear();
@@ -1900,5 +1939,67 @@ mod guarantee_tests {
             job.iter()
                 .any(|g| !g.held && g.fix.as_deref().unwrap().contains("WSL"))
         );
+    }
+}
+
+#[cfg(test)]
+mod unsandboxed_env_tests {
+    use super::*;
+
+    fn policy() -> Policy {
+        let net = Net::Proxy {
+            port: 4242,
+            socket: None,
+            auth: "a:b".into(),
+        };
+        Policy::new(Path::new("/p"), Vec::new(), net)
+    }
+
+    fn get<'a>(env: &'a [(String, String)], k: &str) -> Option<&'a str> {
+        env.iter()
+            .rev()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// No sandbox: the clean environment and the proxy, with your session
+    /// and loopback outside the proxy.
+    #[test]
+    fn session_and_loopback_but_nothing_else_of_yours() {
+        let env = policy().env_unsandboxed(&[("CLOAK_SECRET_X".into(), "v".into())]);
+        for k in SESSION {
+            assert_eq!(get(&env, k), std::env::var(k).ok().as_deref(), "{k}");
+        }
+        assert_eq!(get(&env, "HTTPS_PROXY"), Some("http://a:b@127.0.0.1:4242"));
+        assert_eq!(get(&env, "NO_PROXY"), Some(LOOPBACK));
+        assert_eq!(get(&env, "no_proxy"), Some(LOOPBACK));
+        assert_eq!(env.iter().filter(|(k, _)| k == "NO_PROXY").count(), 1);
+        assert_eq!(get(&env, "USER"), Some(NEUTRAL_USER));
+        assert_eq!(get(&env, "CLOAK_SECRET_X"), Some("v"));
+        let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        for (k, _) in std::env::vars() {
+            let secretish = ["TOKEN", "KEY", "SECRET", "PASSWORD"]
+                .iter()
+                .any(|w| k.contains(w));
+            assert!(!(secretish && names.contains(&k.as_str())), "{k} passed on");
+        }
+    }
+
+    /// The command really gets it.
+    #[tokio::test]
+    async fn an_unsandboxed_command_sees_it() {
+        let sb = Sandbox::with_level(policy(), PathBuf::new(), Level::Off("test".into()));
+        let argv = [
+            "/bin/sh".to_string(),
+            "-c".into(),
+            "echo \"$NO_PROXY\"".into(),
+        ];
+        let out = sb
+            .command_argv_with(&argv, Path::new("/"), &[], &[])
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), LOOPBACK);
     }
 }

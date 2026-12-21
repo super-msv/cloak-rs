@@ -111,6 +111,10 @@ mode = "ask"                 # ask, accept-edits, auto, plan
 #                            # (unset: waits)
 # question_timeout = "30m"   # the model's own questions: unanswered, left to
 #                            # its judgment after this (unset: waits)
+# unattended = false         # true: nothing waits for you (overnight runs):
+#                            # every question is answered yes, this once,
+#                            # plans approved, auto mode; deny rules still
+#                            # refuse. Or --unattended, /unattended on
 # direct = false             # cloud models directly, not through the VPN/Tor
 # statusline = "my-status"   # its first line replaces the footer's second row:
 #                            # gets the session as JSON on stdin, runs sandboxed
@@ -888,6 +892,51 @@ default), both wait for you. A project's settings can't set either.
 With `-p` nobody can answer, so anything that would ask is refused (and
 the model is told why).
 
+### Unattended: nothing asks
+
+For a run you leave overnight, the switches above are often not enough:
+one risky command or protected path, and the run stops until morning.
+Unattended running turns every question off:
+
+```sh
+cloak code --unattended "migrate the tests to the new fixtures"
+cloak code --unattended -p "fix the lint warnings" > report.md
+```
+
+or `unattended = true` in your own code.toml, or `/unattended on` in a
+session you're about to leave (`/unattended off` when you're back;
+`/afk` is the same command). Then:
+
+- every permission question is answered "yes, this once", whatever asks
+  it: risky commands, protected paths, `ask` rules, connections the
+  egress profile refuses, the exfiltration guard, MCP servers, subagents
+  and `@` mentions;
+- a plan presented in plan mode is approved, in auto mode;
+- the model's own questions are left to its judgment, and it's told so;
+- the session starts in auto mode (plan mode and "nothing leaves" are
+  kept), untrusted content is only recorded, and a turn isn't cut off
+  after 200 steps.
+
+One question is answered no rather than yes: computer use on your own
+desktop (`--computer desktop`), since nobody is there to see what the
+model does with your screen. Set `[computer] real_desktop = "allow"`
+beforehand if you want it anyway; the sandboxed desktop needs nothing.
+
+What still holds: your `deny` rules, the sandbox, cloak's tunnel (no
+connection goes out in the clear), secret scrubbing, "nothing leaves
+this machine", and the budgets you set (`--max-turns`, `--max-cost`,
+`/goal`). Nothing is remembered: each yes is for that one call. The
+status line says `unattended, nothing asks` while it's on. A project's
+`.cloak/code.toml` can't turn it on.
+
+Put what must never happen in `deny` rules before you leave it, for
+example:
+
+```toml
+[permissions]
+deny = ["shell(git push*)", "shell(cargo publish*)"]
+```
+
 ## Secrets
 
 ```sh
@@ -1340,8 +1389,18 @@ and says how to go on:
   The status line says `· direct`.
 
 Either way they still get the proxy and the clean environment; only
-nothing holds them to it. `--no-sandbox` follows the same rule: it turns
-the isolation off, not the proxy.
+nothing holds them to it.
+
+`--no-sandbox` (or `enabled = false` under `[sandbox]`) keeps the clean
+environment and the proxy too, with two things so that services you or
+the agent start and restart work as from your terminal: your session's
+`XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` (for `systemd-run
+--user` and `systemctl --user`), and this machine left out of the proxy
+(`NO_PROXY=localhost,127.0.0.1,::1`), so a server reaches your other
+local services instead of getting 403 from the proxy. Nothing holds
+commands to the proxy here anyway, and a connection to this machine
+never leaves it. Your other variables still aren't passed on: they may
+hold tokens that a plain `env` would show the model.
 
 The proxy sends each connection through cloak's routes (VPN, or Tor), or
 directly only with `--direct`. It never connects to this machine or your

@@ -205,6 +205,9 @@ async fn ask(
     m: &Mention,
     why: &str,
 ) -> Option<bool> {
+    if crate::unattended::on() {
+        return Some(true);
+    }
     let rule = permissions::suggest("read", Kind::Read, &m.subject);
     let summary = format!("Attach @{}", m.word);
     let rule_text = if m.sticky {

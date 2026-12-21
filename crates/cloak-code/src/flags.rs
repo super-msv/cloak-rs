@@ -52,6 +52,8 @@ pub struct Flags {
     pub ask_timeout: Option<u64>,
     /// `--question-timeout`, in seconds.
     pub question_timeout: Option<u64>,
+    /// `--unattended`.
+    pub unattended: bool,
     /// `--offline`.
     pub offline: bool,
     /// `--plugin-dir`: plugin folders loaded for this session.
@@ -109,6 +111,7 @@ const OWN_KEYS: &[&str] = &[
     "untrusted",
     "ask_timeout",
     "question_timeout",
+    "unattended",
 ];
 
 /// `--settings`: a code.toml-like table, and warnings for what it
@@ -326,6 +329,12 @@ pub fn load_config(user: &Path, cwd: &Path, f: &Flags) -> Result<(Config, Vec<St
     }
     if f.question_timeout.is_some() {
         config.question_timeout = f.question_timeout;
+    }
+    if f.unattended {
+        config.unattended = true;
+    }
+    if config.unattended {
+        config.untrusted = config::Untrusted::Allow;
     }
     if f.offline {
         config.offline = true;

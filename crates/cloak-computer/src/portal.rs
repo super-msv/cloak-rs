@@ -80,8 +80,6 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl PortalScreen {
-    /// Asks the portal for control of your desktop: the compositor shows
-    /// its dialog. Fails if you say no, or there's no portal.
     /// Whether the desktop portal can control the screen here (it has
     /// RemoteDesktop: GNOME and KDE do; Hyprland's, Sway's and the GTK
     /// one don't).
@@ -100,6 +98,8 @@ impl PortalScreen {
         .is_ok()
     }
 
+    /// Asks the portal for control of your desktop: the compositor shows
+    /// its dialog. Fails if you say no, or there's no portal.
     pub async fn open() -> Result<PortalScreen, String> {
         let conn = zbus::Connection::session()
             .await

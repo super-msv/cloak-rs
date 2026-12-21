@@ -1365,6 +1365,24 @@ fn take_timer(dir: &Path, me: &Identity, from: &Contact, c: &Collected) {
 pub(crate) struct Seen {
     path: std::path::PathBuf,
     file: SeenFile,
+    /// While a collect is under way ([`Seen::held`]): what it noted, kept
+    /// in memory and written only by [`Seen::commit`], when it hands the
+    /// items over. A collect that's dropped halfway (the program quits,
+    /// a `select!` gives up on it) then leaves no item marked as arrived
+    /// that never reached anyone: it's fetched again if it's still on the
+    /// relay, or else reported missing.
+    held: Option<Vec<Held>>,
+}
+
+/// A change to the seen record, held until the collect hands over.
+enum Held {
+    Add(String),
+    Note {
+        scope: String,
+        sender: PublicKey,
+        seq: u64,
+        stream: String,
+    },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1415,7 +1433,49 @@ impl Seen {
                 old.or_else(|| serde_json::from_str(t).ok())
             })
             .unwrap_or_default();
-        Seen { path, file }
+        Seen {
+            path,
+            file,
+            held: None,
+        }
+    }
+
+    /// Loaded, and holding its changes until [`Seen::commit`].
+    pub(crate) fn held(dir: &Path) -> Seen {
+        Seen {
+            held: Some(Vec::new()),
+            ..Seen::load(dir)
+        }
+    }
+
+    /// Writes the held changes: onto the record as it is on disk now (what
+    /// else was noted meanwhile stays).
+    pub(crate) fn commit(&mut self) -> Result<(), String> {
+        let Some(held) = self.held.take() else {
+            return Ok(());
+        };
+        if held.is_empty() {
+            return Ok(());
+        }
+        let mut now = Seen {
+            held: None,
+            ..Seen::load(self.path.parent().unwrap_or(Path::new(".")))
+        };
+        now.path = self.path.clone();
+        for h in held {
+            match h {
+                Held::Add(id) => now.insert(&id),
+                Held::Note {
+                    scope,
+                    sender,
+                    seq,
+                    stream,
+                } => now.count(&scope, &sender, seq, &stream),
+            }
+        }
+        let r = now.save();
+        self.file = now.file;
+        r
     }
 
     pub(crate) fn has(&self, id: &str) -> bool {
@@ -1423,10 +1483,20 @@ impl Seen {
     }
 
     pub(crate) fn add(&mut self, id: &str) -> Result<(), String> {
+        self.insert(id);
+        match &mut self.held {
+            Some(held) => {
+                held.push(Held::Add(id.to_string()));
+                Ok(())
+            }
+            None => self.save(),
+        }
+    }
+
+    fn insert(&mut self, id: &str) {
         let limit = now().saturating_sub(relay::KEEP.as_secs() + 86_400);
         self.file.ids.retain(|_, &mut at| at > limit);
         self.file.ids.insert(id.to_string(), now());
-        self.save()
     }
 
     fn save(&self) -> Result<(), String> {
@@ -1450,11 +1520,28 @@ impl Seen {
         if header.seq == 0 || !stream_ok {
             return;
         }
+        self.count(scope, sender, header.seq, &header.stream);
+        match &mut self.held {
+            Some(held) => held.push(Held::Note {
+                scope: scope.to_string(),
+                sender: *sender,
+                seq: header.seq,
+                stream: header.stream.clone(),
+            }),
+            None => {
+                if let Err(e) = self.save() {
+                    tracing::warn!("{e}");
+                }
+            }
+        }
+    }
+
+    /// [`Seen::note`]'s counting, in memory.
+    fn count(&mut self, scope: &str, sender: &PublicKey, n: u64, stream: &str) {
         let t = now();
         let f = &mut self.file;
         f.streams.retain(|_, s| s.at + STREAM_KEEP > t);
-        let key = format!("{scope}/{}/{}", hex(sender), header.stream);
-        let n = header.seq;
+        let key = format!("{scope}/{}/{stream}", hex(sender));
         let Some(s) = f.streams.get_mut(&key) else {
             f.streams.insert(
                 key,
@@ -1465,7 +1552,6 @@ impl Seen {
                     at: t,
                 },
             );
-            let _ = self.save();
             return;
         };
         let missing = f.missing.entry(scope.to_string()).or_insert(0);
@@ -1498,9 +1584,6 @@ impl Seen {
         s.at = t;
         if f.missing.get(scope) == Some(&0) {
             f.missing.remove(scope);
-        }
-        if let Err(e) = self.save() {
-            tracing::warn!("{e}");
         }
     }
 
@@ -1747,10 +1830,34 @@ async fn collect_at(
     at: u64,
     options: &Options,
 ) -> Result<Vec<Collected>, String> {
-    let mut seen = Seen::load(dir);
+    let mut seen = Seen::held(dir);
+    let r = collect_held(
+        link, me, from, dir, choose, progress, at, options, &mut seen,
+    )
+    .await;
+    // Handed over now (a collect dropped before here marks nothing).
+    if let Err(e) = seen.commit() {
+        tracing::warn!("{e}");
+    }
+    r
+}
+
+/// [`collect_at`], its seen record held.
+#[allow(clippy::too_many_arguments)]
+async fn collect_held(
+    link: &Link,
+    me: &Identity,
+    from: &Contact,
+    dir: &Path,
+    choose: &mut (dyn FnMut(&Header) -> Result<Choice, String> + Send),
+    progress: Progress<'_>,
+    at: u64,
+    options: &Options,
+    seen: &mut Seen,
+) -> Result<Vec<Collected>, String> {
     // This key and, while it's kept, the one it replaced (yourself under
     // each, for your other devices); and their earlier keys.
-    let (pairs, mut boxes) = mailboxes(me, from, dir, &seen, at, options.recent);
+    let (pairs, mut boxes) = mailboxes(me, from, dir, seen, at, options.recent);
     shuffle(&mut boxes);
     tracing::debug!("collecting from {}: {} mailboxes", from.name, boxes.len());
     // Your prekeys for them, kept up to date as you collect; meanwhile the
@@ -1789,7 +1896,7 @@ async fn collect_at(
             from,
             &id,
             dir,
-            &mut seen,
+            seen,
             choose,
             progress,
             &mut collected,
@@ -1864,12 +1971,15 @@ async fn collect_box(
                 if c.header.offer.what == What::Rotate {
                     crate::rotate::take(dir, me, from, &mut c);
                 }
+                // Yours before anything else can fail: it's marked seen,
+                // so if it were dropped now it would never be shown (nor
+                // counted missing).
+                collected.push(*c);
                 if linked {
                     seen.add(&had(&item.id))?;
                 } else {
                     mailbox.call("delete", &item.id).await?;
                 }
-                collected.push(*c);
             }
             Fetched::Seen if linked => seen.add(&had(&item.id))?,
             Fetched::Drop | Fetched::Seen => {
@@ -2533,6 +2643,49 @@ mod tests {
         say(&link, &alex, &sam_c, "later", t).await;
         assert_eq!(read(&link, &sam, &alex_c, &ds, t).await, ["later"]);
         assert_eq!(missing(&ds, &alex_c.key), 0);
+    }
+
+    #[test]
+    fn a_collect_dropped_halfway_marks_nothing_arrived() {
+        let d = dir("held");
+        let from = [7u8; 32];
+        let h = |seq: u64| Header {
+            id: format!("i{seq}"),
+            at: now(),
+            offer: Offer {
+                what: What::Message,
+                name: String::new(),
+                size: Some(0),
+                resume: false,
+                reply_to: None,
+            },
+            seq,
+            stream: "aa".into(),
+            timer: 0,
+            pad: String::new(),
+        };
+        let mut first = Seen::load(&d);
+        first.note("c:x", &from, &h(1));
+        // A collect takes 2 and 3, and is dropped before handing them over.
+        {
+            let mut held = Seen::held(&d);
+            held.note("c:x", &from, &h(2));
+            held.add("i2").unwrap();
+            held.note("c:x", &from, &h(3));
+            assert!(held.has("i2"), "seen within the collect");
+        }
+        let mut after = Seen::load(&d);
+        assert!(!after.has("i2"), "never handed over: fetched again");
+        // 4 comes: 2 and 3 never arrived as far as anyone knows.
+        let mut held = Seen::held(&d);
+        held.note("c:x", &from, &h(4));
+        held.add("i4").unwrap();
+        // Meanwhile something else is noted outside the collect: kept.
+        after.add("other").unwrap();
+        held.commit().unwrap();
+        let mut again = Seen::load(&d);
+        assert!(again.has("i4") && again.has("other"));
+        assert_eq!(again.take_missing("c:x"), 2);
     }
 
     #[tokio::test]

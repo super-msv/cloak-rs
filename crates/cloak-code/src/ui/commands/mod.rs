@@ -77,6 +77,7 @@ mod style;
 mod taint;
 pub mod theme;
 mod tools;
+mod unattended;
 mod undo;
 mod view;
 pub mod walkthrough;
@@ -161,6 +162,7 @@ pub const ALL: &[Command] = &[
     hooks::HOOKS,
     audit::AUDIT,
     taint::TAINT,
+    unattended::UNATTENDED,
     theme::THEME,
     style::OUTPUT_STYLE,
     keys::VIM,

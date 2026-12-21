@@ -403,14 +403,26 @@ fn apply(config: &Config, state: &State) -> io::Result<()> {
 /// run that had it on, and when it can't.
 pub fn hold_kill_switch(config: &Config) -> io::Result<()> {
     let net = &config.network;
+    // DNS pointing at cloak that couldn't be undone just before (a
+    // resolv.conf mount still there) stays recorded, or nothing would
+    // ever take it away.
+    let (dns, resolv_target) = match super::leftover(&net.runtime_dir) {
+        Some(s)
+            if s.dns == "resolv.conf"
+                && is_mounted(s.resolv_target.as_deref().unwrap_or("/etc/resolv.conf")) =>
+        {
+            (s.dns, s.resolv_target)
+        }
+        _ => ("none".into(), None),
+    };
     let state = State {
         interface: net.interface.clone(),
         mark: net.mark,
         rule_priority: net.rule_priority,
         nft: true,
-        dns: "none".into(),
+        dns,
         src_valid_mark: None,
-        resolv_target: None,
+        resolv_target,
         ipv6_rules: false,
         kill_switch: Some(true),
     };

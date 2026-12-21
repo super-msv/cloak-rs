@@ -396,6 +396,10 @@ pub async fn build(o: Options) -> Result<App, String> {
     if config.offline {
         config.mode = Some(Mode::Offline);
     }
+    if config.unattended {
+        crate::unattended::set(true);
+        config.mode = Some(crate::unattended::start_mode(config.mode));
+    }
     let root = config::project_root(&o.cwd);
     // Plugins (none in safe mode): their parts join the session's below,
     // the ones that act waiting for approval like a project's.
@@ -582,7 +586,8 @@ pub async fn build(o: Options) -> Result<App, String> {
     let mut sandbox = if sandbox_on {
         Sandbox::detect(policy.clone())
     } else {
-        // No sandbox: still the policy's clean environment, with the proxy.
+        // No sandbox: still the policy's clean environment, with the proxy
+        // (and your session, loopback left out of it: Policy::env_unsandboxed).
         Sandbox::with_level(
             policy.clone(),
             std::env::current_exe().unwrap_or_default(),

@@ -291,6 +291,15 @@ struct RunArgs {
     #[arg(long, value_name = "TIME", value_parser = crate::config::parse_secs)]
     question_timeout: Option<u64>,
 
+    /// Nothing waits for you, for runs nobody watches (overnight):
+    /// every permission question is answered "yes, this once", plans are
+    /// approved, the model's questions are left to its judgment, and the
+    /// session starts in auto mode. Only your deny rules still refuse.
+    /// Like `unattended = true` in code.toml; `/unattended off` in the
+    /// session turns it off.
+    #[arg(long)]
+    unattended: bool,
+
     /// Load the plugin in this folder (Claude Code's layout) for this
     /// session. Its hooks, MCP servers and commands still ask first.
     /// Repeat for more.
@@ -1376,6 +1385,7 @@ fn run_main(args: Vec<OsString>, self_prefix: &[&str]) -> i32 {
         trust_untrusted: run.trust_untrusted,
         ask_timeout: run.ask_timeout,
         question_timeout: run.question_timeout,
+        unattended: run.unattended,
         offline: run.offline,
         plugin_dirs: run.plugin_dir.clone(),
         direct_commands: cli.direct_commands,

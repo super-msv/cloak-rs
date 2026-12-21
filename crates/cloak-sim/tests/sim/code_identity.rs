@@ -418,7 +418,19 @@ fn unenforced(seed: u64, d: &Path, trace: &mut Vec<String>) -> Result<(), String
             if get("LANG") != Some("C.UTF-8") {
                 return fail(NAME, seed, format!("LANG {:?}", get("LANG")));
             }
+            // No sandbox: this machine stays out of the proxy (nothing
+            // holds commands to it, and loopback never leaves), so local
+            // services they start or call work.
+            let off = matches!(level, Level::Off(_));
+            if off && get("NO_PROXY") != Some(cloak_code::sandbox::LOOPBACK) {
+                return fail(NAME, seed, format!("NO_PROXY {:?}", get("NO_PROXY")));
+            }
             for (k, _) in &env {
+                // ...and your session, for `systemd-run --user`: only
+                // where your user is already plain to see.
+                if off && ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"].contains(&k.as_str()) {
+                    continue;
+                }
                 let ok = [
                     "PATH",
                     "HOME",

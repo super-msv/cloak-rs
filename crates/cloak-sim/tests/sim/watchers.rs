@@ -34,6 +34,9 @@ struct Ledger {
     got: Vec<String>,
     /// When a watcher said to collect, by contact.
     triggers: Vec<(usize, Duration)>,
+    /// When a watcher was listening again after collecting, by contact:
+    /// a notice that came while it collected is read only then.
+    listening: Vec<(usize, Duration)>,
     senders_done: usize,
     done: bool,
 }
@@ -204,11 +207,13 @@ pub fn run(seed: u64) -> Result<String, String> {
                                 got.as_ref().map(|g| g.len())
                             ),
                         );
+                        let mut l = l2.lock().unwrap();
                         for item in got.unwrap_or_default() {
                             let text =
                                 String::from_utf8_lossy(item.data.as_deref().unwrap_or_default());
-                            l2.lock().unwrap().got.push(text.into_owned());
+                            l.got.push(text.into_owned());
                         }
+                        l.listening.push((k + 1, sim_now()));
                     }
                 }));
             }
@@ -309,7 +314,9 @@ pub fn run(seed: u64) -> Result<String, String> {
 
     // fetch_after_delay: the first collect after each notice comes 3 to
     // 60 seconds after it (give or take the network), unless it's a new
-    // day's look (a watch just ended).
+    // day's look (a watch just ended). A notice that came while the
+    // watcher was collecting is read when it's listening again: timed
+    // from then.
     let fetch_max = mailbox::FETCH_DELAY + Duration::from_secs(3);
     let mut timed = 0;
     for (c, q) in &watches {
@@ -330,7 +337,16 @@ pub fn run(seed: u64) -> Result<String, String> {
             if rollover {
                 continue;
             }
-            let wait = t - m.at;
+            // Listening again since: the end of the last collect before
+            // this trigger, if the notice came during it.
+            let heard = l
+                .listening
+                .iter()
+                .filter(|(k, at)| k == q && *at >= m.at && *at <= t)
+                .map(|&(_, at)| at)
+                .min()
+                .unwrap_or(m.at);
+            let wait = t - heard;
             timed += 1;
             if wait < Duration::from_millis(2500) || wait > fetch_max {
                 return Err(format!(

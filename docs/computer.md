@@ -115,7 +115,10 @@ has read untrusted content it asks each time too.
 For runs you set up to go unattended, `[computer] real_desktop =
 "allow"` skips the question, and `"never"` refuses your desktop
 altogether (whatever `--computer` says). A project's `.cloak/code.toml`
-can't set either: `[computer]` is yours only.
+can't set either: `[computer]` is yours only. In an unattended run
+(`--unattended`, where nothing asks) your own desktop is refused unless
+`real_desktop = "allow"` says otherwise; with it, the questions about
+typing after untrusted content are answered yes like every other.
 
 ## How models use it
 

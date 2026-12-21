@@ -54,4 +54,5 @@ pub mod styles;
 pub mod subagent;
 pub mod tools;
 pub mod ui;
+pub mod unattended;
 pub mod worktree;
