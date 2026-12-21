@@ -505,6 +505,43 @@ pub async fn react(core: Shared<'_>, conv: String, id: String, emoji: String) ->
     }
 }
 
+/// Deletes messages from your history; with `everyone`, your own ones from
+/// the others' too (they're told to: see [`cloak_send::unsend`]).
+#[tauri::command]
+pub async fn delete_messages(
+    core: Shared<'_>,
+    conv: String,
+    ids: Vec<String>,
+    everyone: bool,
+) -> Res<()> {
+    let mine: Vec<String> = core
+        .messages(&conv)
+        .into_iter()
+        .filter(|m| m.mine && m.kind != "system" && ids.contains(&m.id))
+        .map(|m| m.id)
+        .collect();
+    // Told first: if that fails, nothing is gone yet and it can be tried
+    // again.
+    if everyone && !mine.is_empty() && !conv.starts_with("x:") {
+        let target = to(&core, &conv)?;
+        let link = core.link().await?;
+        for chunk in mine.chunks(cloak_send::unsend::MAX) {
+            let note = cloak_send::unsend::Unsend::new(chunk)?;
+            match &target {
+                To::Contact(c) => {
+                    mailbox::leave(&link, &core.me(), c, Content::Unsend(&note), &mut |_, _| {})
+                        .await?
+                }
+                To::Group(g) => {
+                    group::post(&link, &core.dir, g, What::Delete, "", &note.to_bytes()).await?
+                }
+            }
+        }
+    }
+    core.unsend(&conv, &ids, crate::core::By::You, "");
+    Ok(())
+}
+
 /// Sets how long a conversation's messages last (0: for good), here and
 /// on the other side, and says so in it.
 #[tauri::command]
@@ -825,6 +862,7 @@ fn what_name(w: &What) -> &'static str {
         What::Reaction => "reaction",
         What::Timer => "timer",
         What::Rotate => "rotate",
+        What::Delete => "delete",
     }
 }
 

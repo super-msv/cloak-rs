@@ -43,6 +43,7 @@ kill-switch` prints them too.
 |---|---|
 | [code.md](code.md) | `cloak code`, the coding agent: providers, permissions, secrets, placeholders, the sandbox, devices, the presented identity, sessions and crash recovery, background agents, MCP, hooks, plugins, headless and ACP |
 | [agents.md](agents.md) | `cloak mcp` and `cloak agent`: the MCP server, profiles, the audit log, taint, credentials agents never see, memory |
+| [computer.md](computer.md) | Computer use: a sandboxed desktop the model sees and drives, the browser-only one, your own screen when you allow it, the live view |
 | [agent-tools.md](agent-tools.md#for-agent-hosts-and-mcp-servers) | Fetch and search as tools in your own agent host |
 
 ## Protect the whole machine
@@ -84,6 +85,7 @@ API documentation for the Rust crates is on docs.rs:
 | [cloak-web](https://docs.rs/cloak-web/latest/cloak_web/) | Private web fetch and search, cleaned for language models, with tools for agent hosts |
 | [cloak-agents](https://docs.rs/cloak-agents/latest/cloak_agents/) | Agent tools, an egress policy, an encrypted audit log, a credential broker, memory and an MCP server |
 | [cloak-code](https://docs.rs/cloak-code/latest/cloak_code/) | The `cloak code` coding agent, and the parts it's built from |
+| [cloak-computer](https://docs.rs/cloak-computer/latest/cloak_computer/) | Computer use: one action vocabulary, scaling for models, a virtual display, X11 and Wayland screens, the live view |
 | [cloak-policy](https://docs.rs/cloak-policy/latest/cloak_policy/) | Connection rules and DNS blocklists: which connections go where |
 | [cloak-netstack](https://docs.rs/cloak-netstack/latest/cloak_netstack/) | A userspace TCP/IP stack on a TUN device that hands each connection to a handler |
 | [cloak-tunnel](https://docs.rs/cloak-tunnel/latest/cloak_tunnel/) | `cloak run`, `socks` and `connect`: any program through the VPN, a SOCKS5 proxy, an SSH ProxyCommand |

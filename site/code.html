@@ -67,7 +67,7 @@
 </section>
 
 <nav class="toc" aria-label="On this page"><div class="wrap"><b>On this page</b>
-  <a href="#start">Start</a><a href="#models">Models</a><a href="#route">Where traffic goes</a><a href="#privacy">What the model gets</a><a href="#sandbox">The sandbox</a><a href="#permissions">Permissions</a><a href="#secrets">Secrets</a><a href="#work">Working with it</a><a href="#limits">Limits</a>
+  <a href="#start">Start</a><a href="#models">Models</a><a href="#route">Where traffic goes</a><a href="#privacy">What the model gets</a><a href="#sandbox">The sandbox</a><a href="#permissions">Permissions</a><a href="#secrets">Secrets</a><a href="#work">Working with it</a><a href="#computer">Computer use</a><a href="#limits">Limits</a>
 </div></nav>
 
 <section class="band" id="start">
@@ -216,7 +216,30 @@
   </div>
 </section>
 
-<section class="band" id="limits">
+<section class="band" id="computer">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">Computer use</span>
+      <h2 data-decode>A screen to drive, <em>a desktop of its own.</em></h2>
+      <p class="lede">Any model can look at a screen and work its mouse and keyboard. By default that screen is a sandboxed virtual desktop with its own browser, its traffic through cloak. Your own screen only when you say so, each session.</p>
+    </div>
+<pre class="snippet panel"><span class="p">$</span> cloak code --computer               <span class="c"># a virtual desktop of its own (Linux, with Xvfb)</span>
+<span class="p">$</span> cloak code --computer browser       <span class="c"># the private headless browser only</span>
+<span class="p">$</span> cloak code --computer desktop       <span class="c"># your own screen: asks first</span>
+
+<span class="c"># in a session</span>
+/computer pause                         <span class="c"># hold the model; resume, stop, off</span></pre>
+    <div class="bento">
+      <div class="panel c3"><span class="tag">--computer</span><h3>Sandboxed by default</h3><p>Xvfb with its own cookie, a browser on it, its apps in the full sandbox: none of your files, no window system but their own display, and their connections only through a proxy that follows your egress rules over the VPN or Tor.</p></div>
+      <div class="panel c3"><span class="tag">--computer desktop</span><h3>Your screen, if you say so</h3><p>X11, or Wayland: GNOME and KDE through the desktop portal, Hyprland, Sway and the like directly. It asks the first time each session and says it plainly: every screenshot goes to the model's provider. <code>real_desktop = "allow"</code> for unattended runs, <code>"never"</code> to refuse it.</p></div>
+      <div class="panel c2"><span class="tag">any provider</span><h3>One set of actions</h3><p>Anthropic's own computer tool, OpenAI's computer-use model through the Responses API, and a <code>computer</code> function for every other model.</p></div>
+      <div class="panel c2"><span class="tag">untrusted</span><h3>The screen is data</h3><p>What it shows taints the session, so risky actions ask; text typed into the sandbox goes through the exfiltration guard.</p></div>
+      <div class="panel c2"><span class="tag">desktop app</span><h3>Watch and take over</h3><p>See the screen live, pause the model, and drive it yourself with your own clicks and keys.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="limits">
   <div class="wrap doc">
     <div class="head">
       <span class="kicker">Limits</span>
@@ -228,6 +251,7 @@
         <li><strong>A cloud provider sees your prompts and your account.</strong> cloak hides your address, not who you are to them.</li>
         <li><strong>Outside the full Linux sandbox</strong> (macOS, the restricted Linux sandbox, Windows) commands see the machine's own host name and hardware.</li>
         <li>Without overlay mode, a command's changes to large or binary files may not be fully restorable by <code>/rewind</code>.</li>
+        <li><strong>Computer use</strong>: the sandboxed desktop is Linux only (elsewhere, <code>--computer browser</code>), and your own desktop isn't there on macOS and Windows yet. A cloud model's provider sees every screenshot.</li>
         <li>Files git hooks run from the work tree (pre-commit's local hooks, <code>lefthook.yml</code>) aren't protected: review changes to them before you commit.</li>
       </ul>
       <p>Everything, setting by setting: <a href="https://github.com/super-msv/cloak-rs/blob/main/docs/code.md">code.md</a>.</p>
@@ -235,7 +259,7 @@
   </div>
 </section>
 
-<section class="band band-raise">
+<section class="band">
   <div class="wrap pager">
     <a href="agents.html"><small>Back</small><b>Agent tools</b></a>
     <a class="next" href="system-vpn.html"><small>Next</small><b>The system VPN</b></a>

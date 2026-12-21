@@ -13,6 +13,7 @@ mod code_budget;
 mod code_cli;
 #[cfg(unix)] // runs sh and Unix commands, and checks Unix shells' environment
 mod code_cli_identity;
+mod code_computer;
 mod code_crash;
 #[cfg(unix)] // runs sh and Unix commands, and checks Unix shells' environment
 mod code_ephemeral;
@@ -51,6 +52,7 @@ mod leaks;
 mod mailboxes;
 mod rotation;
 mod share_target;
+mod speed;
 mod stripping;
 mod tor;
 mod traffic;
@@ -113,6 +115,11 @@ fn code_ephemeral() {
 #[cfg(unix)]
 fn code_hooks() {
     harness::seeds("code_hooks", seeds(200, 50), code_hooks::run);
+}
+
+#[test]
+fn code_computer() {
+    harness::seeds("code_computer", seeds(150, 25), code_computer::run);
 }
 
 #[test]
@@ -299,6 +306,11 @@ fn rotation() {
 #[test]
 fn traffic() {
     harness::seeds("traffic", seeds(40, 8), traffic::run);
+}
+
+#[test]
+fn speed() {
+    harness::seeds("speed", seeds(4, 2), speed::run);
 }
 
 #[test]

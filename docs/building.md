@@ -91,6 +91,8 @@ libclang-dev`.
 | | `tor` | off | The relay and the web tools over Tor when no VPN is set up |
 | `cloak-code` | `tor` | on | Cloud models and commands' traffic over Tor when no VPN is set up |
 | | `tor-pt` | off | `--tor-transport` (on in release builds) |
+| `cloak-computer` | `x11` | on | Screens and input on X11 (pure Rust; Xvfb is found at run time) |
+| | `portal` | on | Your own Wayland desktop through the desktop portal |
 | `cloak-reqwest` | `cli`, `keychain`, `tor`, `impersonate` | off | See [library.md](library.md#feature-flags) |
 | `cloak-policy` | `cli` | off | clap options for blocking |
 | `cloak-py` | `tor` | on | Messaging, `cloak.fetch` and `cloak.search` over Tor when no VPN is set up |

@@ -25,6 +25,7 @@ cloak mcp --agent coder                     # the profile, memory and log of `co
 cloak mcp --tools web,memory,seal,send      # add sending (off by default)
 cloak mcp --tools all
 cloak mcp --http 8765                       # streamable HTTP on 127.0.0.1
+cloak mcp --computer                        # add the computer tool (a sandboxed desktop)
 ```
 
 In an MCP client's settings:
@@ -44,6 +45,7 @@ Tool groups for `--tools`:
 | `open`    | `open_sealed` (asks you every time)                                   | off     |
 | `secrets` | `secrets_list` (names and hosts only, never values)                   | off     |
 | (always)  | `egress_status`, `egress_check`, `audit_log`, `exfil_check`           | on      |
+| `--computer` | `computer`: a sandboxed desktop ([below](#computer-use))           | off     |
 
 Every tool has input and output schemas and annotations (read-only,
 destructive, open-world). Results come as `structuredContent` and as text.
@@ -53,6 +55,26 @@ the client (elicitation) when the client supports it. A client without
 elicitation gets "no" to every question.
 
 Each connection is a session of its own: its own budgets and its own taint.
+
+### Computer use
+
+`cloak mcp --computer` adds a `computer` tool: the client's model sees a
+screen and drives its mouse and keyboard (screenshot, clicks, typing,
+keys, scrolling, zoom: [computer.md](computer.md#how-models-use-it) lists
+the actions). It's always a **sandboxed virtual desktop** of its own,
+never your screen, since nobody is there to be asked first:
+
+- Linux only for now, with Xvfb (or Xephyr) and Chrome or Chromium
+  installed, and the full sandbox (user namespaces). Without them, the
+  tool's first call says what's missing.
+- Its apps run in cloak code's sandbox, with no files of yours and no
+  window system but their own display.
+- Their connections go through a proxy of the desktop's own, decided by
+  the agent's profile (`--agent`), over your VPN or Tor. Text the model
+  types is checked by the exfiltration guard first, like anything sent.
+- Each result is text and the screenshot, as MCP image content.
+- Its screen shows in the [desktop app](desktop.md#an-agents-computer-live):
+  watch it, pause the model, take over.
 
 Over HTTP, send `Authorization: Bearer TOKEN` to `http://127.0.0.1:PORT/mcp`.
 The token is printed when the server starts, or set your own (16 characters

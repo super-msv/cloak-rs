@@ -34,13 +34,13 @@ clap = { version = "4", features = ["derive", "env"] }
 cloak-reqwest = { workspace = true, features = ["cli"] }
 serde_json = "1"
 tokio = { workspace = true, features = ["rt-multi-thread"] }
-cloak-agents = { path = "../cloak-agents", version = "0.8.2", features = ["cli", "web"] }
-cloak-code = { path = "../cloak-code", version = "0.8.2", default-features = false }
-cloak-curl = { path = "../cloak-curl", version = "0.8.2", default-features = false }
-cloak-send = { path = "../cloak-send", version = "0.8.2" }
-cloak-tunnel = { path = "../cloak-tunnel", version = "0.8.2" }
-cloak-vpn = { path = "../cloak-vpn", version = "0.8.2" }
-cloak-web = { path = "../cloak-web", version = "0.8.2" }
+cloak-agents = { path = "../cloak-agents", version = "0.8.3", features = ["cli", "web"] }
+cloak-code = { path = "../cloak-code", version = "0.8.3", default-features = false }
+cloak-curl = { path = "../cloak-curl", version = "0.8.3", default-features = false }
+cloak-send = { path = "../cloak-send", version = "0.8.3" }
+cloak-tunnel = { path = "../cloak-tunnel", version = "0.8.3" }
+cloak-vpn = { path = "../cloak-vpn", version = "0.8.3" }
+cloak-web = { path = "../cloak-web", version = "0.8.3" }
 
 [dev-dependencies]
 boringtun.workspace = true

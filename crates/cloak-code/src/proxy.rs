@@ -351,7 +351,30 @@ pub async fn start(
     egress: Arc<dyn Egress>,
     dir: &Path,
 ) -> std::io::Result<Proxy> {
+    start_with(network, egress, dir, false).await
+}
+
+/// [`start`], where connections through the socket need no credential
+/// (they go by `egress`): for programs that can't give one (a browser
+/// with a window would ask for it), in the full Linux sandbox, whose
+/// network reaches only this socket. The port on 127.0.0.1, which any
+/// program here could reach, still wants the credential.
+pub async fn start_open(
+    network: Arc<Network>,
+    egress: Arc<dyn Egress>,
+    dir: &Path,
+) -> std::io::Result<Proxy> {
+    start_with(network, egress, dir, true).await
+}
+
+async fn start_with(
+    network: Arc<Network>,
+    egress: Arc<dyn Egress>,
+    dir: &Path,
+    open: bool,
+) -> std::io::Result<Proxy> {
     let auth = new_auth();
+    let open_egress = open.then(|| egress.clone());
     let creds: Creds = Arc::default();
     creds
         .lock()
@@ -364,6 +387,7 @@ pub async fn start(
         network,
         creds: creds.clone(),
         local: local.clone(),
+        open: None,
     });
     let s = shared.clone();
     tokio::spawn(async move {
@@ -372,13 +396,20 @@ pub async fn start(
             tokio::spawn(async move { s.handle(conn).await });
         }
     });
+    #[cfg(not(unix))]
+    let _ = open_egress;
     #[cfg(unix)]
     let socket = {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("proxy.sock");
         let _ = std::fs::remove_file(&path);
         let ul = tokio::net::UnixListener::bind(&path)?;
-        let s = shared.clone();
+        let s = Arc::new(Shared {
+            network: shared.network.clone(),
+            creds: shared.creds.clone(),
+            local: shared.local.clone(),
+            open: open_egress,
+        });
         tokio::spawn(async move {
             while let Ok((conn, _)) = ul.accept().await {
                 let s = s.clone();
@@ -407,6 +438,9 @@ struct Shared {
     creds: Creds,
     /// Ports on this machine you allowed.
     local: Arc<Mutex<BTreeSet<u16>>>,
+    /// The policy of connections without a credential (only on the
+    /// socket of a proxy from [`start_open`]).
+    open: Option<Arc<dyn Egress>>,
 }
 
 /// A parsed request head.
@@ -550,7 +584,8 @@ impl Shared {
         let egress = head
             .auth
             .as_deref()
-            .and_then(|a| self.creds.lock().unwrap().get(a).cloned());
+            .and_then(|a| self.creds.lock().unwrap().get(a).cloned())
+            .or_else(|| self.open.clone());
         let Some(egress) = egress else {
             let _ = conn
                 .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"cloak\"\r\nContent-Length: 0\r\n\r\n")

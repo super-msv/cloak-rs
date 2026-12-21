@@ -375,6 +375,7 @@ mod tests {
             messages: &msgs,
             max_tokens: 100,
             effort: None,
+            computer: None,
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let r = b.send(&req, &tx, &CancellationToken::new()).await.unwrap();
@@ -423,6 +424,7 @@ mod tests {
             messages: &msgs,
             max_tokens: 1,
             effort: None,
+            computer: None,
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let e = b
@@ -439,6 +441,7 @@ mod tests {
             media_type: "image/jpeg".into(),
             data: "QUJD".into(),
             name: "a.jpg".into(),
+            tool: None,
         });
         let v = convert(&m).unwrap();
         assert_eq!(v["content"][1]["image"]["format"], "jpeg");

@@ -321,19 +321,33 @@ impl Server {
     }
 }
 
-/// A tool's outcome as `tools/call` answers it.
+/// A tool's outcome as `tools/call` answers it. Images a tool returns
+/// (under [`IMAGES`]) become image content after the text.
 fn tool_result(r: Result<(Value, Option<String>), Error>) -> Value {
     match r {
         Ok((v, text)) => {
-            let structured = if v.is_object() {
+            let mut structured = if v.is_object() {
                 v
             } else {
                 json!({"result": v})
             };
+            let images = structured
+                .as_object_mut()
+                .and_then(|o| o.remove(IMAGES))
+                .and_then(|i| i.as_array().cloned())
+                .unwrap_or_default();
             let text = text
                 .unwrap_or_else(|| serde_json::to_string_pretty(&structured).unwrap_or_default());
+            let mut content = vec![json!({"type": "text", "text": text})];
+            for i in images {
+                content.push(json!({
+                    "type": "image",
+                    "data": i["data"],
+                    "mimeType": i["mimeType"],
+                }));
+            }
             json!({
-                "content": [{"type": "text", "text": text}],
+                "content": content,
                 "structuredContent": structured,
                 "isError": false,
             })
@@ -344,6 +358,11 @@ fn tool_result(r: Result<(Value, Option<String>), Error>) -> Value {
         }),
     }
 }
+
+/// Where a tool's result carries images for MCP: a list of `{"data":
+/// BASE64, "mimeType": "image/png"}`, taken out of the structured result
+/// and sent as image content.
+pub const IMAGES: &str = "_images";
 
 fn error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
@@ -407,5 +426,25 @@ impl Confirm for Peer {
                 Err(_) => false,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn images_become_image_content() {
+        let v =
+            json!({"action": "screenshot", IMAGES: [{"data": "UE5H", "mimeType": "image/png"}]});
+        let r = tool_result(Ok((v, Some("1280x800".into()))));
+        assert_eq!(r["content"][0]["text"], "1280x800");
+        assert_eq!(r["content"][1]["type"], "image");
+        assert_eq!(r["content"][1]["data"], "UE5H");
+        assert_eq!(r["content"][1]["mimeType"], "image/png");
+        assert!(r["structuredContent"].get(IMAGES).is_none());
+        assert_eq!(r["structuredContent"]["action"], "screenshot");
+        let plain = tool_result(Ok((json!({"a": 1}), None)));
+        assert_eq!(plain["content"].as_array().unwrap().len(), 1);
     }
 }

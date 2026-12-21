@@ -519,12 +519,40 @@ mod contacts {
         assert!(err.contains("couldn't verify"), "{err}");
         assert!(impostor.await.unwrap().is_err());
     }
+
+    /// A side that waited, then vanished without the relay knowing (its
+    /// tunnel ended with its process), doesn't keep two contacts apart:
+    /// whoever pairs with it gives up on it, and they meet.
+    #[tokio::test]
+    async fn a_side_that_vanished_doesnt_keep_them_apart() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, sam, alex_contact) = paired(&link).await;
+        let channel = cloak_send::contacts::channel(&alex, sam.public());
+        // Never read from or closed while they meet.
+        let ghost = cloak_send::net::connect_named(
+            &link.relay,
+            &link.route,
+            &channel,
+            cloak_send::relay::Role::Send,
+        )
+        .await
+        .unwrap();
+        let l = link.clone();
+        let other = tokio::spawn(async move { l.meet(&sam, &alex_contact).await });
+        let mine = tokio::time::timeout(Duration::from_secs(90), link.meet(&alex, &sam_contact))
+            .await
+            .expect("they never met");
+        mine.unwrap();
+        other.await.unwrap().unwrap();
+        drop(ghost);
+    }
 }
 
 mod mailbox {
     use super::*;
     use cloak_send::contacts::{Contact, Identity};
     use cloak_send::mailbox::{self, Choice, Content};
+    use std::time::Duration;
 
     fn two() -> (Identity, Contact, Identity, Contact) {
         let (alex, sam) = (Identity::generate(), Identity::generate());
@@ -919,6 +947,133 @@ mod mailbox {
         assert!(!tap.lock().unwrap().windows(6).any(|w| w == b"SECRET"));
     }
 
+    /// `cloak receive --from`, as the library does it: what came, and
+    /// how long it took.
+    async fn wait_for(
+        link: &Link,
+        me: &Identity,
+        from: &Contact,
+        d: &Path,
+    ) -> (cloak_send::Incoming, Duration, bool) {
+        let started = std::time::Instant::now();
+        let mut waited = false;
+        let got = link
+            .wait_for(
+                me,
+                from,
+                d,
+                &mut |_| Ok(Choice::Memory(1 << 20)),
+                &mut |_, _| {},
+                &mut || waited = true,
+            )
+            .await
+            .unwrap();
+        (got, started.elapsed(), waited)
+    }
+
+    fn texts(items: &[mailbox::Collected]) -> Vec<String> {
+        items
+            .iter()
+            .map(|c| String::from_utf8_lossy(c.data.as_deref().unwrap_or_default()).into_owned())
+            .collect()
+    }
+
+    /// A sender waiting with `send --wait` is met even with something old
+    /// in the mailbox (it used to send the receiver away, leaving the
+    /// sender waiting), and first: the mailbox after the transfer.
+    #[tokio::test]
+    async fn a_waiting_sender_goes_first_even_with_an_old_item() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, _, sam, alex_contact, ds) = two_in("wait-for-old");
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("old news"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        let l = link.clone();
+        let sender = tokio::spawn(async move {
+            let (mut session, _) = l.meet(&alex, &sam_contact).await.unwrap();
+            let source = Source::Bytes {
+                name: "big.bin".into(),
+                data: vec![1u8; 100_000].into(),
+            };
+            transfer::send(&mut session, &source, &mut |_, _| {}).await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (got, _, waited) = wait_for(&link, &sam, &alex_contact, &ds).await;
+        assert!(!waited);
+        let (mut session, offer) = got.live.expect("the waiting sender");
+        assert_eq!(offer.name, "big.bin");
+        let out = dir("wait-for-old-out").join("big.bin");
+        let target = Target::for_offer(&offer, Some(&out)).unwrap();
+        transfer::receive(&mut session, &offer, &target, &mut |_, _| {})
+            .await
+            .unwrap();
+        sender.await.unwrap().unwrap();
+        assert_eq!(std::fs::read(out).unwrap().len(), 100_000);
+        // Then the rest of the mailbox: nothing lost.
+        assert!(got.more);
+        let mut all = texts(&got.left);
+        all.extend(texts(&collect_all(&link, &sam, &alex_contact, &ds).await));
+        assert_eq!(all, ["old news"]);
+    }
+
+    /// With something in the mailbox and nobody sending, it returns what
+    /// was there, without waiting for them.
+    #[tokio::test]
+    async fn something_left_and_nobody_sending_returns_it() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, _, sam, alex_contact, ds) = two_in("wait-for-left");
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Message("left"),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        let (got, took, waited) = wait_for(&link, &sam, &alex_contact, &ds).await;
+        assert!(!waited && got.live.is_none() && !got.more);
+        assert_eq!(texts(&got.left), ["left"]);
+        // Its mailboxes and pauses, not the sender grace (30 s).
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
+
+    /// With nothing, it waits (saying so) for whichever comes: here, a
+    /// sender who comes later.
+    #[tokio::test]
+    async fn with_nothing_it_waits_for_them() {
+        let (link, _) = relay().await;
+        let (alex, sam_contact, _, sam, alex_contact, ds) = two_in("wait-for-later");
+        let l = link.clone();
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (mut session, _) = l.meet(&alex, &sam_contact).await.unwrap();
+            let source = Source::Bytes {
+                name: "later.txt".into(),
+                data: b"later".to_vec().into(),
+            };
+            transfer::send(&mut session, &source, &mut |_, _| {}).await
+        });
+        let (got, _, waited) = wait_for(&link, &sam, &alex_contact, &ds).await;
+        let (mut session, offer) = got.live.expect("the sender");
+        assert!(got.left.is_empty());
+        let out = dir("wait-for-later-out").join("later.txt");
+        let target = Target::for_offer(&offer, Some(&out)).unwrap();
+        transfer::receive(&mut session, &offer, &target, &mut |_, _| {})
+            .await
+            .unwrap();
+        sender.await.unwrap().unwrap();
+        // Either the collect was done and it said it waits, or the sender
+        // came while it collected (and the rest is for later).
+        assert!(waited || got.more);
+    }
+
     /// Two people with folders, each the other's contact.
     fn two_in(name: &str) -> (Identity, Contact, PathBuf, Identity, Contact, PathBuf) {
         let (da, ds) = (dir(&format!("{name}-alex")), dir(&format!("{name}-sam")));
@@ -951,6 +1106,32 @@ mod mailbox {
         )
         .await
         .unwrap()
+    }
+
+    /// Deleting for everyone: the note arrives, saying which messages,
+    /// from whom.
+    #[tokio::test]
+    async fn deleting_for_everyone_says_which() {
+        use cloak_send::unsend::Unsend;
+        let (link, _) = relay().await;
+        let (alex, sam_contact, sam, alex_contact) = two();
+        let d = dir("unsend");
+        let id = "a1b2c3d4".to_string();
+        let note = Unsend::new(std::slice::from_ref(&id)).unwrap();
+        mailbox::leave(
+            &link,
+            &alex,
+            &sam_contact,
+            Content::Unsend(&note),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        let got = collect_all(&link, &sam, &alex_contact, &d).await;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].header.offer.what, cloak_send::What::Delete);
+        let read = Unsend::parse(got[0].data.as_deref().unwrap()).unwrap();
+        assert_eq!(read.ids, vec![id]);
     }
 
     #[tokio::test]

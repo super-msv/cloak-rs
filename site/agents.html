@@ -103,6 +103,7 @@
 <pre class="snippet panel"><span class="p">$</span> cloak mcp --agent coder                    <span class="c"># web, seal, memory</span>
 <span class="p">$</span> cloak mcp --tools web,memory,seal,send     <span class="c"># sending is off by default</span>
 <span class="p">$</span> cloak mcp --http 8765                      <span class="c"># 127.0.0.1 only, with a token</span>
+<span class="p">$</span> cloak mcp --computer                       <span class="c"># a sandboxed desktop the model drives</span>
 
 <span class="c"># in an MCP client's settings</span>
 {"mcpServers": {"cloak": {"command": "cloak", "args": ["mcp", "--agent", "coder"]}}}</pre>
@@ -116,8 +117,13 @@
         <tr><td><code>open</code></td><td><code>open_sealed</code>, asking you every time</td><td>off</td></tr>
         <tr><td><code>secrets</code></td><td><code>secrets_list</code>: names and hosts, never values</td><td>off</td></tr>
         <tr><td>always</td><td><code>egress_status</code>, <code>egress_check</code>, <code>audit_log</code>, <code>exfil_check</code></td><td>on</td></tr>
+        <tr><td><code>--computer</code></td><td><code>computer</code>: screenshots, clicks, typing and keys on a sandboxed virtual desktop (Linux), never your own screen</td><td>off</td></tr>
       </tbody>
     </table></div>
+    <div class="bento">
+      <div class="panel c3"><span class="tag">cloak mcp --computer</span><h3>A desktop for any agent</h3><p>A virtual display of its own with a browser, its apps in cloak's sandbox with none of your files. Screenshots come back as MCP image content, scaled to 1280×800, and clicks are scaled back.</p></div>
+      <div class="panel c3"><span class="tag">its connections</span><h3>The agent's rules hold</h3><p>Everything its apps open goes through a proxy decided by the agent's profile, over your VPN or Tor, and what the model types is checked by the exfiltration guard first. The desktop app shows its screen live.</p></div>
+    </div>
   </div>
 </section>
 

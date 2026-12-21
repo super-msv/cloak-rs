@@ -37,6 +37,7 @@ pub mod audit;
 pub mod bg;
 mod branch;
 mod compact;
+pub mod computer;
 pub(crate) mod context;
 mod copy;
 pub mod cost;
@@ -127,6 +128,7 @@ pub const ALL: &[Command] = &[
     model::MODEL,
     mode::MODE,
     offline::OFFLINE,
+    computer::COMPUTER,
     route::ROUTE,
     privacy::PRIVACY,
     plan::PLAN,

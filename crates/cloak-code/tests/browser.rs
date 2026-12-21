@@ -160,6 +160,7 @@ async fn a_real_browser_on_a_page_here() {
             path: Some(program),
             local_ports: vec![port],
             timeout: Duration::from_secs(30),
+            viewport: None,
         },
         net,
         log.clone(),

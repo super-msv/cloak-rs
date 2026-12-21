@@ -594,6 +594,7 @@ async fn session(seed: u64, d: &Path) -> Result<String, String> {
             messages: &messages,
             max_tokens: agent.max_tokens,
             effort: agent.effort,
+            computer: None,
         });
         let sent: Value = serde_json::from_slice(body).unwrap_or_default();
         if rebuilt != sent {

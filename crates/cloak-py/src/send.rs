@@ -335,6 +335,7 @@ fn what_name(w: &What) -> &'static str {
         What::Reaction => "reaction",
         What::Timer => "timer",
         What::Rotate => "rotate",
+        What::Delete => "delete",
     }
 }
 
@@ -458,7 +459,8 @@ pub fn e2e_receive(
     let received = wait(py, async move {
         let (mut session, offer) = match (me, them, code) {
             (Some(me), Some(them), _) => {
-                // The oldest file they left in your mailbox, if any (the rest,
+                // What they're sending, if they're waiting to; else the
+                // oldest file they left in your mailbox, if any (the rest,
                 // and messages, stay for inbox()); otherwise wait for them.
                 let mut taken = false;
                 let mut choose = |h: &mailbox::Header| -> Result<Choice, String> {
@@ -478,12 +480,18 @@ pub fn e2e_receive(
                     })
                 };
                 let dir = store()?;
-                match link
-                    .wait_for(&me, &them, &dir, &mut choose, &mut |_, _| {})
-                    .await?
-                {
-                    Incoming::Left(got) => {
-                        let c = got.into_iter().next().ok_or("nothing received")?;
+                let Incoming { left, live, .. } = link
+                    .wait_for(&me, &them, &dir, &mut choose, &mut |_, _| {}, &mut || {})
+                    .await?;
+                match (left.into_iter().next(), live) {
+                    // One thing: a file taken from the mailbox goes first
+                    // (it's taken already); a sender who came meanwhile is
+                    // turned down, and can send it again.
+                    (Some(c), live) => {
+                        if let Some((mut session, _)) = live {
+                            let _ = cloak_send::decline(&mut session).await;
+                            session.close().await;
+                        }
                         return Ok(match (c.data, c.saved) {
                             (Some(data), _) => Got::Bytes(data),
                             (_, Some(Target::File(p) | Target::Folder(p))) => {
@@ -492,7 +500,8 @@ pub fn e2e_receive(
                             _ => Got::Path("-".into()),
                         });
                     }
-                    Incoming::Live(session, offer) => (*session, offer),
+                    (None, Some((session, offer))) => (*session, offer),
+                    (None, None) => return Err("nothing received".into()),
                 }
             }
             (_, _, Some(code)) => link.join(&code).await?,

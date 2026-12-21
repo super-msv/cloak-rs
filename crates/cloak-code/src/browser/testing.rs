@@ -444,6 +444,7 @@ impl Inner {
                 }
                 Ok(json!({}))
             }
+            "Emulation.setDeviceMetricsOverride" => Ok(json!({})),
             "Page.captureScreenshot" => {
                 let png = crate::images::testing::with_metadata(
                     crate::images::ImageFormat::Png,

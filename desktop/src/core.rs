@@ -152,6 +152,10 @@ pub struct Msg {
     /// seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    /// In a group: the sender's key (hex), so only they can delete it for
+    /// everyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// Someone's reaction to a message.
@@ -180,6 +184,7 @@ impl Msg {
             forward_secret: None,
             sender_verified: None,
             expires_at: None,
+            key: None,
         }
     }
 
@@ -214,7 +219,7 @@ pub enum Queued {
     Conv { id: String, conv: Conv },
     Post {
         conv: String,
-        msg: Msg,
+        msg: Box<Msg>,
         unread: bool,
     },
     React {
@@ -224,6 +229,25 @@ pub enum Queued {
         name: String,
         emoji: String,
     },
+    /// Messages deleted (see [`Core::unsend`]).
+    Unsend {
+        conv: String,
+        ids: Vec<String>,
+        by: By,
+        key: String,
+    },
+}
+
+/// Whose messages a deletion may take.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum By {
+    /// Yours, and theirs: you deleting from your own history.
+    You,
+    /// Only the sender's own: a contact deleting theirs for everyone.
+    Them,
+    /// Only those from a group member with this key (hex): one deleting
+    /// theirs for everyone.
+    Member,
 }
 
 /// Overwrites what a message says (best effort: copies made before, by
@@ -266,6 +290,36 @@ impl History {
                 c.msgs.drain(..extra);
             }
         }
+    }
+
+    /// Deletes messages: those of `ids` that `by` may (see [`By`]; a
+    /// member's are told by `key`). Returns the IDs deleted.
+    fn unsend(&mut self, conv: &str, ids: &[String], by: By, key: &str) -> Vec<String> {
+        let Some(c) = self.convs.get_mut(conv) else {
+            return Vec::new();
+        };
+        let may = |m: &Msg| {
+            ids.contains(&m.id)
+                && m.kind != "system"
+                && match by {
+                    By::You => true,
+                    By::Them => !m.mine,
+                    By::Member => !m.mine && m.key.as_deref() == Some(key),
+                }
+        };
+        let mut gone = Vec::new();
+        for m in c.msgs.iter_mut().filter(|m| may(m)) {
+            gone.push(m.id.clone());
+            wipe(m);
+        }
+        c.msgs.retain(|m| !gone.contains(&m.id));
+        let theirs = c
+            .msgs
+            .iter()
+            .filter(|m| !m.mine && m.kind != "system")
+            .count();
+        c.unread = c.unread.min(theirs as u32);
+        gone
     }
 
     /// Sets (or with an empty emoji, takes back) someone's reaction.
@@ -320,7 +374,7 @@ impl History {
             }
             Queued::Post { conv, msg, unread } => {
                 if !timer::expired(msg.expires_at, now()) {
-                    self.put(&conv, msg, unread);
+                    self.put(&conv, *msg, unread);
                 }
             }
             Queued::React {
@@ -331,6 +385,9 @@ impl History {
                 emoji,
             } => {
                 self.react(&conv, &id, &key, &name, &emoji);
+            }
+            Queued::Unsend { conv, ids, by, key } => {
+                self.unsend(&conv, &ids, by, &key);
             }
         }
     }
@@ -764,6 +821,31 @@ impl Core {
         Some(msg)
     }
 
+    /// Deletes messages from a conversation's history (see [`By`]), and
+    /// tells the UI. Returns the IDs deleted (none while locked: queued).
+    pub fn unsend(&self, conv: &str, ids: &[String], by: By, key: &str) -> Vec<String> {
+        if let Some(l) = self.locked.lock().unwrap().as_mut() {
+            let q = Queued::Unsend {
+                conv: conv.into(),
+                ids: ids.to_vec(),
+                by,
+                key: key.into(),
+            };
+            push(&mut l.queue, &q);
+            return Vec::new();
+        }
+        let gone = self.history.lock().unwrap().unsend(conv, ids, by, key);
+        if !gone.is_empty() && !conv.starts_with("x:") {
+            self.save_history();
+        }
+        if !gone.is_empty() {
+            let _ = self
+                .app
+                .emit("gone", serde_json::json!({ "conv": conv, "ids": gone }));
+        }
+        gone
+    }
+
     // ------------------------------------------------------- idle lock
 
     /// Whether the app is locked after idling.
@@ -794,7 +876,7 @@ impl Core {
             }
             let q = Queued::Post {
                 conv: conv.into(),
-                msg: msg.clone(),
+                msg: Box::new(msg.clone()),
                 unread,
             };
             push(&mut l.queue, &q);
@@ -1181,6 +1263,42 @@ pub fn conv_of(key: &PublicKey) -> String {
 mod tests {
     use super::*;
 
+    /// You delete anything from your own history; a contact, only their
+    /// messages; a group member, only theirs (told by key).
+    #[test]
+    fn deletions_take_only_what_the_sender_may() {
+        let mut h = History::default();
+        let msg = |mine: bool, key: Option<&str>| {
+            let mut m = Msg::new("text", mine, if mine { "you" } else { "sam" });
+            m.key = key.map(str::to_string);
+            m
+        };
+        let (yours, theirs) = (msg(true, None), msg(false, None));
+        h.put("c:sam", yours.clone(), false);
+        h.put("c:sam", theirs.clone(), true);
+        h.put("c:sam", Msg::system("a note"), false);
+        let all: Vec<String> = h.convs["c:sam"].msgs.iter().map(|m| m.id.clone()).collect();
+        // Sam can't take yours (nor the notes), only theirs.
+        assert_eq!(
+            h.unsend("c:sam", &all, By::Them, ""),
+            vec![theirs.id.clone()]
+        );
+        assert_eq!(h.convs["c:sam"].msgs.len(), 2);
+        assert_eq!(h.convs["c:sam"].unread, 0);
+        assert_eq!(
+            h.unsend("c:sam", std::slice::from_ref(&yours.id), By::You, ""),
+            vec![yours.id]
+        );
+
+        let (alex, bo) = (msg(false, Some("aa")), msg(false, Some("bb")));
+        h.put("g:1", alex.clone(), false);
+        h.put("g:1", bo.clone(), false);
+        let ids = vec![alex.id.clone(), bo.id.clone()];
+        assert_eq!(h.unsend("g:1", &ids, By::Member, "aa"), vec![alex.id]);
+        assert_eq!(h.convs["g:1"].msgs[0].id, bo.id);
+        assert!(h.unsend("g:2", &ids, By::You, "").is_empty());
+    }
+
     #[test]
     fn disappearing_messages_go_when_due() {
         let mut h = History::default();
@@ -1254,7 +1372,7 @@ mod tests {
             &mut queue,
             &Queued::Post {
                 conv: "x:7".into(),
-                msg: text("c", "while locked"),
+                msg: Box::new(text("c", "while locked")),
                 unread: true,
             },
         );

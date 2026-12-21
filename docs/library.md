@@ -12,6 +12,7 @@ The API documentation, with examples for every type, is on docs.rs:
 | `cloak-web` | Private web fetch and search, cleaned for language models, with tools and limits for agent hosts | [docs.rs/cloak-web](https://docs.rs/cloak-web/latest/cloak_web/) |
 | `cloak-agents` | Agent tools with an egress policy, an encrypted audit log, a credential broker, memory and an MCP server | [docs.rs/cloak-agents](https://docs.rs/cloak-agents/latest/cloak_agents/) |
 | `cloak-code` | The `cloak code` coding agent, as a program with its parts documented | [docs.rs/cloak-code](https://docs.rs/cloak-code/latest/cloak_code/) |
+| `cloak-computer` | Computer use for agents: actions read from Anthropic's and OpenAI's shapes, screenshots scaled for models, a sandboxed virtual display, X11 and Wayland screens, the live view | [docs.rs/cloak-computer](https://docs.rs/cloak-computer/latest/cloak_computer/) |
 | `cloak-curl`, `cloak-tunnel`, `cloak-vpn` | The command line tools, callable as libraries (`main_from`) | [cloak-curl](https://docs.rs/cloak-curl/latest/cloak_curl/), [cloak-tunnel](https://docs.rs/cloak-tunnel/latest/cloak_tunnel/), [cloak-vpn](https://docs.rs/cloak-vpn/latest/cloak_vpn/) |
 
 This page is the tour of `cloak-reqwest`.
@@ -349,6 +350,8 @@ reply codes from the internal proxy.
 | | `tor` | off | The relay and web tools over Tor when no VPN is set up | Rust only |
 | `cloak-code` | `tor` | on | Cloud models and commands' traffic over Tor when no VPN is set up | Rust only |
 | | `tor-pt` | off (on in release builds) | `--tor-transport` | Rust only |
+| `cloak-computer` | `x11` | on | Screens and input on X11 (x11rb): the virtual display and your own | Rust only |
+| | `portal` | on | Your own Wayland desktop through the desktop portal (zbus) | Rust only |
 | `cloak-curl` | `impersonate` | off | Browser fingerprints | CMake, Clang; NASM on Windows |
 | | `tor` | off | `--tor`, `--tor-bridge` | Rust only |
 | | `tor-pt` | off | `--tor-transport` | Rust only |

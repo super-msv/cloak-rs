@@ -115,6 +115,21 @@ pub struct Cli {
     )]
     direct_commands: bool,
 
+    /// Computer use: the model sees a screen and drives its mouse and
+    /// keyboard. `sandbox` (the default): a virtual desktop of its own
+    /// (Linux, with Xvfb or Xephyr), its apps sandboxed and their traffic
+    /// through cloak; `browser`: the private headless browser only;
+    /// `desktop`: your own screen (asks first, as every screenshot goes to
+    /// the model's provider); `off`. See [computer] in code.toml.
+    #[arg(
+        long,
+        value_name = "WHERE",
+        num_args = 0..=1,
+        default_missing_value = "sandbox",
+        value_parser = ["sandbox", "browser", "desktop", "off"]
+    )]
+    computer: Option<String>,
+
     /// Work in a git worktree of its own: `.cloak/worktrees/NAME`, on a
     /// new branch `worktree-NAME` from the current commit (NAME: a new
     /// one if not given; an existing worktree of that name is carried on
@@ -1364,6 +1379,7 @@ fn run_main(args: Vec<OsString>, self_prefix: &[&str]) -> i32 {
         offline: run.offline,
         plugin_dirs: run.plugin_dir.clone(),
         direct_commands: cli.direct_commands,
+        computer: cli.computer.clone(),
     };
     let resume = match (cli.resume, cli.continue_) {
         (Some(id), _) if id.trim().is_empty() => Resume::Pick,

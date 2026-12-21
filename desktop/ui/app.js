@@ -677,7 +677,36 @@ function picker(m, threadable) {
   return h("div", { class: "picker", role: "toolbar", "aria-label": "React" },
     ...EMOJI.map((e) => h("button", { class: e === mine ? "on" : "", "aria-label": "React " + e, onclick: () => react(m, e) }, emoji(e))),
     threadable ? h("i", { class: "pick-sep" }) : null,
-    threadable ? h("button", { class: "pick-reply", title: "Reply in a thread", "aria-label": "Reply in a thread", onclick: () => openThread(rootOf(m.id)) }, icon("reply")) : null);
+    threadable ? h("button", { class: "pick-reply", title: "Reply in a thread", "aria-label": "Reply in a thread", onclick: () => openThread(rootOf(m.id)) }, icon("reply")) : null,
+    h("i", { class: "pick-sep" }),
+    h("button", { class: "pick-reply", title: "Delete", "aria-label": "Delete this message", onclick: () => deleteSheet(m) }, icon("trash")));
+}
+
+// Deleting a message: from your history, or (yours, in a conversation
+// with a contact or a group) from theirs too.
+function deleteSheet(m) {
+  const id = S.open;
+  const c = conv(id);
+  const shared = m.mine && c && (c.kind === "contact" || c.kind === "group") && !["sending", "waiting", "failed"].includes(m.state);
+  const who = c && c.kind === "group" ? "the group's members" : (c ? c.name : "them");
+  sheet((s) => {
+    const err = h("div");
+    const go = (everyone) => async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      try { await call("delete_messages", { conv: id, ids: [m.id], everyone }); s.close(); }
+      catch (x) { b.disabled = false; err.replaceChildren(errLine(x.message)); }
+    };
+    s.show(h("h2", { text: "Delete this message?" }),
+      h("p", { class: "lede", text: shared
+        ? `Delete it for everyone and ${who} no longer see it in cloak, once their app next checks. A copy they already made (a screenshot, a saved file) stays theirs.`
+        : "It goes from your history on this computer. Anyone who has it keeps their copy." }),
+      err,
+      h("div", { class: "foot" },
+        h("button", { class: "btn ghost", text: "Cancel", onclick: s.close }),
+        h("button", { class: "btn" + (shared ? " ghost" : " solid danger"), text: "Delete for me", onclick: go(false) }),
+        shared ? h("button", { class: "btn solid danger", text: "Delete for everyone", onclick: go(true) }) : null));
+  });
 }
 
 function mediaCard(m) {
@@ -739,6 +768,7 @@ function row(m, c, first, fresh, P) {
   else el.append(h("div", { class: "bubble", text: m.text, ondblclick: () => canReact(m, c) && react(m, "❤️") }));
   if (m.reply_to && P === S.main && !S.msgs.has(m.reply_to)) el.prepend(h("div", { class: "replied", text: "Replying to an earlier message" }));
   if (canReact(m, c)) el.append(picker(m, P === S.main));
+  if (m.kind !== "system") el.addEventListener("contextmenu", (e) => { e.preventDefault(); deleteSheet(m); });
   const r = reactions(m, fresh);
   if (r) el.append(r);
   const kids = P === S.main && S.threads.get(m.id);
@@ -3202,6 +3232,122 @@ async function start() {
   setupDrop();
   vpnPoll();
   setInterval(() => { if (S.open !== "vpn" && !S.locked) vpnPoll(); }, 5000);
+  livePoll();
+  setInterval(() => { if (!S.locked) livePoll(); }, 3000);
+}
+
+// ---------------------------------------------------------------- agent computers
+
+// An agent's computer (cloak code's or `cloak mcp`'s computer tool) shows
+// in the rail while it runs: watch its screen live, pause the agent, take
+// over with your own clicks and keys.
+const LIVE = { list: [], els: new Map(), view: null };
+
+// Browser key names as the computer's (xdotool's).
+const KEYS = {
+  Enter: "Return", Backspace: "BackSpace", Tab: "Tab", Escape: "Escape", Delete: "Delete",
+  ArrowLeft: "Left", ArrowRight: "Right", ArrowUp: "Up", ArrowDown: "Down",
+  Home: "Home", End: "End", PageUp: "Page_Up", PageDown: "Page_Down", " ": "space",
+};
+
+async function livePoll() {
+  let list = [];
+  try { list = (await call("live_list")) || []; } catch { list = []; }
+  LIVE.list = list;
+  const box = document.getElementById("jobs");
+  const ids = new Set(list.map((e) => "computer:" + e.id));
+  for (const [id, el] of LIVE.els) if (!ids.has(id)) { el.remove(); LIVE.els.delete(id); }
+  for (const e of list) {
+    const id = "computer:" + e.id;
+    if (LIVE.els.has(id)) continue;
+    const el = h("div", { class: "job computer" }, h("i", { class: "dot" }),
+      h("div", { class: "what", title: `${e.agent}\n${e.label}` }, h("b", { text: `${e.agent}: a computer` }), h("span", { text: e.label })),
+      h("button", { text: "Watch", "aria-label": "Watch: " + e.label, onclick: () => liveSheet(e) }));
+    LIVE.els.set(id, el);
+    box.append(el);
+  }
+}
+
+function liveKey(e) {
+  const mods = [];
+  if (e.ctrlKey) mods.push("ctrl");
+  if (e.altKey) mods.push("alt");
+  if (e.metaKey) mods.push("super");
+  if (e.key.length === 1 && !mods.length) return { type: "text", text: e.key };
+  let name = KEYS[e.key] || (/^F\d{1,2}$/.test(e.key) ? e.key : e.key.length === 1 ? e.key.toLowerCase() : null);
+  if (!name || ["Control", "Alt", "Meta", "Shift"].includes(e.key)) return null;
+  if (e.shiftKey && e.key.length !== 1) mods.push("shift");
+  return { type: "key", keys: [...mods, name].join("+") };
+}
+
+function liveSheet(ep) {
+  let paused = false, takeover = false, info = null;
+  const img = h("img", { class: "live-screen", alt: "The agent's screen", draggable: "false" });
+  const state = h("div", { class: "live-state", role: "status" });
+  const last = h("div", { class: "live-last" });
+  const pauseBtn = h("button", { class: "btn", onclick: () => setPaused(!paused) });
+  const takeBtn = h("button", { class: "btn", onclick: () => setTakeover(!takeover) });
+  const showState = () => {
+    state.replaceChildren(icon(paused ? "pause" : "play"),
+      h("span", { text: paused ? "Paused: the agent waits" : "The agent is working" }));
+    pauseBtn.replaceChildren(icon(paused ? "play" : "pause"), paused ? " Resume" : " Pause");
+    takeBtn.textContent = takeover ? "Stop taking over" : "Take over";
+    takeBtn.classList.toggle("primary", takeover);
+    img.classList.toggle("taking", takeover);
+  };
+  const setPaused = (p) => { call("live_pause", { paused: p }).catch((e) => toast(e.message, true)); };
+  const setTakeover = (t) => {
+    takeover = t;
+    // Taking over pauses the agent: two pairs of hands on one mouse
+    // never end well.
+    if (t && !paused) setPaused(true);
+    showState();
+    if (t) img.focus();
+  };
+  const at = (e) => {
+    const r = img.getBoundingClientRect();
+    const w = info ? info.width : img.naturalWidth, hh = info ? info.height : img.naturalHeight;
+    return { x: Math.round((e.clientX - r.left) * w / r.width), y: Math.round((e.clientY - r.top) * hh / r.height) };
+  };
+  const input = (event) => call("live_input", { event }).catch((e) => toast(e.message, true));
+  img.tabIndex = 0;
+  img.addEventListener("click", (e) => { if (takeover) input({ type: "click", ...at(e), button: "left", count: e.detail >= 2 ? 2 : 1 }); });
+  img.addEventListener("contextmenu", (e) => { if (takeover) { e.preventDefault(); input({ type: "click", ...at(e), button: "right" }); } });
+  img.addEventListener("wheel", (e) => {
+    if (!takeover) return;
+    e.preventDefault();
+    input({ type: "scroll", ...at(e), dy: Math.sign(e.deltaY) * Math.max(1, Math.round(Math.abs(e.deltaY) / 100)), dx: Math.sign(e.deltaX) });
+  }, { passive: false });
+  img.addEventListener("keydown", (e) => {
+    if (!takeover || e.key === "Escape") return;
+    const k = liveKey(e);
+    if (k) { e.preventDefault(); e.stopPropagation(); input(k); }
+  });
+  let off = null;
+  sheet((s) => {
+    s.card.classList.add("live");
+    s.show(
+      h("h2", { text: ep.label }),
+      h("p", { class: "help", text: `${ep.agent} drives it. ${ep.kind === "real" ? "This is your own screen." : "A sandboxed desktop of its own: nothing here is your own screen."}` }),
+      h("div", { class: "live-frame" }, img),
+      h("div", { class: "live-bar" }, state, last),
+      h("div", { class: "foot" }, takeBtn, pauseBtn, h("button", { class: "btn", text: "Close", onclick: s.close })),
+    );
+    showState();
+    listen("live", (e) => {
+      const m = e.payload;
+      if (m.id !== ep.id) return;
+      if (m.type === "info") info = m;
+      else if (m.type === "frame") {
+        img.src = `data:${m.media_type};base64,${m.data}`;
+        if (m.paused !== paused) { paused = m.paused; showState(); }
+        last.textContent = m.last ? `Last: ${m.last}` : "";
+      } else if (m.type === "state") { paused = m.paused; showState(); }
+      else if (m.type === "error") toast(m.message, true);
+      else if (m.type === "closed") { state.replaceChildren(icon("alert"), h("span", { text: "It stopped" })); livePoll(); }
+    }).then((u) => { off = u; });
+    call("live_watch", { id: ep.id }).catch((e) => { toast(e.message, true); s.close(); });
+  }, { wide: true, focus: false, onclose: () => { if (off) off(); call("live_close"); } });
 }
 
 start().catch((e) => toast(String(e.message || e), true));

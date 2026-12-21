@@ -16,6 +16,7 @@ bytes = "1"
 cloak-agents = { path = "../cloak-agents" }
 clap = { version = "4", features = ["derive"] }
 cloak-code = { path = "../cloak-code", default-features = false }
+cloak-computer = { path = "../cloak-computer", default-features = false }
 crossterm = "0.29.0"
 cloak-reqwest = { path = "../cloak-reqwest", features = ["cli", "tor-pt", "sim"] }
 reqwest = { version = "0.13", default-features = false }

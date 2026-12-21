@@ -1,0 +1,50 @@
+[package]
+name = "cloak-computer"
+description = "Computer use for agents, privately: a sandboxed virtual desktop whose traffic goes through cloak, or your own screen only when you allow it; one action vocabulary, screenshots scaled for models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["computer-use", "agents", "x11", "privacy", "sandbox"]
+categories = ["gui", "os"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["x11", "portal", "wlr"]
+# X11 displays (a virtual one for the sandbox, or your own X11 session),
+# over x11rb: pure Rust, nothing to install to build.
+x11 = ["dep:x11rb"]
+# Your Wayland desktop through the xdg-desktop-portal (Screenshot and
+# RemoteDesktop), over D-Bus with zbus: pure Rust. The portal asks you.
+portal = ["dep:zbus", "dep:futures-util"]
+# Your Wayland desktop on compositors whose portal can't control it
+# (Hyprland, Sway, river, Wayfire): the wlroots screen-copy, virtual
+# pointer and virtual keyboard protocols, over wayland-client: pure Rust.
+wlr = ["dep:wayland-client", "dep:wayland-protocols-wlr", "dep:wayland-protocols-misc"]
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rand.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "process", "io-util", "net", "macros", "fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+x11rb = { version = "0.13", optional = true, features = ["xtest"] }
+zbus = { version = "4", optional = true }
+futures-util = { version = "0.3", optional = true, default-features = false }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols-wlr = { version = "0.3", optional = true, features = ["client"] }
+wayland-protocols-misc = { version = "0.3", optional = true, features = ["client"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }

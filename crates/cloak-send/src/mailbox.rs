@@ -308,6 +308,8 @@ pub enum Content<'a> {
     Group(&'a [u8]),
     /// A reaction (see [`crate::reaction`]).
     Reaction(&'a crate::reaction::Reaction),
+    /// Your messages, deleted for everyone (see [`crate::unsend`]).
+    Unsend(&'a crate::unsend::Unsend),
     /// A message in reply to another one (its ID), for a thread.
     Reply(&'a str, &'a str),
     /// A change of the disappearing-messages timer (see [`set_timer`]).
@@ -684,6 +686,19 @@ async fn put(
                 (
                     Offer {
                         what: What::Reaction,
+                        name: String::new(),
+                        size: Some(data.len() as u64),
+                        resume: false,
+                        reply_to: None,
+                    },
+                    Box::pin(std::io::Cursor::new(data)),
+                )
+            }
+            Content::Unsend(u) => {
+                let data = u.to_bytes();
+                (
+                    Offer {
+                        what: What::Delete,
                         name: String::new(),
                         size: Some(data.len() as u64),
                         resume: false,
@@ -1538,7 +1553,103 @@ pub async fn collect(
     choose: &mut (dyn FnMut(&Header) -> Result<Choice, String> + Send),
     progress: Progress<'_>,
 ) -> Result<Vec<Collected>, String> {
-    collect_at(link, me, from, dir, choose, progress, now()).await
+    collect_with(link, me, from, dir, choose, progress, &Options::default()).await
+}
+
+/// Like [`collect`], as `options` say: only the mailboxes that can still
+/// get something new, and stopping when asked.
+///
+/// # Examples
+///
+/// What came since the last [`collect`], as a [`Watcher`] says something
+/// did: today's mailbox (and around midnight, the other day's) is enough.
+///
+/// ```no_run
+/// # async fn run(link: cloak_send::Link, me: cloak_send::contacts::Identity, sam: cloak_send::contacts::Contact) -> Result<(), String> {
+/// use cloak_send::mailbox::{self, Choice, Options};
+///
+/// let dir = std::path::Path::new("/home/me/.config/cloak/send");
+/// let mut watcher = mailbox::Watcher::open(&link, &me, &sam).await?;
+/// mailbox::collect(&link, &me, &sam, dir, &mut |_| Ok(Choice::Memory(1 << 20)), &mut |_, _| {}).await?;
+/// while watcher.changed(mailbox::recheck(), mailbox::Pace::Chat).await {
+///     let recent = Options { recent: true, ..Options::default() };
+///     let new = mailbox::collect_with(&link, &me, &sam, dir, &mut |_| Ok(Choice::Memory(1 << 20)), &mut |_, _| {}, &recent)
+///         .await?;
+///     println!("{} new", new.len());
+/// }
+/// # Ok(()) }
+/// ```
+pub async fn collect_with(
+    link: &Link,
+    me: &Identity,
+    from: &Contact,
+    dir: &Path,
+    choose: &mut (dyn FnMut(&Header) -> Result<Choice, String> + Send),
+    progress: Progress<'_>,
+    options: &Options,
+) -> Result<Vec<Collected>, String> {
+    collect_at(link, me, from, dir, choose, progress, now(), options).await
+}
+
+/// How [`collect_with`] goes about it.
+#[derive(Clone, Default)]
+pub struct Options {
+    /// Only the mailboxes that can still get new items: today's, and
+    /// around midnight the other day's (see [`EPOCH`]). Enough after a
+    /// full [`collect`], for what a [`Watcher`] says arrived.
+    pub recent: bool,
+    /// Stops it: see [`Stop`].
+    pub stop: Option<Stop>,
+}
+
+/// Asks a [`collect_with`] under way to stop: before its next item or
+/// mailbox, never in the middle of an item (what's fetched is deleted
+/// from the relay, so a collect that's dropped halfway can lose one).
+/// It then returns what it has.
+///
+/// ```
+/// use cloak_send::mailbox::{Options, Stop};
+///
+/// let stop = Stop::new();
+/// let options = Options { stop: Some(stop.clone()), ..Options::default() };
+/// // ...collect_with(..., &options) elsewhere, then:
+/// stop.stop();
+/// assert!(stop.is_stopped());
+/// ```
+#[derive(Clone)]
+pub struct Stop(std::sync::Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Default for Stop {
+    fn default() -> Self {
+        Stop::new()
+    }
+}
+
+impl Stop {
+    /// Not stopped yet.
+    pub fn new() -> Stop {
+        Stop(std::sync::Arc::new(tokio::sync::watch::channel(false).0))
+    }
+
+    /// Asks to stop.
+    pub fn stop(&self) {
+        self.0.send_replace(true);
+    }
+
+    /// Whether it was asked to stop.
+    pub fn is_stopped(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Once it's asked to stop.
+    pub(crate) async fn stopped(&self) {
+        let _ = self.0.subscribe().wait_for(|s| *s).await;
+    }
+}
+
+/// Whether `options` say to stop.
+fn stopping(options: &Options) -> bool {
+    options.stop.as_ref().is_some_and(Stop::is_stopped)
 }
 
 /// Leaves prekeys for `them` on the relay now, so that what they leave you
@@ -1554,24 +1665,20 @@ pub async fn publish_prekeys(
     crate::prekey::refresh(link, me, them, dir).await
 }
 
-/// Collects as if at time `at`: every day's mailbox that may still hold
-/// something, in a random order, except those done with.
-async fn collect_at(
-    link: &Link,
+/// The key pairs items from `from` may have been left under: this key
+/// and, while it's kept, the one it replaced (yourself under each, for
+/// your other devices); and their earlier keys. With the mailboxes a
+/// collect at `at` opens (with `recent`, only those that can still get
+/// something), as (day, ID, pair): all but those done with.
+#[allow(clippy::type_complexity)]
+fn mailboxes(
     me: &Identity,
     from: &Contact,
     dir: &Path,
-    choose: &mut (dyn FnMut(&Header) -> Result<Choice, String> + Send),
-    progress: Progress<'_>,
+    seen: &Seen,
     at: u64,
-) -> Result<Vec<Collected>, String> {
-    // Your prekeys for them, kept up to date as you collect.
-    if let Err(e) = crate::prekey::refresh(link, me, from, dir).await {
-        tracing::warn!("prekeys for {}: {e}", from.name);
-    }
-    let mut seen = Seen::load(dir);
-    // This key and, while it's kept, the one it replaced (yourself under
-    // each, for your other devices); and their earlier keys.
+    recent: bool,
+) -> (Vec<(Identity, Contact)>, Vec<(u64, String, usize)>) {
     let mut pairs = vec![(me.clone(), from.clone())];
     if let Some(prev) = me.previous() {
         let them = if &from.key == me.public() {
@@ -1593,7 +1700,7 @@ async fn collect_at(
             pairs.push((me.clone(), them));
         }
     }
-    let mut boxes: Vec<(u64, String, usize)> = pairs
+    let boxes = pairs
         .iter()
         .enumerate()
         .flat_map(|(n, (me, from))| {
@@ -1602,16 +1709,79 @@ async fn collect_at(
                 (day, id, n)
             })
         })
+        .filter(|(day, _, _)| !recent || !closed(*day, at))
         .filter(|(_, id, _)| !seen.has(&format!("done:{id}")))
         .collect();
+    (pairs, boxes)
+}
+
+/// Starts, all at once, the tunnels that collecting from each of `from`
+/// (see [`collect`]) and watching them ([`Watcher::open`]) would go
+/// through: each mailbox's own. Collecting opens mailboxes one at a time,
+/// with pauses, and then doesn't wait for a tunnel each time. Only the VPN
+/// servers see anything (a handshake each); the relay sees nothing.
+/// `dir` is the contacts folder. Over Tor, or directly, it does nothing.
+pub async fn prepare(link: &Link, me: &Identity, from: &[Contact], dir: &Path) {
+    let seen = Seen::load(dir);
+    let at = now();
+    let ids: Vec<String> = from
+        .iter()
+        .flat_map(|c| mailboxes(me, c, dir, &seen, at, false).1)
+        .map(|(_, id, _)| id)
+        .collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    net::prepare_mailboxes(&link.relay, &link.route, &ids).await;
+}
+
+/// Collects as if at time `at`: every day's mailbox that may still hold
+/// something (with `options.recent`, that may still get something), in a
+/// random order, except those done with.
+#[allow(clippy::too_many_arguments)]
+async fn collect_at(
+    link: &Link,
+    me: &Identity,
+    from: &Contact,
+    dir: &Path,
+    choose: &mut (dyn FnMut(&Header) -> Result<Choice, String> + Send),
+    progress: Progress<'_>,
+    at: u64,
+    options: &Options,
+) -> Result<Vec<Collected>, String> {
+    let mut seen = Seen::load(dir);
+    // This key and, while it's kept, the one it replaced (yourself under
+    // each, for your other devices); and their earlier keys.
+    let (pairs, mut boxes) = mailboxes(me, from, dir, &seen, at, options.recent);
     shuffle(&mut boxes);
+    tracing::debug!("collecting from {}: {} mailboxes", from.name, boxes.len());
+    // Your prekeys for them, kept up to date as you collect; meanwhile the
+    // mailboxes' tunnels come up, all at once (they're opened one by one).
+    let ids: Vec<&str> = boxes.iter().map(|(_, id, _)| id.as_str()).collect();
+    let (refreshed, ()) = tokio::join!(
+        crate::prekey::refresh(link, me, from, dir),
+        crate::net::prepare_mailboxes(&link.relay, &link.route, &ids)
+    );
+    if let Err(e) = refreshed {
+        tracing::warn!("prekeys for {}: {e}", from.name);
+    }
     let mut collected = Vec::new();
     for (i, (day, id, n)) in boxes.into_iter().enumerate() {
         let (me, from) = (&pairs[n].0, &pairs[n].1);
         // Each on its own connection (and, through a VPN or Tor, its own
         // exit), with pauses: not all of them in one burst.
         if i > 0 {
-            gap().await;
+            match &options.stop {
+                Some(stop) => {
+                    tokio::select! {
+                        () = gap() => {}
+                        () = stop.stopped() => {}
+                    }
+                }
+                None => gap().await,
+            }
+        }
+        if stopping(options) {
+            tracing::debug!("collecting from {}: stopped", from.name);
+            break;
         }
         match collect_box(
             link,
@@ -1623,6 +1793,7 @@ async fn collect_at(
             choose,
             progress,
             &mut collected,
+            options,
         )
         .await
         {
@@ -1653,6 +1824,7 @@ async fn collect_box(
     choose: &mut (dyn FnMut(&Header) -> Result<Choice, String> + Send),
     progress: Progress<'_>,
     collected: &mut Vec<Collected>,
+    options: &Options,
 ) -> Result<bool, String> {
     let mut mailbox = Mailbox::open(link, id).await?;
     let listed = mailbox.call("list", "").await?.items;
@@ -1664,6 +1836,11 @@ async fn collect_box(
     for item in listed {
         if linked && seen.has(&had(&item.id)) {
             continue;
+        }
+        // Between items: never halfway through one.
+        if stopping(options) {
+            all = false;
+            break;
         }
         let (fetched, one_time) = fetch(
             &mut mailbox,
@@ -2149,12 +2326,124 @@ mod tests {
             &mut |_| Ok(Choice::Memory(1 << 20)),
             &mut |_, _| {},
             at,
+            &Options::default(),
         )
         .await
         .unwrap();
         got.iter()
             .map(|c| String::from_utf8(c.data.clone().unwrap()).unwrap())
             .collect()
+    }
+
+    async fn read_with(
+        link: &Link,
+        me: &Identity,
+        from: &Contact,
+        d: &Path,
+        at: u64,
+        options: &Options,
+    ) -> Vec<String> {
+        let got = collect_at(
+            link,
+            me,
+            from,
+            d,
+            &mut |_| Ok(Choice::Memory(1 << 20)),
+            &mut |_, _| {},
+            at,
+            options,
+        )
+        .await
+        .unwrap();
+        got.iter()
+            .map(|c| String::from_utf8(c.data.clone().unwrap()).unwrap())
+            .collect()
+    }
+
+    /// `recent` looks only in the mailboxes that can still get something:
+    /// what's in an older day's waits for a full collect.
+    #[tokio::test]
+    async fn recent_looks_only_where_new_items_can_come() {
+        let link = relay().await;
+        let (alex, sam_c, ds, sam, alex_c) = two("recent");
+        // Noon: today's mailbox only (no other day's is still open).
+        let t = epoch(now()) * EPOCH + EPOCH / 2;
+        say(&link, &alex, &sam_c, "three days ago", t - 3 * EPOCH).await;
+        say(&link, &alex, &sam_c, "today", t).await;
+        let recent = Options {
+            recent: true,
+            ..Options::default()
+        };
+        assert_eq!(
+            read_with(&link, &sam, &alex_c, &ds, t, &recent).await,
+            ["today"]
+        );
+        assert!(
+            read_with(&link, &sam, &alex_c, &ds, t, &recent)
+                .await
+                .is_empty()
+        );
+        assert_eq!(read(&link, &sam, &alex_c, &ds, t).await, ["three days ago"]);
+        // Near midnight, the other day's too.
+        let late = t + EPOCH / 2 - 600;
+        say(&link, &alex, &sam_c, "tomorrow already", late + EPOCH).await;
+        say(&link, &alex, &sam_c, "yesterday", late - EPOCH).await;
+        assert_eq!(
+            read_with(&link, &sam, &alex_c, &ds, late, &recent).await,
+            ["tomorrow already"]
+        );
+    }
+
+    /// A collect asked to stop takes no more items: what's left stays in
+    /// the mailbox, for the next.
+    #[tokio::test]
+    async fn a_stopped_collect_leaves_the_rest() {
+        let link = relay().await;
+        let (alex, sam_c, ds, sam, alex_c) = two("stop");
+        let t = now();
+        say(&link, &alex, &sam_c, "one", t).await;
+        say(&link, &alex, &sam_c, "two", t - EPOCH).await;
+        let stop = Stop::new();
+        stop.stop();
+        let stopped = Options {
+            recent: false,
+            stop: Some(stop),
+        };
+        assert!(
+            read_with(&link, &sam, &alex_c, &ds, t, &stopped)
+                .await
+                .is_empty()
+        );
+        let mut all = read(&link, &sam, &alex_c, &ds, t).await;
+        all.sort();
+        assert_eq!(all, ["one", "two"]);
+    }
+
+    /// Stopped while it pauses between mailboxes, it stops then (it
+    /// doesn't open the rest, with their pauses), and keeps what it took.
+    #[tokio::test]
+    async fn stopping_ends_a_pause_between_mailboxes() {
+        let link = relay().await;
+        let (alex, sam_c, ds, sam, alex_c) = two("stop-gap");
+        let t = now();
+        say(&link, &alex, &sam_c, "kept", t).await;
+        let stop = Stop::new();
+        let options = Options {
+            recent: false,
+            stop: Some(stop.clone()),
+        };
+        let started = std::time::Instant::now();
+        let stopping = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            stop.stop();
+        };
+        let (got, ()) = tokio::join!(read_with(&link, &sam, &alex_c, &ds, t, &options), stopping);
+        // A pause is at least 200 ms: all of them would take this long.
+        let pauses = std::time::Duration::from_millis(200) * (days(t).count() as u32 - 1);
+        assert!(started.elapsed() < pauses, "{:?}", started.elapsed());
+        // Whatever it found before it stopped is returned, never lost.
+        let rest = read(&link, &sam, &alex_c, &ds, t).await;
+        assert_eq!([got, rest].concat(), ["kept"]);
     }
 
     #[test]
@@ -2491,6 +2780,7 @@ mod tests {
             &mut |_| Ok(Choice::Memory(1 << 20)),
             &mut |_, _| {},
             t,
+            &Options::default(),
         )
         .await
         .unwrap();
@@ -2525,6 +2815,7 @@ mod tests {
             &mut |_| Ok(Choice::Memory(1 << 20)),
             &mut |_, _| {},
             t,
+            &Options::default(),
         )
         .await
         .unwrap();
@@ -2555,6 +2846,7 @@ mod tests {
             &mut |_| Ok(Choice::Memory(1 << 20)),
             &mut |_, _| {},
             t,
+            &Options::default(),
         )
         .await
         .unwrap();

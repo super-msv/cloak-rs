@@ -1691,7 +1691,7 @@ async fn collect_box(
                 if messages_only
                     && !matches!(
                         o.header.offer.what,
-                        What::Message | What::Reaction | What::Timer
+                        What::Message | What::Reaction | What::Timer | What::Delete
                     ) =>
             {
                 // Left for later: its key stays.

@@ -74,6 +74,8 @@ A coding agent whose cloud models go over your VPN or Tor and whose commands run
 
 - `cloak code` a coding agent in your terminal
 
+- `--computer` a sandboxed desktop the model drives
+
 - `cloak mcp` tools for any MCP client
 
 - `cloak agent` egress rules, an audit log, credentials
@@ -566,6 +568,8 @@ $ cloak contacts                         # names and safety numbers
 
 Later meetings need both keys to find each other on the relay and to get through the handshake, so nobody else can join or pose as either of you.
 
+Meeting takes seconds. The tunnels for your meeting place and your mailboxes come up all at once, before anything reaches the relay, while each mailbox is still opened on its own exit, one at a time. A chat opens as soon as cloak knows whether they're online, and what they left fills in behind it. `cloak receive --from` takes someone waiting to send first, then what they left. A side that vanished, like a closed laptop or Ctrl-C, no longer keeps you apart: cloak lets go of a meeting nobody answers and tries again.
+
 Mailboxes
 
 ### When they're offline, it waits for them.
@@ -576,7 +580,7 @@ cloak message
 
 #### Leave it, collect it
 
-`cloak chat sam` works the same way: type away, and it goes live when they join. `--wait` waits for them instead of leaving it.
+`cloak chat sam` works the same way: type away, and it goes live when they join. `--wait` waits for them instead of leaving it, and something too big for a mailbox waits for them by itself.
 
 ```
 $ cloak send plans.pdf --to sam
@@ -809,6 +813,7 @@ For any client that speaks MCP, over stdio or over HTTP on 127.0.0.1 with a bear
 $ cloak mcp --agent coder                    # web, seal, memory
 $ cloak mcp --tools web,memory,seal,send     # sending is off by default
 $ cloak mcp --http 8765                      # 127.0.0.1 only, with a token
+$ cloak mcp --computer                       # a sandboxed desktop the model drives
 
 # in an MCP client's settings
 {"mcpServers": {"cloak": {"command": "cloak", "args": ["mcp", "--agent", "coder"]}}}
@@ -823,6 +828,19 @@ $ cloak mcp --http 8765                      # 127.0.0.1 only, with a token
 | `open` | `open_sealed`, asking you every time | off |
 | `secrets` | `secrets_list`: names and hosts, never values | off |
 | always | `egress_status`, `egress_check`, `audit_log`, `exfil_check` | on |
+| `--computer` | `computer`: screenshots, clicks, typing and keys on a sandboxed virtual desktop (Linux), never your own screen | off |
+
+cloak mcp --computer
+
+#### A desktop for any agent
+
+A virtual display of its own with a browser, its apps in cloak's sandbox with none of your files. Screenshots come back as MCP image content, scaled to 1280×800, and clicks are scaled back.
+
+its connections
+
+#### The agent's rules hold
+
+Everything its apps open goes through a proxy decided by the agent's profile, over your VPN or Tor, and what the model types is checked by the exfiltration guard first. The desktop app shows its screen live.
 
 cloak agent profile
 
@@ -1084,6 +1102,51 @@ cloak code -p
 
 One answer and exit, as text, JSON or a stream of events. Anything that would ask is refused.
 
+Computer use
+
+### A screen to drive, a desktop of its own.
+
+Any model can look at a screen and work its mouse and keyboard. By default that screen is a sandboxed virtual desktop with its own browser, its traffic through cloak. Your own screen only when you say so, each session.
+
+```
+$ cloak code --computer               # a virtual desktop of its own (Linux, with Xvfb)
+$ cloak code --computer browser       # the private headless browser only
+$ cloak code --computer desktop       # your own screen: asks first
+
+# in a session
+/computer pause                         # hold the model; resume, stop, off
+```
+
+--computer
+
+#### Sandboxed by default
+
+Xvfb with its own cookie, a browser on it, its apps in the full sandbox: none of your files, no window system but their own display, and their connections only through a proxy that follows your egress rules over the VPN or Tor.
+
+--computer desktop
+
+#### Your screen, if you say so
+
+X11, or Wayland: GNOME and KDE through the desktop portal, Hyprland, Sway and the like directly. It asks the first time each session and says it plainly: every screenshot goes to the model's provider. `real_desktop = "allow"` for unattended runs, `"never"` to refuse it.
+
+any provider
+
+#### One set of actions
+
+Anthropic's own computer tool, OpenAI's computer-use model through the Responses API, and a `computer` function for every other model.
+
+untrusted
+
+#### The screen is data
+
+What it shows taints the session, so risky actions ask; text typed into the sandbox goes through the exfiltration guard.
+
+desktop app
+
+#### Watch and take over
+
+See the screen live, pause the model, and drive it yourself with your own clicks and keys.
+
 Limits
 
 ### What it doesn't do.
@@ -1095,6 +1158,8 @@ Limits
 - Outside the full Linux sandbox (macOS, the restricted Linux sandbox, Windows) commands see the machine's own host name and hardware.
 
 - Without overlay mode, a command's changes to large or binary files may not be fully restorable by `/rewind`.
+
+- Computer use: the sandboxed desktop is Linux only (elsewhere, `--computer browser`), and your own desktop isn't there on macOS and Windows yet. A cloud model's provider sees every screenshot.
 
 - Files git hooks run from the work tree (pre-commit's local hooks, `lefthook.yml`) aren't protected: review changes to them before you commit.
 
@@ -1467,7 +1532,7 @@ conversations
 
 #### Talk
 
-Contacts and groups, threads, reactions and search. Pictures and videos shown in place. Drag and drop to send.
+Contacts and groups, threads, reactions and search. Pictures and videos shown in place. Drag and drop to send. Delete a message from your history, or one of yours for everyone: their app takes it out of theirs.
 
 codes
 
@@ -1546,11 +1611,37 @@ Settings
 | Wipe everything now |  | As `cloak wipe --now` (Ctrl+Shift+Delete, on the unlock screen too) |
 | What's encrypted |  | As `cloak vault status`: what's left unencrypted on purpose, and why |
 
+An agent's computer, live
+
+### Watch it work. Take the wheel.
+
+When [cloak code](https://cloak-rs.com/code.html#computer) or `cloak mcp --computer` runs a computer for a model, it shows in the sidebar. Watch its screen live, pause the model, or take over with your own mouse and keys.
+
+Watch
+
+#### Its screen, live
+
+A few pictures a second of what the model sees, with its last action.
+
+Pause
+
+#### The model waits
+
+Its next action holds until you resume.
+
+Take over
+
+#### Your hands
+
+Clicks, scrolling and keys go to that screen, with the model paused.
+
 What it keeps
 
 ### Your history, encrypted, or nothing.
 
-Message history is kept on the device in cloak's encrypted vault, under a key of its own derived from the vault's key in your system's keychain. If it can't be opened, the app keeps nothing and says why, instead of quietly starting over. Disappearing messages are deleted from it when they're due. Turn history off and nothing is kept.
+Message history is kept on the device in cloak's encrypted vault, under a key of its own derived from the vault's key in your system's keychain. If it can't be opened, the app keeps nothing and says why, instead of quietly starting over. Disappearing messages are deleted from it when they're due. Delete any message yourself with the trash button beside it, or right-click it. One of yours can go for everyone: the contact's or group's app removes it from their history next time it checks, and only ever removes what its sender sent. Neither reaches a copy someone already made, like a screenshot or a saved file. Turn history off and nothing is kept.
+
+Already have the command line? `cloak desktop` opens the app from a terminal.
 
 Installers for Linux (.deb, AppImage), macOS (.dmg) and Windows are on [the install page](https://cloak-rs.com/install.html#desktop). They aren't signed by Apple or Microsoft yet, so your system may warn about an unknown publisher; every file has a signed build attestation and a Sigstore-signed checksum, so you can [check it](https://cloak-rs.com/install.html#verify).
 
@@ -2182,7 +2273,8 @@ pip install cloak-requests   # Python (pre-built wheels; no Rust needed)
 ```
 
 **The desktop app**: installers for Linux, macOS and Windows are on each
-release page ([desktop.md](https://github.com/super-msv/cloak-rs/blob/main/docs/desktop.md)).
+release page ([desktop.md](https://github.com/super-msv/cloak-rs/blob/main/docs/desktop.md)). Once it's installed,
+`cloak desktop` opens it from a terminal.
 
 ## Set up your VPN
 
@@ -2390,7 +2482,7 @@ messages, backups, running your own relay);
 
 The same identity, contacts and groups as `cloak send`, in a window:
 conversations, groups, files by drag and drop, reactions, search,
-disappearing messages, port sharing, sealing, linked devices, backups,
+disappearing messages, deleting messages (yours for everyone too), port sharing, sealing, linked devices, backups,
 themes. With a passphrase, it locks itself when you're away and keeps its
 window out of screenshots and screen sharing (Windows, macOS). It also runs the
 system-wide VPN for you, with its rules, blocklists, multihop, obfuscation,
@@ -2407,6 +2499,7 @@ cloak code "fix the failing test"
 cloak code login anthropic           # an API key, saved encrypted
 cloak code --llm anthropic           # a cloud model, over your VPN or Tor
 cloak code -c                        # carry on the last session here
+cloak code --computer                # computer use, on a sandboxed desktop of its own
 ```
 
 It reads and edits files, runs commands and tests, and explains what it
@@ -2430,10 +2523,18 @@ subagents, worktrees, schedules and an editor protocol (ACP) are all
 there. A cloud provider still sees your prompts and your account: cloak
 hides your address, not who you are to it. [code.md](https://github.com/super-msv/cloak-rs/blob/main/docs/code.md).
 
+With `--computer`, any model can see a screen and drive its mouse and
+keyboard: a sandboxed virtual desktop of its own (its apps' traffic
+through cloak, none of your files), the private browser, or your own
+screen when you allow it for the session. Anthropic's and OpenAI's own
+computer tools are used where they exist; the desktop app watches it
+live, pauses it and lets you take over. [computer.md](https://github.com/super-msv/cloak-rs/blob/main/docs/computer.md).
+
 ### Agent tools: cloak mcp and cloak agent
 
 ```sh
 cloak mcp --agent coder                     # an MCP server: web, seal, memory
+cloak mcp --computer                        # plus a sandboxed desktop to drive
 cloak agent profile set coder --allow docs.rs --allow crates.io
 cloak agent secret add github --host api.github.com --agent coder
 cloak agent log --agent coder --since 2h    # what it did, from an encrypted log
@@ -2786,6 +2887,7 @@ kill-switch` prints them too.
 |---|---|
 | [code.md](https://github.com/super-msv/cloak-rs/blob/main/docs/code.md) | `cloak code`, the coding agent: providers, permissions, secrets, placeholders, the sandbox, devices, the presented identity, sessions and crash recovery, background agents, MCP, hooks, plugins, headless and ACP |
 | [agents.md](https://github.com/super-msv/cloak-rs/blob/main/docs/agents.md) | `cloak mcp` and `cloak agent`: the MCP server, profiles, the audit log, taint, credentials agents never see, memory |
+| [computer.md](https://github.com/super-msv/cloak-rs/blob/main/docs/computer.md) | Computer use: a sandboxed desktop the model sees and drives, the browser-only one, your own screen when you allow it, the live view |
 | [agent-tools.md](https://github.com/super-msv/cloak-rs/blob/main/docs/agent-tools.md#for-agent-hosts-and-mcp-servers) | Fetch and search as tools in your own agent host |
 
 ## Protect the whole machine
@@ -2827,6 +2929,7 @@ API documentation for the Rust crates is on docs.rs:
 | [cloak-web](https://docs.rs/cloak-web/latest/cloak_web/) | Private web fetch and search, cleaned for language models, with tools for agent hosts |
 | [cloak-agents](https://docs.rs/cloak-agents/latest/cloak_agents/) | Agent tools, an egress policy, an encrypted audit log, a credential broker, memory and an MCP server |
 | [cloak-code](https://docs.rs/cloak-code/latest/cloak_code/) | The `cloak code` coding agent, and the parts it's built from |
+| [cloak-computer](https://docs.rs/cloak-computer/latest/cloak_computer/) | Computer use: one action vocabulary, scaling for models, a virtual display, X11 and Wayland screens, the live view |
 | [cloak-policy](https://docs.rs/cloak-policy/latest/cloak_policy/) | Connection rules and DNS blocklists: which connections go where |
 | [cloak-netstack](https://docs.rs/cloak-netstack/latest/cloak_netstack/) | A userspace TCP/IP stack on a TUN device that hands each connection to a handler |
 | [cloak-tunnel](https://docs.rs/cloak-tunnel/latest/cloak_tunnel/) | `cloak run`, `socks` and `connect`: any program through the VPN, a SOCKS5 proxy, an SSH ProxyCommand |
@@ -3278,7 +3381,7 @@ own programs and crates, with the same options:
 | `cloak up`, `down`, `status`, `set`, `reset`, `pause`, `resume`, `block`, `allow`, `deny`, `unlist`, `explain`, `monitor`, `reload`, `blocklists`, `check`, `config-example`, `service` | `cloak-vpn up`, … |
 | `cloak vpn …` | `cloak-vpn …` (including `cloak vpn setup`) |
 | `cloak send`, `receive`, `chat`, `pair`, `message` (`msg`), `share`, `seal`, `open`, `contacts`, `group`, `devices`, `identity`, `backup`, `restore`, `relay` | only in `cloak` (the `cloak-send` crate has no program of its own) |
-| `cloak setup`, `cloak vault`, `cloak doctor` | only in `cloak` |
+| `cloak setup`, `cloak vault`, `cloak doctor`, `cloak desktop` | only in `cloak` |
 | `cloak help kill-switch` (`help offline`) | `cloak-vpn help kill-switch` |
 | `cloak --version` (`-V`, `version`) | prints the version, and for release builds the channel (stable or nightly) |
 
@@ -3706,7 +3809,7 @@ reaches the relay also takes:
 |---|---|---|---|
 | `--relay URL` | `CLOAK_RELAY` | `wss://relay.cloak-rs.com` | The relay to use: `wss://host[:port]` or `ws://host:port` |
 | `--direct` | `CLOAK_SEND_DIRECT` | | Reach the relay directly, not through the VPN or Tor: the relay then sees your address (never your content) |
-| `-v, --verbose` | | | Show what's going on |
+| `-v, --verbose` | | | Show what's going on, each line with the seconds since the start |
 
 and the [VPN options](#vpn-options) and [Tor options](#tor-options) for the
 route to the relay.
@@ -3733,8 +3836,8 @@ both; `0` fetches at once.
 
 | Command | What it does |
 |---|---|
-| `cloak send PATH` | Send a file, a folder, or stdin (`-`). Prints a code for the other side. `--to NAME`: to a contact, no code (`@GROUP` for a group); left in their mailbox if they're not waiting. `--wait` (with `--to`): wait for them instead of leaving it. `--require-fs` (with `--to`): don't leave it unless it's forward secret (only their prekeys can open it). Photos, PDFs and office files go without their metadata, from a copy, and it says what was removed; `--keep-metadata` sends them as they are. `--pad`: pad the total to a Padmé size, so its exact size doesn't show (live, with cloak 0.8 or later on the other side) |
-| `cloak receive [CODE]` | Receive with a code; without one, collect what your contacts and groups left you, marking items "not forward secret" or "sender unverified" when they came to your long-term key. `--from NAME`: from one contact, then wait for them if there was nothing. `-o, --output PATH` (`-` for stdout; default: its own name, here). `-y, --yes`: accept without asking. `-w, --watch`: keep watching for messages and files from your contacts (or `--from`). `--notify` (with `--watch`): a desktop notification for each (who from, not what). `--port PORT`: for a shared port, the port to open here (default: the same number, or any free one) |
+| `cloak send PATH` | Send a file, a folder, or stdin (`-`). Prints a code for the other side. `--to NAME`: to a contact, no code (`@GROUP` for a group); left in their mailbox if they're not waiting (bigger than a mailbox takes, 32 MB: it waits for them). `--wait` (with `--to`): wait for them instead of leaving it. `--require-fs` (with `--to`): don't leave it unless it's forward secret (only their prekeys can open it). Photos, PDFs and office files go without their metadata, from a copy, and it says what was removed; `--keep-metadata` sends them as they are. `--pad`: pad the total to a Padmé size, so its exact size doesn't show (live, with cloak 0.8 or later on the other side) |
+| `cloak receive [CODE]` | Receive with a code; without one, collect what your contacts and groups left you, marking items "not forward secret" or "sender unverified" when they came to your long-term key. `--from NAME`: from one contact: a live send from them if they're waiting to send, and what they left; with neither, wait for them. `-o, --output PATH` (`-` for stdout; default: its own name, here). `-y, --yes`: accept without asking. `-w, --watch`: keep watching for messages and files from your contacts (or `--from`). `--notify` (with `--watch`): a desktop notification for each (who from, not what). `--port PORT`: for a shared port, the port to open here (default: the same number, or any free one) |
 | `cloak chat [CODE\|NAME\|@GROUP]` | Without an argument, start a chat and print a code. With a code, join. With a contact's name or `@group`, chat with them (offline: what you type goes to their mailbox). Type a line and press Enter; Ctrl-D leaves. `--cover [SECONDS]` (`CLOAK_COVER`): cover traffic, dummy frames at random moments (every second on average, or SECONDS) so when you type doesn't show; about 1 MB an hour ([security.md](https://github.com/super-msv/cloak-rs/blob/main/docs/security.md#cover-traffic)) |
 | `cloak pair [CODE]` | Pair once with someone. Without a code, prints one; the other side runs `cloak pair CODE`. `--name NAME`: what to save them as (asked otherwise). Both sides show a safety number to compare |
 | `cloak message NAME [TEXT]...` (`msg`) | Leave a message in a contact's mailbox (`@GROUP` for a group). Without TEXT, reads stdin. `--require-fs`: don't leave it unless it's forward secret |
@@ -3813,7 +3916,7 @@ them too.
 |---|---|---|
 | `cloak fetch URL...` | A page as Markdown (`--format text\|html`, `--raw`, `--json`), in windows (`--max-length`, `--start-index`); `--render auto\|always\|never` for JavaScript pages | [agent-tools.md](https://github.com/super-msv/cloak-rs/blob/main/docs/agent-tools.md#the-command-line) |
 | `cloak search QUERY` | Several engines, merged (`--engines`, `-n`, `--time day\|week\|month\|year`, `--site`, `--json`) | [agent-tools.md](https://github.com/super-msv/cloak-rs/blob/main/docs/agent-tools.md#search-engines) |
-| `cloak mcp` | An MCP server for any agent: `--agent NAME`, `--tools web,seal,memory,send,open,secrets`, `--http PORT` (127.0.0.1, with a token) | [agents.md](https://github.com/super-msv/cloak-rs/blob/main/docs/agents.md) |
+| `cloak mcp` | An MCP server for any agent: `--agent NAME`, `--tools web,seal,memory,send,open,secrets`, `--http PORT` (127.0.0.1, with a token), `--computer` (a sandboxed desktop the model drives) | [agents.md](https://github.com/super-msv/cloak-rs/blob/main/docs/agents.md) |
 | `cloak agent profile\|secret\|memory\|log\|check\|retention` | What an agent may reach, credentials it uses without seeing, its memory, the audit log | [agents.md](https://github.com/super-msv/cloak-rs/blob/main/docs/agents.md) |
 | `cloak code [PROMPT]` | The coding agent: `-c` carries on, `-p` answers once and exits, `--llm`/`--model` choose the model, `--offline`, `--bg`; `cloak code login\|secret\|ps\|attach\|audit\|schedule\|acp` | [code.md](https://github.com/super-msv/cloak-rs/blob/main/docs/code.md) |
 
@@ -4592,10 +4695,16 @@ Saved plans.pdf from alex, checksum verified.
 alex (3 h ago): plans are in, call me
 ```
 
-- `cloak receive --from alex` collects from one contact, then waits for a
-  live send from them if there was nothing.
+- `cloak receive --from alex` takes a live send from alex if alex is
+  waiting to send (`send --wait`), and collects what alex left (after the
+  live one, if there's both); with nothing either way, it waits for alex.
+  It looks on the meeting channel and in the mailboxes at the same time,
+  each on its own connection.
 - `cloak send --to sam --wait FILE` waits for sam instead of leaving it.
-- Items are up to 32 MB; bigger things need you both online.
+- Items are up to 32 MB; bigger things need you both online: sent
+  `--to` someone offline, it waits for them as with `--wait`, and says so.
+- `cloak chat sam` comes up as soon as it knows whether sam is online;
+  what sam left shows up on it as it's collected.
 - The relay deletes items once collected, or after 7 days.
 - **Mailboxes are best effort.** A mailbox holds up to 64 MB or 100 items:
   a new item pushes out the oldest. When all mailboxes together reach the
@@ -4613,6 +4722,12 @@ alex (3 h ago): plans are in, call me
   tried again as after any other failure: nothing waits on it for good.
 - Each mailbox (and channel) is reached from its own VPN endpoint or Tor
   circuit, so the relay can't link your mailboxes by your exit address.
+  Mailboxes are opened one at a time, with a short random pause between
+  them, so the relay doesn't see them all in one burst; their VPN tunnels
+  come up all at once beforehand (only the VPN servers see that), so the
+  pauses don't wait on a tunnel each. A VPN server that didn't answer is
+  remembered for a few minutes (its address, in the cache folder), so the
+  next command doesn't wait for it again.
   Mailboxes are named anew every UTC day: watchers move to the next day's
   at a random time in the last 2 hours of the day, and leave the old one at
   a random time in the first 2 hours of the next, rather than all at
@@ -5038,6 +5153,7 @@ the same settings folder, and it can run the system-wide VPN for you.
 - [Messages, files and groups](#messages-files-and-groups)
 - [The system-wide VPN](#the-system-wide-vpn)
 - [Settings](#settings)
+- [An agent's computer, live](#an-agents-computer-live)
 - [What it keeps](#what-it-keeps)
 - [Build it yourself](#build-it-yourself)
 
@@ -5048,12 +5164,20 @@ for Linux (x86_64), a `.dmg` for each kind of Mac, and an installer for
 Windows (x86_64). [building.md](https://github.com/super-msv/cloak-rs/blob/main/docs/building.md#verifying-a-download) shows how
 to check them. macOS and Windows will warn about an unknown developer.
 
+Once it's installed, `cloak desktop` opens it from a terminal. It looks in
+`CLOAK_DESKTOP` (a path), next to `cloak`, on your `PATH`, then where the
+installers put it. An AppImage is found when `CLOAK_DESKTOP` names it.
+
 ## Messages, files and groups
 
 Everything [send.md](https://github.com/super-msv/cloak-rs/blob/main/docs/send.md) describes, in a window:
 
 - Conversations with contacts and groups, with threads, reactions and
   search. Pictures and videos are shown in place.
+- Delete a message (the trash button beside it, or right-click): from
+  your history, or, for your own, for everyone. Their app removes it from
+  its history next time it checks; a copy they already made (a
+  screenshot, a file they saved) stays theirs.
 - Drag and drop files to send them: photos, PDFs and office files go
   without their metadata (GPS position, camera, author), and a note says
   what was removed ([send.md](https://github.com/super-msv/cloak-rs/blob/main/docs/send.md#files-go-without-their-metadata)).
@@ -5081,7 +5205,11 @@ Everything [send.md](https://github.com/super-msv/cloak-rs/blob/main/docs/send.m
 - Desktop notifications that name the sender, never the content.
 - It watches every contact's and group's mailbox while it runs, and keeps
   running in the tray when the window closes (unless turned off), so it
-  keeps receiving. It can start at login, hidden in the tray.
+  keeps receiving. It can start at login, hidden in the tray. On a full
+  check it brings up every mailbox's VPN tunnel at once (the mailboxes
+  themselves are still opened one at a time, with pauses), and when the
+  relay says something came for a contact, it looks only in that
+  contact's recent mailboxes.
 
 Run the app or `cloak receive` for one identity at a time: whichever
 collects a mailbox item first gets it.
@@ -5154,6 +5282,22 @@ has the steps for when there's no app left.
 | What's encrypted | | As `cloak vault status`: how many files are encrypted, what's left unencrypted on purpose and why (instructions you wrote, plugins, Tor's public cache, public server lists), anything that shouldn't be, and whether a duress passphrase is set (shown only after you unlocked with your real passphrase) |
 
 Every split in the window can be dragged; the widths are remembered.
+
+## An agent's computer, live
+
+When cloak code (`--computer`) or `cloak mcp --computer` runs a computer
+for a model, it shows in the sidebar while it runs, with what it is and
+who drives it. **Watch** opens its screen, a few pictures a second:
+
+- **Pause** holds the model: its next action waits until you resume.
+- **Take over** pauses it and sends your own clicks, right-clicks,
+  scrolling and keys to that screen, in its own pixels. Stop taking over,
+  then Resume, to hand it back.
+
+Only computers on this machine, of your own user, can be watched: each
+offers a socket in your runtime folder that only you can open, and your
+own desktop (`--computer desktop`) offers none. [computer.md](https://github.com/super-msv/cloak-rs/blob/main/docs/computer.md#the-live-view)
+has the protocol, for a viewer of your own.
 
 ## Locking and screen capture
 
@@ -6760,6 +6904,42 @@ What holds:
 `browser_click` and `browser_type` as they do `web_fetch`. A project's
 `.cloak/code.toml` can't turn the browser on.
 
+### Computer use: `--computer`
+
+The model can see a screen and drive its mouse and keyboard, with any
+provider: a **sandboxed desktop of its own** by default, your own screen
+only when you allow it. [computer.md](https://github.com/super-msv/cloak-rs/blob/main/docs/computer.md) has it all.
+
+```sh
+cloak code --computer            # a virtual desktop of its own (Linux, with Xvfb)
+cloak code --computer browser    # the private headless browser only
+cloak code --computer desktop    # your own screen: asks first, each session
+```
+
+- `sandbox`: Xvfb (or Xephyr) with its own cookie, a browser on it, its
+  apps in the full sandbox (no files of yours, no window system but that
+  display) and their network only through a proxy of their own that
+  follows the session's egress policy over the VPN or Tor.
+- `browser`: the session's private browser (above), its page the screen.
+- `desktop`: X11, or Wayland (GNOME and KDE through the desktop portal;
+  Hyprland, Sway, river and Wayfire directly). The first use
+  each session asks you, saying every screenshot goes to the model's
+  provider. `[computer] real_desktop = "allow"` skips that question for
+  unattended runs; `"never"` refuses your desktop.
+
+Anthropic's models get Anthropic's own computer tool and OpenAI's
+`computer-use-preview` its own (through the Responses API); every other
+model gets a `computer` function tool with the same actions, and models
+without images a `describe` action. The screen is untrusted (it taints
+the session), text typed into the sandbox goes through the exfiltration
+guard, and only the last few screenshots are sent again.
+
+`/computer` shows where it is; `/computer sandbox|browser|desktop`
+switches, `pause` and `resume` hold the model, `stop` stops the desktop,
+`off` and `on` take the tool away and give it back. The
+[desktop app](https://github.com/super-msv/cloak-rs/blob/main/docs/desktop.md#an-agents-computer-live) watches it live.
+`[computer]` in your own `code.toml` sets the defaults; a project's can't.
+
 ## In the terminal
 
 The UI is inline: answers, tool calls and diffs go into your terminal's
@@ -6936,6 +7116,7 @@ when you pick it.
 | `/hooks` | the hooks set for this session and how they last ran; `/hooks trust` approves this project's. See [Hooks](#hooks) |
 | `/audit` (`/egress`) | this session's connections, with routes and decisions; `/audit denied`, `model`, `shell`, `mcp`, `web` or a host filter; `/audit follow` pins the latest above the prompt; in `/audit denied`, `a` lets a refused host through; `/audit allow HOST [always]`; `/audit sent [N]`: what each request to the model carried |
 | `/taint` (`/trust`) | whether the session read untrusted content, from where, and what that changes; `/taint off` stops it asking, `/taint on` asks again |
+| `/computer` | computer use: where it is and whether it runs; `sandbox`, `browser`, `desktop` switch, `pause` and `resume` hold the model, `stop` stops the desktop, `off` and `on` take the tool away and give it back. See [Computer use](#computer-use---computer) |
 | `/theme` (`/themes`) | colours: dark, light, colour-blind, night (saved). See [Themes](#themes) |
 | `/output-style` (`/style`) | how it talks to you: default, explanatory, learning, or your own (saved). See [Output styles](#output-styles) |
 | `/vim` | vim keys in the prompt, on or off (saved). See [Your keys and vim mode](#your-keys-and-vim-mode) |
@@ -8810,6 +8991,7 @@ cloak mcp --agent coder                     # the profile, memory and log of `co
 cloak mcp --tools web,memory,seal,send      # add sending (off by default)
 cloak mcp --tools all
 cloak mcp --http 8765                       # streamable HTTP on 127.0.0.1
+cloak mcp --computer                        # add the computer tool (a sandboxed desktop)
 ```
 
 In an MCP client's settings:
@@ -8829,6 +9011,7 @@ Tool groups for `--tools`:
 | `open`    | `open_sealed` (asks you every time)                                   | off     |
 | `secrets` | `secrets_list` (names and hosts only, never values)                   | off     |
 | (always)  | `egress_status`, `egress_check`, `audit_log`, `exfil_check`           | on      |
+| `--computer` | `computer`: a sandboxed desktop ([below](#computer-use))           | off     |
 
 Every tool has input and output schemas and annotations (read-only,
 destructive, open-world). Results come as `structuredContent` and as text.
@@ -8838,6 +9021,26 @@ the client (elicitation) when the client supports it. A client without
 elicitation gets "no" to every question.
 
 Each connection is a session of its own: its own budgets and its own taint.
+
+### Computer use
+
+`cloak mcp --computer` adds a `computer` tool: the client's model sees a
+screen and drives its mouse and keyboard (screenshot, clicks, typing,
+keys, scrolling, zoom: [computer.md](https://github.com/super-msv/cloak-rs/blob/main/docs/computer.md#how-models-use-it) lists
+the actions). It's always a **sandboxed virtual desktop** of its own,
+never your screen, since nobody is there to be asked first:
+
+- Linux only for now, with Xvfb (or Xephyr) and Chrome or Chromium
+  installed, and the full sandbox (user namespaces). Without them, the
+  tool's first call says what's missing.
+- Its apps run in cloak code's sandbox, with no files of yours and no
+  window system but their own display.
+- Their connections go through a proxy of the desktop's own, decided by
+  the agent's profile (`--agent`), over your VPN or Tor. Text the model
+  types is checked by the exfiltration guard first, like anything sent.
+- Each result is text and the screenshot, as MCP image content.
+- Its screen shows in the [desktop app](https://github.com/super-msv/cloak-rs/blob/main/docs/desktop.md#an-agents-computer-live):
+  watch it, pause the model, take over.
 
 Over HTTP, send `Authorization: Bearer TOKEN` to `http://127.0.0.1:PORT/mcp`.
 The token is printed when the server starts, or set your own (16 characters
@@ -11865,6 +12068,7 @@ The API documentation, with examples for every type, is on docs.rs:
 | `cloak-web` | Private web fetch and search, cleaned for language models, with tools and limits for agent hosts | [docs.rs/cloak-web](https://docs.rs/cloak-web/latest/cloak_web/) |
 | `cloak-agents` | Agent tools with an egress policy, an encrypted audit log, a credential broker, memory and an MCP server | [docs.rs/cloak-agents](https://docs.rs/cloak-agents/latest/cloak_agents/) |
 | `cloak-code` | The `cloak code` coding agent, as a program with its parts documented | [docs.rs/cloak-code](https://docs.rs/cloak-code/latest/cloak_code/) |
+| `cloak-computer` | Computer use for agents: actions read from Anthropic's and OpenAI's shapes, screenshots scaled for models, a sandboxed virtual display, X11 and Wayland screens, the live view | [docs.rs/cloak-computer](https://docs.rs/cloak-computer/latest/cloak_computer/) |
 | `cloak-curl`, `cloak-tunnel`, `cloak-vpn` | The command line tools, callable as libraries (`main_from`) | [cloak-curl](https://docs.rs/cloak-curl/latest/cloak_curl/), [cloak-tunnel](https://docs.rs/cloak-tunnel/latest/cloak_tunnel/), [cloak-vpn](https://docs.rs/cloak-vpn/latest/cloak_vpn/) |
 
 This page is the tour of `cloak-reqwest`.
@@ -12202,6 +12406,8 @@ reply codes from the internal proxy.
 | | `tor` | off | The relay and web tools over Tor when no VPN is set up | Rust only |
 | `cloak-code` | `tor` | on | Cloud models and commands' traffic over Tor when no VPN is set up | Rust only |
 | | `tor-pt` | off (on in release builds) | `--tor-transport` | Rust only |
+| `cloak-computer` | `x11` | on | Screens and input on X11 (x11rb): the virtual display and your own | Rust only |
+| | `portal` | on | Your own Wayland desktop through the desktop portal (zbus) | Rust only |
 | `cloak-curl` | `impersonate` | off | Browser fingerprints | CMake, Clang; NASM on Windows |
 | | `tor` | off | `--tor`, `--tor-bridge` | Rust only |
 | | `tor-pt` | off | `--tor-transport` | Rust only |
@@ -12316,6 +12522,8 @@ libclang-dev`.
 | | `tor` | off | The relay and the web tools over Tor when no VPN is set up |
 | `cloak-code` | `tor` | on | Cloud models and commands' traffic over Tor when no VPN is set up |
 | | `tor-pt` | off | `--tor-transport` (on in release builds) |
+| `cloak-computer` | `x11` | on | Screens and input on X11 (pure Rust; Xvfb is found at run time) |
+| | `portal` | on | Your own Wayland desktop through the desktop portal |
 | `cloak-reqwest` | `cli`, `keychain`, `tor`, `impersonate` | off | See [library.md](https://github.com/super-msv/cloak-rs/blob/main/docs/library.md#feature-flags) |
 | `cloak-policy` | `cli` | off | clap options for blocking |
 | `cloak-py` | `tor` | on | Messaging, `cloak.fetch` and `cloak.search` over Tor when no VPN is set up |
@@ -12717,6 +12925,7 @@ short of room, a restore, or a crash while collecting.
 | cloak-code: under `--max-egress-bytes`, what leaves (model request bodies plus tools' sends, subagents' included) never passes the budget by more than one request; no model request goes that would pass it, and the turn ends with `max_egress` whenever something was held back | `egress_budget_respected` | `code_budget` |
 | cloak-code: a subagent that read untrusted content taints its parent when its report comes back, and the report is marked untrusted | `subagent_taint_propagates` | `code_subagents` |
 | cloak-code: a background session never runs a tool without the permission decision a foreground one would get: asked, offered "don't ask again" and let through exactly alike; an answer the terminal's picker wouldn't offer is refused; a question nobody answers never lets the call run | `background_same_permissions` | `code_background` |
+| cloak-code: computer use never touches your own desktop (no screenshot sent, no input) before you said yes to the question naming the provider, unless `real_desktop = "allow"`; never with `"never"` or in plan mode; a screenshot sent taints the session; no request carries more screenshots than are kept, each beside its own call's result, and none to a model without vision | `real_desktop_only_when_allowed`, `screen_untrusted`, `screenshots_trimmed` | `code_computer` |
 | cloak-code: an image reaches the model only as pixels (PNG or JPEG with no EXIF, GPS, XMP, ICC, text chunks or comments, no byte of what was planted in them), within the size caps; a model without vision gets none | `images_sent_without_metadata` | `code_images` |
 | cloak-code: the redaction count shown is exactly the secret values replaced in tool output; bytes and requests shown per provider are what the audit log recorded | `redactions_counted`, `traffic_matches_log` | `code` |
 | cloak-code: in offline mode nothing goes anywhere but this machine: no model call, web tool, command's, MCP server's or hook's connection is let through to the local network or beyond (the audit logs hold no such entry), no hook runs where its network isn't enforced, and an allowed port on this machine stays reachable | `offline_nothing_leaves` | `code_privacy` |
@@ -13368,6 +13577,88 @@ Source: https://github.com/super-msv/cloak-rs/blob/main/CHANGELOG.md
 What changed in each release of cloak, newest first. Every crate, the
 Python package and the desktop app share one version number.
 
+## 0.8.3 (2026-12-21)
+
+- **Computer use** ([computer.md](https://github.com/super-msv/cloak-rs/blob/main/docs/computer.md)): with `cloak code
+  --computer`, any model can see a screen and drive its mouse and
+  keyboard.
+  - By default a **sandboxed virtual desktop** of its own (Linux, with
+    Xvfb or Xephyr): a browser on its own display, its apps in the full
+    sandbox with none of your files, their connections only through a
+    proxy that follows the session's egress policy over the VPN or Tor.
+  - `--computer browser`: the private headless browser only, on any
+    system with Chrome or Chromium.
+  - `--computer desktop`: your own screen (X11; Wayland through the
+    desktop portal on GNOME and KDE, or the compositor's own protocols on
+    Hyprland, Sway, river and Wayfire), only after you say yes each
+    session, told that every screenshot goes to the model's provider. `[computer] real_desktop =
+    "allow"` skips the question for unattended runs, `"never"` refuses it.
+  - Anthropic's models get Anthropic's own computer tool, OpenAI's
+    `computer-use-preview` its own through the Responses API (nothing
+    stored at OpenAI; its safety checks ask you), every other model a
+    `computer` function tool with the same actions. Screenshots are scaled
+    to 1280×800 and clicks scaled back; only the last few are sent again.
+  - The screen counts as untrusted content, and text typed into the
+    sandbox goes through the exfiltration guard.
+  - `/computer` shows it, switches, pauses, stops or turns it off;
+    `[computer]` in your own `code.toml` sets the defaults.
+- **`cloak mcp --computer`**: the same sandboxed desktop as an MCP tool,
+  for any client, with screenshots as image content; its connections
+  follow the agent's profile.
+- **Desktop app:** a running agent's computer shows in the sidebar: watch
+  its screen live, pause the model, take over with your own clicks and
+  keys.
+
+- **Desktop app:** delete a message, from your history or (your own) for
+  everyone: the contact's or group's app takes it out of theirs. Only the
+  sender's own messages can go that way. Older versions ignore it.
+- **Messaging:** two contacts meet again when one side vanished without
+  the relay knowing (Ctrl-C, a closed chat, a crash): its leftover
+  waiting connection kept the meeting place taken for up to 10 minutes,
+  so `send --wait`, `receive --from` and chats took minutes to connect.
+  A pairing nobody answers in 20 seconds is let go, a taken meeting
+  place is asked for less and less often, and connections close before
+  cloak exits.
+- **VPN:** a server that doesn't answer the handshake is skipped under all
+  its routes at once (a dead multihop entry cost 5 seconds per exit
+  behind it).
+- **Messaging:** `cloak chat NAME`, `receive --from`, `send --to` and the
+  desktop app get going in seconds instead of up to a minute or more:
+  - the VPN tunnels of every mailbox to be opened (and of the meeting
+    channels) come up all at once beforehand, so opening mailboxes one at
+    a time, with pauses, doesn't wait on a tunnel each (the relay sees
+    nothing of it; the pauses stay).
+  - `cloak chat NAME` comes up as soon as it knows whether they're online
+    (it looks for them and watches their mailbox at once), and what they
+    left shows up on the screen as it's collected, once: it was collected
+    twice before the screen came up. While the chat is on, only today's
+    mailbox is looked at when the relay says something came.
+  - `cloak receive --from NAME` takes a sender who's waiting
+    (`send --wait`) first, and collects what they left after it: an old
+    item in the mailbox used to end it, leaving the sender waiting. With
+    nothing either way, it collects while it waits on the meeting channel.
+  - `cloak send --to NAME` of something bigger than a mailbox takes, to
+    someone offline, waits for them (as `--wait` does) and says so,
+    instead of failing.
+  - A VPN server that didn't answer is remembered for a few minutes in
+    the cache folder (its address and public key only), so the next
+    command skips it at once instead of waiting for its handshake again.
+  - The desktop app warms every mailbox's tunnel at once on a full check,
+    and when the relay says something came, looks only in that contact's
+    recent mailboxes.
+  - `-v` shows seconds since the start on each line, to see where the
+    time goes.
+- **cloak-send (library):** `mailbox::collect_with` with `Options`
+  (`recent`: only the mailboxes that can still get something; `stop`: a
+  `Stop` that ends a collect between items, never halfway through one),
+  `mailbox::prepare`, `net::prepare_channels`. `Link::wait_for` looks for
+  a waiting sender first and returns `Incoming { left, live, more }`
+  (both, when there's both), and takes a `waiting` callback.
+
+- **cloak:** `cloak desktop` opens the desktop app (from `CLOAK_DESKTOP`,
+  next to `cloak`, on your `PATH`, or where its installers put it), or
+  says how to get it.
+
 ## 0.8.2 (2026-12-19)
 
 - **cloak code:** `ask_timeout = "5m"` in code.toml (or `--ask-timeout
@@ -13731,6 +14022,266 @@ the VPN.
 - The website moves to cloak-rs.com, with a new look
 
 ## 0.2.0 (2026-12-17)
+
+==============================================================================
+
+Source: https://github.com/super-msv/cloak-rs/blob/main/docs/computer.md
+
+# Computer use
+
+A model that sees a screen and drives the mouse and keyboard: it clicks
+through a web app, fills in a form, checks how your site looks. cloak
+gives any model in [cloak code](https://github.com/super-msv/cloak-rs/blob/main/docs/code.md) a `computer` tool, and any MCP
+client one through [`cloak mcp --computer`](https://github.com/super-msv/cloak-rs/blob/main/docs/agents.md#computer-use). It
+works on a **sandboxed desktop of its own** by default, with its own
+display, its own browser, and every connection through cloak. Your own
+screen is used only when you allow it, each session.
+
+```sh
+cloak code --computer                 # a sandboxed virtual desktop (Linux, needs Xvfb)
+cloak code --computer browser         # the private headless browser only (needs Chrome or Chromium)
+cloak code --computer desktop         # your own screen: asks first
+cloak mcp --computer                  # the sandboxed desktop, for any MCP client
+```
+
+In a session, `/computer` says where it is and lets you switch (`/computer
+sandbox|browser|desktop`), pause the model (`/computer pause`, `resume`),
+stop the desktop (`stop`) or take the tool away (`off`, `on`). The
+[desktop app](https://github.com/super-msv/cloak-rs/blob/main/docs/desktop.md#an-agents-computer-live) shows the screen live,
+pauses the model and lets you take over.
+
+## Where it runs
+
+| | `sandbox` (default) | `browser` | `desktop` |
+|---|---|---|---|
+| What the model sees | a virtual X display of its own, with a browser | one page of the private headless browser | your own screen |
+| Systems | Linux | Linux, macOS, Windows | Linux (X11; Wayland: GNOME and KDE through the desktop portal, Hyprland, Sway, river and Wayfire directly) |
+| Needs | Xvfb (or Xephyr), Chrome or Chromium, the full sandbox | Chrome, Chromium, Edge or Brave | your permission, each session |
+| Its network | only through a proxy of its own: the session's egress policy, over the VPN or Tor | cloak code's proxy, each site apart, as the [browser tools](https://github.com/super-msv/cloak-rs/blob/main/docs/code.md#the-browser) | yours (it's your desktop) |
+| Your files | none: an empty home, a throwaway profile | none | everything on screen |
+| Live view | yes | yes | no |
+
+### The sandboxed desktop
+
+1. A virtual X server starts on a free display number: Xvfb if you have
+   it, else Xephyr (`[computer] server` picks). It listens on its own
+   socket only (`-nolisten tcp`), and only holders of its own random
+   cookie may connect.
+2. Its apps start in cloak code's full sandbox, each with a policy of its
+   own:
+   - its only writable folder is a throwaway one (the browser's profile);
+   - your home is replaced by an empty one;
+   - its only window system is that display (its socket and cookie): never
+     your Wayland or X11 session, so it can't see or type into your apps;
+   - its network reaches only a proxy started for the desktop. That proxy
+     decides every connection by the session's egress policy (profiles,
+     approvals, `web(domain:...)` rules), sends it over the session's route
+     (VPN, multihop, Tor) and logs it as `computer`. No name is looked up
+     on this machine.
+3. cloak code connects to the display with the cookie, takes screenshots
+   and sends input (XTEST), all in pure Rust.
+4. When the session ends (or `/computer stop`), the apps are killed, then
+   the display, then its folder is deleted.
+
+The default app is `browser`: a Chrome or Chromium of yours, with a
+throwaway profile and cloak's private flags (no QUIC, no prefetching, no
+background traffic, no lookups of its own), in a window the size of the
+display. `[computer] apps` can start other programs too, each run by the
+shell in the same sandbox.
+
+It needs the full sandbox (Linux namespaces): that's what holds its
+network to the proxy. Where the sandbox is restricted or off, it doesn't
+start, and says to use `--computer browser`.
+
+Without Xvfb it says how to install it:
+
+| System | Command |
+|---|---|
+| Arch | `sudo pacman -S xorg-server-xvfb` |
+| Debian, Ubuntu | `sudo apt install xvfb` |
+| Fedora | `sudo dnf install xorg-x11-server-Xvfb` |
+| openSUSE | `sudo zypper install xorg-x11-server-Xvfb` |
+
+### The browser-only sandbox
+
+Needs no display server: the computer is the session's private headless
+browser (the one the [browser tools](https://github.com/super-msv/cloak-rs/blob/main/docs/code.md#the-browser) drive), its page
+the screen. Screenshots come from the browser and input goes as DevTools
+input events, so everything the browser tools promise holds: a new
+profile each session, each site in a context of its own with its own
+circuit, every connection through cloak's proxy and the egress policy, a
+link to another site stopped. There's no address bar: the model opens
+pages with `browser_navigate` (which asks like `web_fetch`).
+
+### Your own desktop
+
+`--computer desktop` (or `/computer desktop`) lets the model see and
+drive your own screen:
+
+- **X11**: directly.
+- **GNOME, KDE**: through the desktop portal (RemoteDesktop for input,
+  Screenshot for pictures), so your desktop asks you too, in its own
+  dialog.
+- **Hyprland, Sway, river, Wayfire** and other wlroots-style compositors,
+  whose portals can't control the screen: through the compositor's own
+  protocols, the way `grim` and `wtype` work (screen copying, a virtual
+  pointer, a virtual keyboard with a keymap of its own, so your keyboard
+  layout is untouched). These compositors don't ask anything themselves:
+  cloak's question is the only gate. On several monitors the biggest is
+  used; `[computer] monitor = "DP-1"` picks another (`hyprctl monitors`
+  or `swaymsg -t get_outputs` lists the names).
+
+Nothing to install for any of them. On macOS and Windows it isn't there
+yet: use `--computer browser`.
+
+The first use each session asks you, and says what it means: **every
+screenshot goes to the model's provider**, whatever is on your screen
+(messages, documents, passwords shown), and it can type and click
+anywhere. A yes holds for that session; switching away and back asks
+again. Typing on your own desktop counts as risky, so once the session
+has read untrusted content it asks each time too.
+
+For runs you set up to go unattended, `[computer] real_desktop =
+"allow"` skips the question, and `"never"` refuses your desktop
+altogether (whatever `--computer` says). A project's `.cloak/code.toml`
+can't set either: `[computer]` is yours only.
+
+## How models use it
+
+One set of actions, whatever the model:
+
+| Action | What it does |
+|---|---|
+| `screenshot` | the screen now |
+| `left_click`, `right_click`, `middle_click`, `double_click`, `triple_click` | at `coordinate` [x, y] (or where the pointer is); `text` holds modifiers (`shift`) |
+| `mouse_move` | moves the pointer |
+| `left_click_drag` | from `start_coordinate` to `coordinate` |
+| `left_mouse_down`, `left_mouse_up` | for drags in steps |
+| `scroll` | `scroll_direction` (up, down, left, right), `scroll_amount` steps |
+| `type` | types `text` |
+| `key` | presses keys: `ctrl+l`, `Return`, `ctrl+shift+t` (xdotool names) |
+| `hold_key` | holds keys for `duration` seconds |
+| `wait` | waits `duration` seconds (30 at most), then a screenshot |
+| `cursor_position` | where the pointer is |
+| `zoom` | a `region` [x1, y1, x2, y2] at full resolution, to read small print |
+| `describe` | the screen as text, where it can: the page's text and elements in the browser-only sandbox |
+
+The model sees a fixed-size screen (1280×800 unless you set `[computer]
+width` and `height`, up to 1920×1200). A bigger or differently shaped
+screen is scaled to fit inside it, keeping its shape (with bars at the
+edges), and the model's coordinates are scaled back, so a click lands
+where it pointed whatever your screen's size.
+
+- **Anthropic's models** get Anthropic's own computer tool
+  (`computer_20251124`, with zoom, for Opus 4.5 and newer and Sonnet 4.6
+  and newer; `computer_20250124` before), with its beta header. The
+  screenshot goes inside the tool's result.
+- **OpenAI's computer-use model** (`computer-use-preview`) gets OpenAI's
+  own `computer_use_preview` tool, through the Responses API, with
+  nothing stored at OpenAI (`store: false`; its reasoning comes back
+  encrypted and goes with the next request). When OpenAI flags an action
+  (a page that seems to be steering the model, a sensitive site), the
+  computer tool asks you first, and the action is sent as acknowledged
+  only after a yes.
+- **Every other model** gets an ordinary `computer` function tool with the
+  same actions. Screenshots go in the tool's result where the API takes
+  images there, and in the next message where it doesn't (Chat
+  Completions).
+- **Models that don't take images** are told so, and pointed at
+  `describe`.
+
+`[computer] native = false` gives Anthropic's and OpenAI's models the
+function tool instead.
+
+Only the latest screenshots are sent again (3 unless `[computer]
+keep_screenshots` says otherwise); older ones become a line of text, so a
+long session doesn't fill the context with pictures.
+
+## What holds
+
+- **The screen is untrusted.** What it shows is someone else's words: the
+  first screenshot marks the session as having read untrusted content
+  (`/taint` shows it), so risky actions ask afterwards, as after a web
+  page.
+- **Typing into the sandbox goes through the guard.** Text the model types
+  into the sandboxed desktop or browser may end up in a page's form, so
+  it's checked like anything sent out: the egress policy, and the
+  exfiltration guard's question if it looks like your data.
+- **Permissions.** The tool is of the *other* kind: ask mode asks before
+  each action, auto mode allows them, plan mode refuses. `/permissions`
+  rules (`computer`) work as for any tool. Every question respects
+  `ask_timeout`.
+- **Offline mode** refuses the sandboxed computers (their apps reach the
+  internet).
+- **Pause and take over.** `/computer pause`, or the desktop app's Pause,
+  holds the model's next action until you resume; while it's paused you
+  can drive the screen yourself.
+- **What's kept.** Screenshots are part of the session like any image
+  (encrypted with it, removed with it); nothing else is written outside
+  the desktop's throwaway folder.
+
+## Settings
+
+```toml
+[computer]
+mode = "sandbox"             # off (default), sandbox, browser or desktop
+real_desktop = "ask"         # your own screen: ask (once a session), allow, never
+# monitor = "DP-1"          # your own screen's monitor on Hyprland, Sway... (unset: the biggest)
+width = 1280                 # the screen the model sees
+height = 800
+apps = ["browser"]           # what the sandboxed desktop starts
+# server = "xvfb"            # or xephyr
+# browser = "/usr/bin/chromium"
+native = true                # the provider's own computer tool where it has one
+# jpeg_quality = 80          # screenshots as JPEG (unset: PNG)
+keep_screenshots = 3
+live_view = true             # watch, pause and take over in the desktop app
+```
+
+`--computer` overrides `mode` for a run (`--computer off` too).
+
+## The live view
+
+Each running computer (except your own desktop) offers a live view: a
+Unix socket in `$XDG_RUNTIME_DIR/cloak/computer/` only you can open
+(sandboxed commands can't reach it), with a small JSON file beside it
+saying what it is. The [desktop app](https://github.com/super-msv/cloak-rs/blob/main/docs/desktop.md#an-agents-computer-live)
+lists them in its sidebar: Watch shows the screen a few times a second,
+Pause holds the model, Take over pauses it and sends your clicks, scrolls
+and keys.
+
+The protocol is JSON, one message a line, so any program of yours can be
+a viewer:
+
+```text
+→ {"op": "watch", "fps": 3}
+← {"type": "info", "label": "a sandboxed desktop (Xvfb :12)", "kind": "sandbox", "agent": "cloak code", "width": 1280, "height": 800}
+← {"type": "frame", "media_type": "image/jpeg", "data": "…", "paused": false, "last": "left_click (640, 400)"}
+→ {"op": "pause"}
+← {"type": "state", "paused": true}
+→ {"op": "input", "events": [{"type": "click", "x": 640, "y": 400}, {"type": "text", "text": "hello"}]}
+→ {"op": "resume"}
+```
+
+## For contributors
+
+The design, in the code:
+
+- `crates/cloak-computer`: the actions and their parsing (Anthropic's and
+  OpenAI's shapes), key names, scaling, the `Screen` trait and its
+  backends (X11 over x11rb, the Wayland portal over zbus, wlroots-style
+  compositors over wayland-client, a fake for tests), the virtual display launcher, and the live view. Pure Rust:
+  Xvfb is a program found at run time, never built against.
+- `crates/cloak-code/src/computer/`: the tool, the sandboxed desktop
+  (`desktop.rs`), the browser-only screen (`browser.rs`), and the MCP
+  tool (`mcp.rs`).
+- `crates/cloak-code/src/model/anthropic.rs` and `responses.rs`: the
+  providers' own computer tools.
+- `desktop/src/live.rs` and `desktop/ui/app.js`: the live view.
+
+Not there yet: an accessibility-tree description (AT-SPI) of the
+sandboxed desktop and your own (`describe` says it can't), your own
+desktop on macOS and Windows, and the sandboxed desktop outside Linux.
 
 ==============================================================================
 
@@ -14491,6 +15042,58 @@ cloak-code -p --output-format stream-json --max-turns 20 --max-egress-bytes 2M \
 
 Colours and the logo are shared with `cloak chat` and `cloak-vpn monitor`
 (`cloak_reqwest::style`).
+
+==============================================================================
+
+Source: https://github.com/super-msv/cloak-rs/blob/main/crates/cloak-computer/README.md
+
+# cloak-computer
+
+Computer use for agents, privately. A model looks at a screen and drives
+it with the mouse and keyboard; this crate is the part of
+[cloak](https://cloak-rs.com) that does it without handing over your
+computer:
+
+- **A sandboxed desktop by default**: a virtual X display of its own
+  (Xvfb, or Xephyr to watch it in a window), whose apps run in cloak
+  code's sandbox (none of your files, the network only through cloak's
+  VPN or Tor, every connection in the audit log). Without Xvfb, a
+  browser-only sandbox: cloak code's private headless browser.
+- **Your own desktop only when you allow it**: X11 directly; Wayland
+  through the xdg-desktop-portal on GNOME and KDE (the compositor asks you
+  to share the screen and allow control), or through the compositor's own
+  protocols on Hyprland, Sway, river and Wayfire (feature `wlr`).
+- **One action vocabulary** (`screenshot`, `left_click`, `type`, `key`,
+  `scroll`, `left_click_drag`, `zoom`...), read from Anthropic's computer
+  tool, OpenAI's computer-use tool, or a plain `computer` function tool
+  for any other model.
+- **Screenshots scaled** to the model's display (1280×800 by default,
+  the screen's shape kept), and its coordinates mapped back.
+- **A live view** for a person: watch, pause, take over (cloak's desktop
+  app speaks its protocol).
+
+Nothing extra is needed to build it: x11rb and zbus are pure Rust. At run
+time the sandboxed desktop needs Xvfb (or Xephyr) installed, and says how
+to install it if it isn't.
+
+```rust
+# #[tokio::main(flavor = "current_thread")] async fn main() -> Result<(), String> {
+use std::sync::Arc;
+use cloak_computer::{Action, Computer, FakeScreen, Options};
+
+// A test screen; a real one is a virtual display (`virt`), your X11
+// session or the portal (`real_desktop`).
+let screen = Arc::new(FakeScreen::new(1920, 1080));
+let computer = Computer::new(screen, Options::default());
+let action = Action::parse(&serde_json::json!({"action": "screenshot"}))?;
+let out = computer.run(&action).await?;
+let shot = out.shot.expect("a screenshot");
+assert_eq!((shot.width, shot.height), (1280, 800));
+# Ok(()) }
+```
+
+See [docs/computer.md](https://github.com/super-msv/cloak-rs/blob/main/docs/computer.md)
+for the design and how cloak code (`--computer`) and `cloak mcp` use it.
 
 ==============================================================================
 

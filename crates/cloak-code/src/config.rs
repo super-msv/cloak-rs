@@ -698,6 +698,10 @@ pub struct Config {
     /// The browser tools. Only your own code.toml can set them.
     #[serde(default)]
     pub browser: BrowserConfig,
+    /// Computer use (the `computer` tool). Only your own code.toml can
+    /// set it.
+    #[serde(default)]
+    pub computer: ComputerConfig,
     /// How the prompt edits: `normal` (readline's keys) or `vim`. `/vim`
     /// switches and saves it.
     pub editor_mode: Option<String>,
@@ -733,7 +737,105 @@ impl BrowserConfig {
                 .map(|p| PathBuf::from(crate::tools::expand_home(&p.to_string_lossy()))),
             local_ports: self.local_ports.clone(),
             timeout: std::time::Duration::from_secs(self.timeout.unwrap_or(30).clamp(1, 600)),
+            viewport: None,
         }
+    }
+}
+
+/// Computer use: `[computer]` (see [`crate::computer`]).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ComputerConfig {
+    /// `off` (the default), `sandbox` (a virtual desktop of its own,
+    /// Linux), `browser` (the private headless browser) or `desktop`
+    /// (your own screen, asked first). `--computer` overrides it.
+    pub mode: Option<String>,
+    /// The display's width the model is shown (default 1280; a bigger
+    /// screen is scaled down to it, and the model's clicks back up).
+    pub width: Option<u32>,
+    /// Its height (default 800).
+    pub height: Option<u32>,
+    /// The sandboxed desktop's X server: `xvfb` or `xephyr` (unset:
+    /// whichever is installed, Xvfb first).
+    pub server: Option<String>,
+    /// What the sandboxed desktop starts: `browser` (Chrome or Chromium
+    /// with a throwaway profile) and commands, run in the sandbox
+    /// (default `["browser"]`).
+    pub apps: Option<Vec<String>>,
+    /// The browser for it (unset: `[browser] path`, `CLOAK_CODE_BROWSER`,
+    /// else the first found).
+    pub browser: Option<PathBuf>,
+    /// Your own desktop: `ask` (the first use each session, the default),
+    /// `allow` (no question, for runs you set up to go unattended), or
+    /// `never`.
+    pub real_desktop: Option<String>,
+    /// Your own desktop's monitor, by name (`DP-1`), where cloak drives
+    /// the compositor itself (Hyprland, Sway, river, Wayfire); unset: the
+    /// biggest. GNOME and KDE ask in their own dialog.
+    pub monitor: Option<String>,
+    /// Offer it as the provider's own computer tool where there is one
+    /// (Anthropic's; OpenAI's computer-use model), else as a function
+    /// (default true).
+    pub native: Option<bool>,
+    /// Screenshots as JPEG of this quality, 1 to 100 (unset: PNG).
+    pub jpeg_quality: Option<u8>,
+    /// How many of the latest screenshots are sent to the model again
+    /// (default 3; older ones are left out of the context).
+    pub keep_screenshots: Option<usize>,
+    /// Let cloak's desktop app watch it live, pause it and take over
+    /// (default true; never your own desktop).
+    pub live_view: Option<bool>,
+}
+
+impl ComputerConfig {
+    /// The settings, with `--computer`'s mode over `mode` (`off`: none);
+    /// None when it's off. `browser_path` is `[browser] path`.
+    pub fn settings(
+        &self,
+        flag: Option<&str>,
+        browser_path: Option<&Path>,
+    ) -> Result<Option<crate::computer::Settings>, String> {
+        use crate::computer::{Mode, RealDesktop, Settings};
+        let mode = match flag.or(self.mode.as_deref()).map(str::trim) {
+            None | Some("off" | "false" | "") => return Ok(None),
+            Some(m) => Mode::parse(m).ok_or_else(|| {
+                format!("computer mode `{m}`: it's sandbox, browser, desktop or off")
+            })?,
+        };
+        let d = Settings::default();
+        let (mw, mh) = cloak_computer::frame::MAX_SIZE;
+        let width = self.width.unwrap_or(d.size.0);
+        let height = self.height.unwrap_or(d.size.1);
+        if !(200..=mw).contains(&width) || !(200..=mh).contains(&height) {
+            return Err(format!(
+                "[computer] width and height: from 200 to {mw}×{mh}, not {width}×{height}"
+            ));
+        }
+        let real_desktop = match self.real_desktop.as_deref() {
+            None => RealDesktop::Ask,
+            Some(r) => RealDesktop::parse(r).ok_or_else(|| {
+                format!("[computer] real_desktop = \"{r}\": it's ask, allow or never")
+            })?,
+        };
+        if let Some(q) = self.jpeg_quality
+            && !(1..=100).contains(&q)
+        {
+            return Err(format!("[computer] jpeg_quality = {q}: from 1 to 100"));
+        }
+        let expand = |p: &Path| PathBuf::from(crate::tools::expand_home(&p.to_string_lossy()));
+        Ok(Some(Settings {
+            mode,
+            size: (width, height),
+            server: self.server.clone(),
+            monitor: self.monitor.clone(),
+            apps: self.apps.clone().unwrap_or(d.apps),
+            real_desktop,
+            native: self.native.unwrap_or(true),
+            jpeg: self.jpeg_quality,
+            keep_screenshots: self.keep_screenshots.unwrap_or(d.keep_screenshots).max(1),
+            live_view: self.live_view.unwrap_or(true),
+            browser: self.browser.as_deref().or(browser_path).map(expand),
+        }))
     }
 }
 
@@ -1517,6 +1619,27 @@ enabled = false
 # Where the sandbox can't hold its network to the proxy (Windows, no
 # sandbox), it starts only as commands do: with cloak's system-wide VPN up,
 # or with --direct-commands.
+
+# Computer use: the model sees a screen and drives the mouse and keyboard.
+# --computer [sandbox|browser|desktop|off] and /computer override `mode`.
+[computer]
+# mode = "off"               # sandbox: a virtual desktop of its own (Linux,
+#                            #   needs Xvfb or Xephyr), its apps sandboxed,
+#                            #   their traffic through cloak's proxy;
+#                            # browser: the private headless browser only;
+#                            # desktop: your own screen (asks first)
+# real_desktop = "ask"       # your own screen: ask (once a session), allow
+#                            # (unattended runs), or never
+# monitor = "DP-1"           # your own screen's monitor on Hyprland, Sway and
+#                            #   the like (unset: the biggest)
+# width = 1280               # the screen the model sees (yours is scaled)
+# height = 800
+# apps = ["browser"]         # what the sandboxed desktop starts
+# server = "xvfb"            # or xephyr
+# native = true              # the provider's own computer tool where it has one
+# jpeg_quality = 80          # screenshots as JPEG (unset: PNG)
+# keep_screenshots = 3       # screenshots the model is sent again
+# live_view = true           # watch, pause and take over in cloak's desktop app
 
 # Notifications when a turn ends or a question waits and the terminal
 # isn't in front (or, where it can't say, after `after` seconds). They

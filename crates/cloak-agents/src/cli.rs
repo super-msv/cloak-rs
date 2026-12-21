@@ -224,7 +224,15 @@ pub struct McpArgs {
     /// up and printed).
     #[arg(long, value_name = "PORT")]
     http: Option<u16>,
+    /// Add the computer tool: a sandboxed virtual desktop of its own
+    /// (Linux, with Xvfb or Xephyr) the client's model sees and drives,
+    /// its apps' traffic through your VPN and the agent's profile. Never
+    /// your own desktop.
+    #[arg(long)]
+    computer: bool,
 }
+
+pub use crate::tool::{Extra, ExtraTools};
 
 #[derive(Parser)]
 #[command(
@@ -262,20 +270,35 @@ pub fn main_from(args: Vec<OsString>) -> ExitCode {
         Err(e) => e.exit(),
     };
     if let Command::Mcp(m) = cli.command {
-        return mcp(m);
+        return mcp(m, no_extra());
     }
     finish("cloak agent", run(cli.command))
 }
 
 /// `cloak mcp …`: `args[0]` is the program's name.
 pub fn mcp_main(args: Vec<OsString>) -> ExitCode {
+    mcp_main_with(args, no_extra())
+}
+
+/// No extra tools: `--computer` says where it is.
+fn no_extra() -> ExtraTools {
+    Box::new(|e: &Extra| {
+        if e.computer {
+            return Err("the computer tool isn't in this program: it's in `cloak mcp`".into());
+        }
+        Ok(Vec::new())
+    })
+}
+
+/// `cloak mcp …`, with `extra` adding tools (see [`ExtraTools`]).
+pub fn mcp_main_with(args: Vec<OsString>, extra: ExtraTools) -> ExitCode {
     match McpCli::try_parse_from(args) {
-        Ok(c) => mcp(c.args),
+        Ok(c) => mcp(c.args, extra),
         Err(e) => e.exit(),
     }
 }
 
-fn mcp(args: McpArgs) -> ExitCode {
+fn mcp(args: McpArgs, extra: ExtraTools) -> ExitCode {
     // Before any thread: the VPN settings, for sending.
     for w in cloak_reqwest::envfile::load_default() {
         eprintln!("cloak mcp: {w}");
@@ -294,16 +317,27 @@ fn mcp(args: McpArgs) -> ExitCode {
         let dir = settings()?;
         let agent = args.agent.clone();
         let link = Arc::new(crate::link::DefaultLink::new());
-        let server = crate::mcp::Server::new(Registry::with_groups(&groups), move |confirm| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut registry = Registry::with_groups(&groups);
+        let more = {
+            let _rt = rt.enter();
+            extra(&Extra {
+                agent: args.agent.clone(),
+                computer: args.computer,
+            })?
+        };
+        for t in more {
+            registry.add(t);
+        }
+        let server = crate::mcp::Server::new(registry, move |confirm| {
             let egress = Egress::new(&dir, Arc::new(Session::new(&agent)))?;
             Ok(Context::new(egress)
                 .with_confirm(confirm)
                 .with_link(link.clone()))
         });
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
         match args.http {
             None => rt.block_on(server.serve_stdio()).map_err(|e| e.to_string()),
             Some(port) => rt.block_on(async {

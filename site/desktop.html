@@ -67,7 +67,7 @@
 </section>
 
 <nav class="toc" aria-label="On this page"><div class="wrap"><b>On this page</b>
-  <a href="#messages">Messages</a><a href="#vpn">The VPN</a><a href="#blocked">When it blocks</a><a href="#settings">Settings</a><a href="#keeps">What it keeps</a>
+  <a href="#messages">Messages</a><a href="#vpn">The VPN</a><a href="#blocked">When it blocks</a><a href="#settings">Settings</a><a href="#computer">Agents' computers</a><a href="#keeps">What it keeps</a>
 </div></nav>
 
 <section class="band" id="messages">
@@ -78,7 +78,7 @@
       <p class="lede">It uses the same contacts, groups and settings folder as <code>cloak</code>, so everything on the <a href="messaging.html">messaging page</a> works here too.</p>
     </div>
     <div class="bento">
-      <div class="panel c2"><span class="tag">conversations</span><h3>Talk</h3><p>Contacts and groups, threads, reactions and search. Pictures and videos shown in place. Drag and drop to send.</p></div>
+      <div class="panel c2"><span class="tag">conversations</span><h3>Talk</h3><p>Contacts and groups, threads, reactions and search. Pictures and videos shown in place. Drag and drop to send. Delete a message from your history, or one of yours for everyone: their app takes it out of theirs.</p></div>
       <div class="panel c2"><span class="tag">codes</span><h3>Meet</h3><p>Codes for files, chats and pairing, for people who aren't contacts yet. Sharing a port, sealing files, linking devices.</p></div>
       <div class="panel c2"><span class="tag">marks</span><h3>Know</h3><p>An open lock on items that weren't forward secret, "sender unverified" where it applies, and "some messages may be missing" when a numbered item never arrived.</p></div>
       <div class="panel c3"><span class="tag">notifications</span><h3>Who, never what</h3><p>Notifications name the sender, never the content. It keeps running in the tray after the window closes, so it keeps receiving, and can start at login.</p></div>
@@ -153,20 +153,36 @@
   </div>
 </section>
 
-<section class="band" id="keeps">
+<section class="band" id="computer">
+  <div class="wrap">
+    <div class="head">
+      <span class="kicker">An agent's computer, live</span>
+      <h2 data-decode>Watch it work. <em>Take the wheel.</em></h2>
+      <p class="lede">When <a href="code.html#computer">cloak code</a> or <code>cloak mcp --computer</code> runs a computer for a model, it shows in the sidebar. Watch its screen live, pause the model, or take over with your own mouse and keys.</p>
+    </div>
+    <div class="bento">
+      <div class="panel c2"><span class="tag">Watch</span><h3>Its screen, live</h3><p>A few pictures a second of what the model sees, with its last action.</p></div>
+      <div class="panel c2"><span class="tag">Pause</span><h3>The model waits</h3><p>Its next action holds until you resume.</p></div>
+      <div class="panel c2"><span class="tag">Take over</span><h3>Your hands</h3><p>Clicks, scrolling and keys go to that screen, with the model paused.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band band-raise" id="keeps">
   <div class="wrap doc">
     <div class="head">
       <span class="kicker">What it keeps</span>
       <h2 data-decode>Your history, <em>encrypted, or nothing.</em></h2>
     </div>
     <div class="prose">
-      <p>Message history is kept on the device in cloak's encrypted vault, under a key of its own derived from the vault's key in your system's keychain. If it can't be opened, the app keeps nothing and says why, instead of quietly starting over. Disappearing messages are deleted from it when they're due. Turn history off and nothing is kept.</p>
+      <p>Message history is kept on the device in cloak's encrypted vault, under a key of its own derived from the vault's key in your system's keychain. If it can't be opened, the app keeps nothing and says why, instead of quietly starting over. Disappearing messages are deleted from it when they're due. Delete any message yourself with the trash button beside it, or right-click it. One of yours can go for everyone: the contact's or group's app removes it from their history next time it checks, and only ever removes what its sender sent. Neither reaches a copy someone already made, like a screenshot or a saved file. Turn history off and nothing is kept.</p>
+      <p>Already have the command line? <code>cloak desktop</code> opens the app from a terminal.</p>
       <p>Installers for Linux (.deb, AppImage), macOS (.dmg) and Windows are on <a href="install.html#desktop">the install page</a>. They aren't signed by Apple or Microsoft yet, so your system may warn about an unknown publisher; every file has a signed build attestation and a Sigstore-signed checksum, so you can <a href="install.html#verify">check it</a>.</p>
     </div>
   </div>
 </section>
 
-<section class="band band-raise">
+<section class="band">
   <div class="wrap pager">
     <a href="system-vpn.html"><small>Back</small><b>The system VPN</b></a>
     <a class="next" href="security.html"><small>Next</small><b>Security</b></a>

@@ -7,6 +7,7 @@ mod commands;
 mod core;
 mod idle;
 mod inbox;
+mod live;
 mod lock;
 mod sleep;
 mod tray;
@@ -59,6 +60,7 @@ fn main() -> std::process::ExitCode {
         )
         .setup(|app| {
             vpn::manage(app);
+            app.manage(live::Viewer::default());
             tray::build(app)?;
             // Hidden from screen capture from the start (where the system
             // can) when a passphrase locks the vault.
@@ -89,6 +91,11 @@ fn main() -> std::process::ExitCode {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            live::live_list,
+            live::live_watch,
+            live::live_pause,
+            live::live_input,
+            live::live_close,
             lock::vault_state,
             lock::vault_status,
             lock::vault_unlock,
@@ -127,6 +134,7 @@ fn main() -> std::process::ExitCode {
             commands::seal,
             commands::unseal,
             commands::react,
+            commands::delete_messages,
             commands::save_paste,
             commands::autostart,
             commands::search,

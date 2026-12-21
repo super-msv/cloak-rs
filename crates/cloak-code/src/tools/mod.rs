@@ -262,6 +262,18 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// The display size, if this is the computer tool and the provider
+    /// may offer it as its own computer tool ([`crate::computer`]).
+    fn native_computer(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// How many of its latest screenshots the model is sent again, if
+    /// this is the computer tool.
+    fn keep_screenshots(&self) -> Option<usize> {
+        None
+    }
+
     /// Runs it.
     async fn run(&self, input: Value, ctx: &Context) -> Output;
 }

@@ -150,10 +150,16 @@ Saved plans.pdf from alex, checksum verified.
 alex (3 h ago): plans are in, call me
 ```
 
-- `cloak receive --from alex` collects from one contact, then waits for a
-  live send from them if there was nothing.
+- `cloak receive --from alex` takes a live send from alex if alex is
+  waiting to send (`send --wait`), and collects what alex left (after the
+  live one, if there's both); with nothing either way, it waits for alex.
+  It looks on the meeting channel and in the mailboxes at the same time,
+  each on its own connection.
 - `cloak send --to sam --wait FILE` waits for sam instead of leaving it.
-- Items are up to 32 MB; bigger things need you both online.
+- Items are up to 32 MB; bigger things need you both online: sent
+  `--to` someone offline, it waits for them as with `--wait`, and says so.
+- `cloak chat sam` comes up as soon as it knows whether sam is online;
+  what sam left shows up on it as it's collected.
 - The relay deletes items once collected, or after 7 days.
 - **Mailboxes are best effort.** A mailbox holds up to 64 MB or 100 items:
   a new item pushes out the oldest. When all mailboxes together reach the
@@ -171,6 +177,12 @@ alex (3 h ago): plans are in, call me
   tried again as after any other failure: nothing waits on it for good.
 - Each mailbox (and channel) is reached from its own VPN endpoint or Tor
   circuit, so the relay can't link your mailboxes by your exit address.
+  Mailboxes are opened one at a time, with a short random pause between
+  them, so the relay doesn't see them all in one burst; their VPN tunnels
+  come up all at once beforehand (only the VPN servers see that), so the
+  pauses don't wait on a tunnel each. A VPN server that didn't answer is
+  remembered for a few minutes (its address, in the cache folder), so the
+  next command doesn't wait for it again.
   Mailboxes are named anew every UTC day: watchers move to the next day's
   at a random time in the last 2 hours of the day, and leave the old one at
   a random time in the first 2 hours of the next, rather than all at

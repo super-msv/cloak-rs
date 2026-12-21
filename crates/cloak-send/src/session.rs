@@ -277,16 +277,28 @@ impl Session {
     /// Noise `KK` handshake with both long-term keys. `initiator`: the
     /// side with the lower public key.
     pub async fn establish_known(
+        ws: Ws,
+        me: &crate::contacts::Identity,
+        them: &crate::contacts::PublicKey,
+        initiator: bool,
+    ) -> Result<Session, Error> {
+        Self::establish_known_within(ws, me, them, initiator, Duration::from_secs(60)).await
+    }
+
+    /// [`establish_known`](Self::establish_known), with the other side
+    /// answering within `limit`.
+    pub async fn establish_known_within(
         mut ws: Ws,
         me: &crate::contacts::Identity,
         them: &crate::contacts::PublicKey,
         initiator: bool,
+        limit: Duration,
     ) -> Result<Session, Error> {
         let setup = async {
             let (hs, peer) = handshake_known(&mut ws, me, them, initiator, &caps()).await?;
             Ok::<_, Error>((upgrade(&mut ws, hs, initiator).await?, peer))
         };
-        let (noise, peer) = tokio::time::timeout(Duration::from_secs(60), setup)
+        let (noise, peer) = tokio::time::timeout(limit, setup)
             .await
             .map_err(|_| Error::Timeout)??;
         Ok(Session::new(ws, noise, peer))

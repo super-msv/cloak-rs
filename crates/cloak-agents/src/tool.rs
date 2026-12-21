@@ -440,6 +440,18 @@ pub fn parse_args<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, Erro
     serde_json::from_value(args).map_err(|e| Error::Invalid(format!("bad arguments: {e}")))
 }
 
+/// What `cloak mcp`'s extra tools are built for.
+pub struct Extra {
+    /// The agent.
+    pub agent: String,
+    /// `--computer`.
+    pub computer: bool,
+}
+
+/// Builds tools `cloak mcp` adds to its own (cloak's computer tool,
+/// which lives in cloak-code).
+pub type ExtraTools = Box<dyn FnOnce(&Extra) -> Result<Vec<Arc<dyn Tool>>, String>>;
+
 #[cfg(test)]
 mod tests {
     use super::*;

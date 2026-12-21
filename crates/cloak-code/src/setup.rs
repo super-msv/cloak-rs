@@ -93,7 +93,7 @@ pub struct Options {
 pub struct RuntimeDir(pub PathBuf);
 
 impl RuntimeDir {
-    fn new() -> Result<RuntimeDir, String> {
+    pub(crate) fn new() -> Result<RuntimeDir, String> {
         crate::leftovers::session_dir().map(RuntimeDir)
     }
 }
@@ -154,6 +154,8 @@ pub struct App {
     pub plugins: Arc<crate::plugins::Set>,
     /// The output style, when it isn't the default.
     pub output_style: Option<crate::styles::Style>,
+    /// Computer use, when it's on (`--computer`, `[computer]`).
+    pub computer: Option<Arc<crate::computer::Computers>>,
     _runtime: RuntimeDir,
 }
 
@@ -641,19 +643,52 @@ pub async fn build(o: Options) -> Result<App, String> {
     for t in agent_tools.tools {
         registry.add(t);
     }
-    // The browser tools: only when you turned them on (the browser
-    // starts when first used).
-    if config.browser.enabled {
-        let browser = crate::browser::Browser::new(
-            config.browser.settings(),
+    // Computer use: only when you turned it on.
+    let computer_settings = config
+        .computer
+        .settings(o.flags.computer.as_deref(), config.browser.path.as_deref())?;
+    let browser_only = computer_settings
+        .as_ref()
+        .is_some_and(|s| s.mode == crate::computer::Mode::Browser);
+    // The browser tools: only when you turned them on, or for the
+    // browser-only computer (the browser starts when first used).
+    let mut browser = None;
+    if config.browser.enabled || browser_only {
+        let mut settings = config.browser.settings();
+        if let Some(s) = computer_settings.as_ref().filter(|_| browser_only) {
+            settings.viewport = Some(s.size);
+        }
+        let b = crate::browser::Browser::new(
+            settings,
             network.clone(),
             egress.clone(),
             runtime.0.clone(),
         );
-        for t in tools::browser::tools(browser) {
+        for t in tools::browser::tools(b.clone()) {
             registry.add(t);
         }
+        browser = Some(b);
     }
+    let mut computer_decide = None;
+    let computer = computer_settings.map(|s| {
+        // The sandboxed desktop's own proxy decides by the session's
+        // egress policy, as the commands' does.
+        let d = Arc::new(crate::agents::ProxyEgress::new(
+            policy_egress.clone(),
+            egress.clone(),
+            hosts.clone(),
+        ));
+        computer_decide = Some(d.clone());
+        let c = crate::computer::Computers::new(
+            s,
+            network.clone(),
+            d,
+            runtime.0.clone(),
+            browser.clone(),
+        );
+        registry.add(Arc::new(crate::computer::ComputerTool(c.clone())));
+        c
+    });
     let exe_self = std::env::current_exe().map_err(|e| e.to_string())?;
     // MCP servers: yours, and the project's once approved (see
     // `tools::mcp::hub`); their tools follow them through the registry.
@@ -781,7 +816,7 @@ pub async fn build(o: Options) -> Result<App, String> {
         let _ = host.store.set(approvals);
         let _ = host.sessions.set(store.clone());
     }
-    if let Some(d) = &decide {
+    for d in decide.iter().chain(&computer_decide) {
         let _ = d.host.set(Arc::downgrade(&host));
     }
     spawner.attach(&host);
@@ -1322,6 +1357,7 @@ pub async fn build(o: Options) -> Result<App, String> {
         system_flags,
         plugins,
         output_style,
+        computer,
         _runtime: runtime,
     })
 }

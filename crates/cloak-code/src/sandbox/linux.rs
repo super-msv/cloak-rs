@@ -46,7 +46,7 @@ pub fn command(
     let plan = devices::plan(
         &policy.devices,
         &devices::RealFs,
-        &|k| std::env::var(k).ok(),
+        &|k| policy.display_var(k),
         full,
     );
     let mut policy = policy.clone();

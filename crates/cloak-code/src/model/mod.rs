@@ -21,6 +21,7 @@ pub mod fake;
 pub mod gemini;
 pub mod openai;
 pub mod prices;
+pub mod responses;
 pub mod sigv4;
 pub mod sse;
 pub mod transport;
@@ -84,6 +85,10 @@ pub enum Block {
         /// The file's name, for people (not sent to the model).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         name: String,
+        /// The tool call it came from (its id), if a tool returned it:
+        /// APIs that take images in tool results put it there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
     },
 }
 
@@ -233,6 +238,10 @@ pub struct Request<'a> {
     pub max_tokens: u32,
     /// Thinking effort, where the API takes one.
     pub effort: Option<Effort>,
+    /// The display size of the `computer` tool among `tools`, when the
+    /// provider should offer it as its own computer tool (Anthropic's,
+    /// OpenAI's) rather than as a function.
+    pub computer: Option<(u32, u32)>,
 }
 
 /// Tokens used by one reply.

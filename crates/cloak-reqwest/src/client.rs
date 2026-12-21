@@ -104,6 +104,20 @@ impl Connector {
         self.connect_host(Host::parse(host), port, isolation).await
     }
 
+    /// Starts the tunnel a connection to `host:port` under `isolation`
+    /// would go through, without connecting: so several can come up at
+    /// once, before connections that must go one at a time. Only the VPN
+    /// servers see anything (a handshake); the destination sees nothing.
+    /// Best effort: a tunnel that won't start is left for the connection
+    /// to deal with. Over Tor, nothing.
+    pub async fn prepare(&self, host: &str, port: u16, isolation: &str) {
+        match &self.route {
+            Route::Vpn(pool) => pool.prepare(host, port, isolation).await,
+            #[cfg(feature = "tor")]
+            Route::Tor(_) => {}
+        }
+    }
+
     /// Like [`Connector::connect_isolated`], also saying which endpoint
     /// carries the connection (`None` over Tor), e.g. to tell someone where
     /// a request left from.
@@ -401,6 +415,7 @@ impl Default for ClientBuilder {
                 cooldown: Duration::from_secs(300),
                 bypass: None,
                 quantum: false,
+                remember: None,
             },
         }
     }
@@ -783,8 +798,10 @@ impl ClientBuilder {
     /// through [`api_through`](Self::api_through)'s tunnels; with multihop,
     /// the exit providers' calls (lists, logins, key registration) go
     /// through the entry tunnel, so they never see your address.
-    async fn pool(self) -> Result<Arc<Pool>> {
+    async fn pool(mut self) -> Result<Arc<Pool>> {
         let cache = self.server_cache.clone();
+        // Servers that failed, for the next program: with the server lists.
+        self.settings.remember = cache.as_ref().map(|d| d.join(crate::unreachable::FILE));
         let dns = self.bootstrap_dns.clone().unwrap_or_default();
         // An explicit choice applies to the bootstrap too.
         let bootstrap = match (&self.bootstrap, &self.bootstrap_dns) {

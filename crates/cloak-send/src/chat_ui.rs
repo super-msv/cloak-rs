@@ -41,24 +41,37 @@ pub async fn run(session: Session, peer: &str, note: &str) -> Result<(), String>
     start(peer, note, Start::Live(Box::new(session))).await
 }
 
-/// A contact who isn't online, for [`run_offline`].
+/// A contact, for [`run_contact`].
 pub struct Offline<'a> {
     pub link: &'a Link,
     pub me: &'a Identity,
     pub them: &'a Contact,
     /// The contacts folder (where collected items are remembered).
     pub dir: &'a std::path::Path,
+    /// A watcher on their mailbox, opened before anything was collected
+    /// from it (None: opened here, first).
+    pub watcher: Option<mailbox::Watcher>,
 }
 
-/// Chats with a contact who isn't online: what you type is left in their
+/// Chats with a contact: live on `session` (a chat already agreed on), or
+/// while they aren't online (None) what you type is left in their
 /// mailbox, what they leave shows up, and it goes live when they join.
-pub async fn run_offline(offline: Offline<'_>, note: &str) -> Result<(), String> {
+/// What they left before shows up as it's collected, meanwhile.
+pub async fn run_contact(
+    offline: Offline<'_>,
+    session: Option<Session>,
+    note: &str,
+) -> Result<(), String> {
     let peer = offline.them.name.clone();
-    start(&peer, note, Start::Offline(offline)).await
+    match session {
+        Some(session) => start(&peer, note, Start::Contact(offline, Box::new(session))).await,
+        None => start(&peer, note, Start::Offline(offline)).await,
+    }
 }
 
 enum Start<'a> {
     Live(Box<Session>),
+    Contact(Offline<'a>, Box<Session>),
     Offline(Offline<'a>),
     Group(GroupChat<'a>),
 }
@@ -91,18 +104,31 @@ async fn start(peer: &str, note: &str, how: Start<'_>) -> Result<(), String> {
     let (events_tx, mut events) = mpsc::channel(64);
     let stop = Arc::new(AtomicBool::new(false));
     let reader = read_events(events_tx, stop.clone());
+    let mut backlog = Backlog::none();
     let result = match how {
-        Start::Live(session) => ui.chat(*session, &mut events).await,
+        Start::Live(session) => ui.chat(*session, &mut events, &mut backlog).await,
         Start::Group(g) => {
             ui.name_w = ui.name_w.max(g.name_w.min(24));
             ui.group(&g, &mut events).await
         }
-        Start::Offline(o) => match ui.offline(&o, &mut events).await {
-            Ok(Some(session)) => ui.chat(session, &mut events).await,
-            Ok(None) => Ok(()),
-            Err(e) => Err(e),
-        },
+        Start::Contact(mut o, session) => {
+            backlog = ui.backlog(&mut o).await;
+            ui.chat(*session, &mut events, &mut backlog).await
+        }
+        Start::Offline(mut o) => {
+            backlog = ui.backlog(&mut o).await;
+            match ui.offline(&mut o, &mut events, &mut backlog).await {
+                Ok(Some(session)) => ui.chat(session, &mut events, &mut backlog).await,
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
     };
+    // What was being collected: never left halfway (what's fetched is
+    // gone from the relay), and shown.
+    if let Some(got) = backlog.finish().await {
+        let _ = ui.show_left(got);
+    }
     stop.store(true, Ordering::Relaxed);
     drop(events);
     let _ = tokio::task::spawn_blocking(move || reader.join()).await;
@@ -543,6 +569,7 @@ impl Ui {
         &mut self,
         session: Session,
         events: &mut mpsc::Receiver<TermEvent>,
+        backlog: &mut Backlog<'_>,
     ) -> Result<(), String> {
         let (tx, mut rx) = session.split();
         let (mut tx, note) = crate::cover::Pacer::new(tx, crate::cover::configured());
@@ -563,6 +590,10 @@ impl Ui {
                     if let Err(e) = tx.fire().await {
                         return self.fail(e.to_string());
                     }
+                }
+                got = backlog.next() => {
+                    self.show_left(got).map_err(io)?;
+                    self.prompt().map_err(io)?;
                 }
                 ev = events.recv() => {
                     match ev.map_or(Action::Leave, |ev| self.input(ev)) {
@@ -606,8 +637,9 @@ impl Ui {
     /// session) or you leave (None).
     async fn offline(
         &mut self,
-        o: &Offline<'_>,
+        o: &mut Offline<'_>,
         events: &mut mpsc::Receiver<TermEvent>,
+        backlog: &mut Backlog<'_>,
     ) -> Result<Option<Session>, String> {
         let io = |e: io::Error| e.to_string();
         let away = format!(
@@ -615,10 +647,9 @@ impl Ui {
             self.peer
         );
         self.status(&away, Paint::Dim).map_err(io)?;
+        let mut watcher = o.watcher.take();
+        let o: &Offline<'_> = o;
         let mut joining = Box::pin(join(o, Duration::ZERO));
-        let mut watcher = mailbox::Watcher::open(o.link, o.me, o.them).await.ok();
-        // Again, now that the watcher is open: nothing left meanwhile is missed.
-        self.show_left(o).await.map_err(io)?;
         self.prompt().map_err(io)?;
         loop {
             tokio::select! {
@@ -658,15 +689,37 @@ impl Ui {
                     }
                     self.prompt().map_err(io)?;
                 }
+                got = backlog.next() => {
+                    self.show_left(got).map_err(io)?;
+                    self.prompt().map_err(io)?;
+                }
                 open = mailbox::changed(&mut watcher, mailbox::recheck(), mailbox::Pace::Chat) => {
                     if !open {
                         watcher = mailbox::Watcher::open(o.link, o.me, o.them).await.ok();
                     }
-                    self.show_left(o).await.map_err(io)?;
-                    self.prompt().map_err(io)?;
+                    // What can have come since: today's mailbox (and
+                    // around midnight, the other day's).
+                    backlog.collect(true);
                 }
             }
         }
+    }
+
+    /// Starts collecting what the contact left, in the background, once
+    /// their mailbox is watched (so nothing left meanwhile is missed).
+    async fn backlog<'a>(&mut self, o: &mut Offline<'a>) -> Backlog<'a> {
+        if o.watcher.is_none() {
+            o.watcher = mailbox::Watcher::open(o.link, o.me, o.them).await.ok();
+        }
+        let mut backlog = Backlog {
+            from: Some((o.link, o.me, o.them, o.dir)),
+            stop: mailbox::Stop::new(),
+            running: None,
+            again: false,
+            told: Default::default(),
+        };
+        backlog.collect(false);
+        backlog
     }
 
     /// A group chat (see [`run_group`]).
@@ -757,6 +810,10 @@ impl Ui {
                 }
                 continue;
             }
+            // For the app's history: a chat here shows only what's new.
+            if item.header.offer.what == What::Delete {
+                continue;
+            }
             let text = clean(&String::from_utf8_lossy(&item.content));
             self.message_at(Who::Member(item.from), &text, Some(item.header.at))?;
         }
@@ -771,29 +828,34 @@ impl Ui {
         Ok(())
     }
 
-    /// Shows the messages the contact left (a failed check is tried again
-    /// at the next).
-    async fn show_left(&mut self, o: &Offline<'_>) -> io::Result<()> {
-        let mut choose = |h: &mailbox::Header| {
-            Ok(match h.offer.what {
-                What::Message => Choice::Memory(mailbox::CONTENT_MAX),
-                What::Reaction => Choice::Memory(4096),
-                _ => Choice::Leave,
-            })
-        };
-        let got = mailbox::collect(o.link, o.me, o.them, o.dir, &mut choose, &mut |_, _| {}).await;
-        for item in got.unwrap_or_default() {
+    /// Shows what [`Backlog`] collected: messages, and group changes
+    /// (a failed check is tried again at the next).
+    fn show_left(&mut self, got: Left) -> io::Result<()> {
+        let Left {
+            items,
+            changes,
+            files,
+            missing,
+        } = got;
+        let name = self.peer.clone();
+        for c in &changes {
+            let line = change_text(c);
+            if !line.is_empty() {
+                self.status(&clean(&line), Paint::Dim)?;
+            }
+        }
+        for item in items {
             if let Some(data) = item.data {
                 if item.header.offer.what == What::Reaction {
                     if let Some(r) = crate::reaction::Reaction::parse(&data) {
-                        let line = format!("{} {}", o.them.name, r.describe());
+                        let line = format!("{name} {}", r.describe());
                         self.status(&clean(&line), Paint::Dim)?;
                     }
                     continue;
                 }
                 if item.header.offer.what == What::Timer {
                     if let Some(s) = crate::timer::Setting::parse(&data) {
-                        let line = crate::timer::notice(&o.them.name, s.secs);
+                        let line = crate::timer::notice(&name, s.secs);
                         self.status(&clean(&line), Paint::Dim)?;
                     }
                     continue;
@@ -815,9 +877,14 @@ impl Ui {
                 }
             }
         }
-        let lost = mailbox::missing(o.dir, &o.them.key);
-        if lost > 0 {
-            self.status(&missing_text(lost), Paint::Bad)?;
+        if missing > 0 {
+            self.status(&missing_text(missing), Paint::Bad)?;
+        }
+        if files > 0 {
+            let line = format!(
+                "{name} also left you {files} file(s): `cloak receive --from {name}` after the chat"
+            );
+            self.status(&clean(&line), Paint::Dim)?;
         }
         Ok(())
     }
@@ -848,6 +915,110 @@ pub fn change_text(c: &crate::group::Change) -> String {
              prekeys, so whoever has your key could have made it"
         ),
         Change::Quiet | Change::Ignored => String::new(),
+    }
+}
+
+/// What a contact left, collected in the background while the chat is on
+/// screen: all of their mailboxes first, then (as their watcher says
+/// something came) the recent ones, one collect at a time.
+struct Backlog<'a> {
+    from: Option<(&'a Link, &'a Identity, &'a Contact, &'a std::path::Path)>,
+    stop: mailbox::Stop,
+    running: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Left> + 'a>>>,
+    /// Asked for again while one was running: once it ends.
+    again: bool,
+    /// The files they left that were mentioned already.
+    told: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+/// What a [`Backlog`] collect got.
+#[derive(Default)]
+struct Left {
+    items: Vec<mailbox::Collected>,
+    changes: Vec<crate::group::Change>,
+    /// Files, left for `cloak receive`.
+    files: usize,
+    /// Items that never arrived (see [`mailbox::missing`]).
+    missing: u64,
+}
+
+impl<'a> Backlog<'a> {
+    /// Nothing to collect (a chat with a code).
+    fn none() -> Backlog<'a> {
+        Backlog {
+            from: None,
+            stop: mailbox::Stop::new(),
+            running: None,
+            again: false,
+            told: Default::default(),
+        }
+    }
+
+    /// Collects (only the `recent` mailboxes, or all), now or once the
+    /// one running ends.
+    fn collect(&mut self, recent: bool) {
+        let Some((link, me, them, dir)) = self.from else {
+            return;
+        };
+        if self.running.is_some() || self.stop.is_stopped() {
+            self.again |= self.running.is_some();
+            return;
+        }
+        let (stop, told) = (self.stop.clone(), self.told.clone());
+        self.running = Some(Box::pin(async move {
+            let mut files = 0;
+            let mut choose = |h: &mailbox::Header| {
+                Ok(match h.offer.what {
+                    What::Message => Choice::Memory(mailbox::CONTENT_MAX),
+                    What::Reaction => Choice::Memory(4096),
+                    What::Group => Choice::Memory(1 << 20),
+                    What::File | What::Folder | What::Stream => {
+                        if told.lock().unwrap().insert(h.id.clone()) {
+                            files += 1;
+                        }
+                        Choice::Leave
+                    }
+                    _ => Choice::Leave,
+                })
+            };
+            let options = mailbox::Options {
+                recent,
+                stop: Some(stop),
+            };
+            let got =
+                mailbox::collect_with(link, me, them, dir, &mut choose, &mut |_, _| {}, &options)
+                    .await
+                    .unwrap_or_default();
+            let (changes, items) = crate::group::take(link, dir, me, &them.key, got).await;
+            Left {
+                items,
+                changes,
+                files,
+                missing: mailbox::missing(dir, &them.key),
+            }
+        }));
+    }
+
+    /// What the running collect got, once it ends (never, while none
+    /// runs). Can be dropped and called again: the collect goes on.
+    async fn next(&mut self) -> Left {
+        let Some(running) = self.running.as_mut() else {
+            return std::future::pending().await;
+        };
+        let got = running.await;
+        self.running = None;
+        if std::mem::take(&mut self.again) {
+            self.collect(true);
+        }
+        got
+    }
+
+    /// Stops it, after the item it's on, and returns what it got (None:
+    /// none was running).
+    async fn finish(&mut self) -> Option<Left> {
+        self.stop.stop();
+        let running = self.running.take()?;
+        Some(running.await)
     }
 }
 

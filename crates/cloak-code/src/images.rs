@@ -102,6 +102,7 @@ impl Image {
             media_type: self.media_type.to_string(),
             data: base64::engine::general_purpose::STANDARD.encode(&self.data),
             name: self.name.clone(),
+            tool: None,
         }
     }
 }

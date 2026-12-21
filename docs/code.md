@@ -1507,6 +1507,42 @@ What holds:
 `browser_click` and `browser_type` as they do `web_fetch`. A project's
 `.cloak/code.toml` can't turn the browser on.
 
+### Computer use: `--computer`
+
+The model can see a screen and drive its mouse and keyboard, with any
+provider: a **sandboxed desktop of its own** by default, your own screen
+only when you allow it. [computer.md](computer.md) has it all.
+
+```sh
+cloak code --computer            # a virtual desktop of its own (Linux, with Xvfb)
+cloak code --computer browser    # the private headless browser only
+cloak code --computer desktop    # your own screen: asks first, each session
+```
+
+- `sandbox`: Xvfb (or Xephyr) with its own cookie, a browser on it, its
+  apps in the full sandbox (no files of yours, no window system but that
+  display) and their network only through a proxy of their own that
+  follows the session's egress policy over the VPN or Tor.
+- `browser`: the session's private browser (above), its page the screen.
+- `desktop`: X11, or Wayland (GNOME and KDE through the desktop portal;
+  Hyprland, Sway, river and Wayfire directly). The first use
+  each session asks you, saying every screenshot goes to the model's
+  provider. `[computer] real_desktop = "allow"` skips that question for
+  unattended runs; `"never"` refuses your desktop.
+
+Anthropic's models get Anthropic's own computer tool and OpenAI's
+`computer-use-preview` its own (through the Responses API); every other
+model gets a `computer` function tool with the same actions, and models
+without images a `describe` action. The screen is untrusted (it taints
+the session), text typed into the sandbox goes through the exfiltration
+guard, and only the last few screenshots are sent again.
+
+`/computer` shows where it is; `/computer sandbox|browser|desktop`
+switches, `pause` and `resume` hold the model, `stop` stops the desktop,
+`off` and `on` take the tool away and give it back. The
+[desktop app](desktop.md#an-agents-computer-live) watches it live.
+`[computer]` in your own `code.toml` sets the defaults; a project's can't.
+
 ## In the terminal
 
 The UI is inline: answers, tool calls and diffs go into your terminal's
@@ -1683,6 +1719,7 @@ when you pick it.
 | `/hooks` | the hooks set for this session and how they last ran; `/hooks trust` approves this project's. See [Hooks](#hooks) |
 | `/audit` (`/egress`) | this session's connections, with routes and decisions; `/audit denied`, `model`, `shell`, `mcp`, `web` or a host filter; `/audit follow` pins the latest above the prompt; in `/audit denied`, `a` lets a refused host through; `/audit allow HOST [always]`; `/audit sent [N]`: what each request to the model carried |
 | `/taint` (`/trust`) | whether the session read untrusted content, from where, and what that changes; `/taint off` stops it asking, `/taint on` asks again |
+| `/computer` | computer use: where it is and whether it runs; `sandbox`, `browser`, `desktop` switch, `pause` and `resume` hold the model, `stop` stops the desktop, `off` and `on` take the tool away and give it back. See [Computer use](#computer-use---computer) |
 | `/theme` (`/themes`) | colours: dark, light, colour-blind, night (saved). See [Themes](#themes) |
 | `/output-style` (`/style`) | how it talks to you: default, explanatory, learning, or your own (saved). See [Output styles](#output-styles) |
 | `/vim` | vim keys in the prompt, on or off (saved). See [Your keys and vim mode](#your-keys-and-vim-mode) |

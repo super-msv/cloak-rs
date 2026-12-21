@@ -11,10 +11,11 @@ use cloak_send::mailbox::{self, Choice, Collected, Header, Watcher};
 use cloak_send::reaction::Reaction;
 use cloak_send::timer::{self, Setting};
 use cloak_send::transfer::Target;
+use cloak_send::unsend::Unsend;
 use cloak_send::{Link, What};
 use tauri::Emitter;
 
-use crate::core::{Core, FileInfo, Msg, conv_of, hex, now, target_in};
+use crate::core::{By, Core, FileInfo, Msg, conv_of, hex, now, target_in};
 
 /// What a watcher watches.
 enum Watched<'a> {
@@ -27,6 +28,9 @@ pub async fn run(core: Arc<Core>) {
     let mut watchers: HashMap<String, Watcher> = HashMap::new();
     // What to check: everything (None), or what the relay said changed.
     let mut due: Option<HashSet<String>> = None;
+    // The watcher that said something came: only its recent mailboxes
+    // need a look (see `mailbox::Options::recent`).
+    let mut woke: Option<String> = None;
     loop {
         // Locked after idling: the vault's key is gone, so nothing is
         // collected; what's left in the mailboxes waits there, encrypted,
@@ -72,27 +76,41 @@ pub async fn run(core: Arc<Core>) {
             .collect();
         mailbox::shuffle(&mut all);
         let mut paused = true;
-        // Opened before collecting: nothing left meanwhile is missed.
-        for (key, what) in &all {
-            if watchers.get(key).is_some_and(|w| w.is_open()) {
-                continue;
+        // Watchers reopened: what came while they were closed is looked
+        // for everywhere.
+        let mut reopened = HashSet::new();
+        // Opened before collecting: nothing left meanwhile is missed. One
+        // by one, with pauses; meanwhile, on a full pass, the tunnels of
+        // every mailbox to be opened come up at once.
+        let warm = async {
+            if due.is_none() {
+                mailbox::prepare(&link, &me, &people, &core.dir).await;
             }
-            if !std::mem::take(&mut paused) {
-                mailbox::gap().await;
-            }
-            let opened = match what {
-                Watched::Contact(p) => Watcher::open(&link, &me, p).await,
-                Watched::Group(g) => Watcher::open_group(&link, g).await,
-            };
-            match opened {
-                Ok(w) => {
-                    watchers.insert(key.clone(), w);
+        };
+        let open = async {
+            for (key, what) in &all {
+                if watchers.get(key).is_some_and(|w| w.is_open()) {
+                    continue;
                 }
-                Err(e) => failed = Some(e),
+                if !std::mem::take(&mut paused) {
+                    mailbox::gap().await;
+                }
+                let opened = match what {
+                    Watched::Contact(p) => Watcher::open(&link, &me, p).await,
+                    Watched::Group(g) => Watcher::open_group(&link, g).await,
+                };
+                match opened {
+                    Ok(w) => {
+                        watchers.insert(key.clone(), w);
+                    }
+                    Err(e) => failed = Some(e),
+                }
+                reopened.insert(key.clone());
             }
-            if let Some(due) = due.as_mut() {
-                due.insert(key.clone());
-            }
+        };
+        tokio::join!(warm, open);
+        if let Some(due) = due.as_mut() {
+            due.extend(reopened.iter().cloned());
         }
         watchers.retain(|k, _| all.iter().any(|(key, _)| key == k));
         let mut changed_groups = false;
@@ -103,8 +121,9 @@ pub async fn run(core: Arc<Core>) {
             if !std::mem::take(&mut paused) {
                 mailbox::gap().await;
             }
+            let recent = woke.as_ref() == Some(key) && !reopened.contains(key);
             let got = match what {
-                Watched::Contact(p) => collect(&core, &link, &me, p).await,
+                Watched::Contact(p) => collect(&core, &link, &me, p, recent).await,
                 Watched::Group(g) => collect_groups(&core, &link, &me, g).await.map(|()| false),
             };
             match got {
@@ -112,6 +131,7 @@ pub async fn run(core: Arc<Core>) {
                 Err(e) => failed = Some(e),
             }
         }
+        woke = None;
         if changed_groups {
             let _ = core.app.emit("convs", ());
             // New groups and members: watch them too, now.
@@ -147,11 +167,12 @@ pub async fn run(core: Arc<Core>) {
                 Box::pin(async move { (key.clone(), w.changed(2 * mailbox::RECHECK, pace).await) })
             })
             .collect();
-        let woke = tokio::time::timeout(mailbox::recheck(), futures_util::future::select_all(open));
+        let news = tokio::time::timeout(mailbox::recheck(), futures_util::future::select_all(open));
         tokio::select! {
-            woke = woke => {
-                if let Ok(((key, _), _, _)) = woke {
-                    due = Some(HashSet::from([key]));
+            news = news => {
+                if let Ok(((key, _), _, _)) = news {
+                    due = Some(HashSet::from([key.clone()]));
+                    woke = Some(key);
                 }
             }
             _ = core.kick.notified() => {}
@@ -186,8 +207,15 @@ async fn wait(core: &Core, d: Duration) {
     }
 }
 
-/// Collects from one person; whether groups changed.
-async fn collect(core: &Core, link: &Link, me: &Identity, from: &Contact) -> Result<bool, String> {
+/// Collects from one person (only from the mailboxes that can still get
+/// something, when `recent`); whether groups changed.
+async fn collect(
+    core: &Core,
+    link: &Link,
+    me: &Identity,
+    from: &Contact,
+    recent: bool,
+) -> Result<bool, String> {
     let downloads = core.downloads();
     let _ = std::fs::create_dir_all(&downloads);
     let mut choose = |h: &Header| -> Result<Choice, String> {
@@ -197,14 +225,27 @@ async fn collect(core: &Core, link: &Link, me: &Identity, from: &Contact) -> Res
         }
         Ok(match h.offer.what {
             What::Message | What::Group => Choice::Memory(mailbox::CONTENT_MAX),
-            What::Reaction => Choice::Memory(4096),
+            What::Reaction | What::Delete => Choice::Memory(4096),
             What::File | What::Folder | What::Stream => {
                 Choice::Save(target_in(&downloads, &h.offer))
             }
             _ => Choice::Discard,
         })
     };
-    let got = mailbox::collect(link, me, from, &core.dir, &mut choose, &mut |_, _| {}).await?;
+    let options = mailbox::Options {
+        recent,
+        ..Default::default()
+    };
+    let got = mailbox::collect_with(
+        link,
+        me,
+        from,
+        &core.dir,
+        &mut choose,
+        &mut |_, _| {},
+        &options,
+    )
+    .await?;
     let conv = conv_of(&from.key);
     let lost = mailbox::missing(&core.dir, &from.key);
     if lost > 0 {
@@ -228,6 +269,19 @@ async fn collect(core: &Core, link: &Link, me: &Identity, from: &Contact) -> Res
             let r = item.data.as_deref().and_then(Reaction::parse);
             if let Some(r) = r {
                 reacted(core, &conv, &r, &hex(&from.key), &name);
+            }
+            continue;
+        }
+        if item.header.offer.what == What::Delete {
+            if let Some(u) = item.data.as_deref().and_then(Unsend::parse) {
+                // Your other device deletes as you would; a contact, only
+                // theirs.
+                let by = if &from.key == me.public() {
+                    By::You
+                } else {
+                    By::Them
+                };
+                core.unsend(&conv, &u.ids, by, "");
             }
             continue;
         }
@@ -398,6 +452,12 @@ async fn collect_groups(
             }
             continue;
         }
+        if p.header.offer.what == What::Delete {
+            if let Some(u) = Unsend::parse(&p.content) {
+                core.unsend(&conv, &u.ids, By::Member, &hex(&p.from_key));
+            }
+            continue;
+        }
         if p.header.offer.what == What::Timer {
             if let Some(s) = Setting::parse(&p.content) {
                 core.post(&conv, Msg::system(&timer::notice(&p.from, s.secs)), true);
@@ -439,6 +499,7 @@ async fn collect_groups(
             core.notify(&format!("{} sent a file to a group", p.from));
         }
         msg.id = p.header.id.clone();
+        msg.key = Some(hex(&p.from_key));
         msg.reply_to = p
             .header
             .offer

@@ -48,7 +48,7 @@ hkdf = "0.13.0"
 snow = "0.10.3"
 spake2 = "0.4.0"
 tar = "0.4.47"
-tokio = { workspace = true, features = ["rt-multi-thread", "fs", "io-std", "net", "time", "macros", "sync", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "fs", "io-std", "net", "time", "macros", "sync", "io-util", "signal"] }
 tokio-rustls = "0.26.6"
 tokio-tungstenite = "0.30.0"
 tracing.workspace = true

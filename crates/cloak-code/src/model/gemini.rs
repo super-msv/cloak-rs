@@ -409,6 +409,7 @@ mod tests {
             messages,
             max_tokens: 100,
             effort,
+            computer: None,
         }
     }
 
@@ -532,6 +533,7 @@ mod tests {
                         media_type: "image/png".into(),
                         data: "QUJD".into(),
                         name: "a.png".into(),
+                        tool: None,
                     },
                 ],
             },

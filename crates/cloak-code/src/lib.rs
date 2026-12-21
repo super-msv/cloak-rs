@@ -11,6 +11,7 @@ pub mod browser;
 pub mod checkpoint;
 pub mod cli;
 pub mod cli_backend;
+pub mod computer;
 /// The claude-cli provider, where it was before [`cli_backend`].
 pub use cli_backend::claude as claude_cli;
 pub mod config;

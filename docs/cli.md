@@ -34,7 +34,7 @@ own programs and crates, with the same options:
 | `cloak up`, `down`, `status`, `set`, `reset`, `pause`, `resume`, `block`, `allow`, `deny`, `unlist`, `explain`, `monitor`, `reload`, `blocklists`, `check`, `config-example`, `service` | `cloak-vpn up`, … |
 | `cloak vpn …` | `cloak-vpn …` (including `cloak vpn setup`) |
 | `cloak send`, `receive`, `chat`, `pair`, `message` (`msg`), `share`, `seal`, `open`, `contacts`, `group`, `devices`, `identity`, `backup`, `restore`, `relay` | only in `cloak` (the `cloak-send` crate has no program of its own) |
-| `cloak setup`, `cloak vault`, `cloak doctor` | only in `cloak` |
+| `cloak setup`, `cloak vault`, `cloak doctor`, `cloak desktop` | only in `cloak` |
 | `cloak help kill-switch` (`help offline`) | `cloak-vpn help kill-switch` |
 | `cloak --version` (`-V`, `version`) | prints the version, and for release builds the channel (stable or nightly) |
 
@@ -462,7 +462,7 @@ reaches the relay also takes:
 |---|---|---|---|
 | `--relay URL` | `CLOAK_RELAY` | `wss://relay.cloak-rs.com` | The relay to use: `wss://host[:port]` or `ws://host:port` |
 | `--direct` | `CLOAK_SEND_DIRECT` | | Reach the relay directly, not through the VPN or Tor: the relay then sees your address (never your content) |
-| `-v, --verbose` | | | Show what's going on |
+| `-v, --verbose` | | | Show what's going on, each line with the seconds since the start |
 
 and the [VPN options](#vpn-options) and [Tor options](#tor-options) for the
 route to the relay.
@@ -489,8 +489,8 @@ both; `0` fetches at once.
 
 | Command | What it does |
 |---|---|
-| `cloak send PATH` | Send a file, a folder, or stdin (`-`). Prints a code for the other side. `--to NAME`: to a contact, no code (`@GROUP` for a group); left in their mailbox if they're not waiting. `--wait` (with `--to`): wait for them instead of leaving it. `--require-fs` (with `--to`): don't leave it unless it's forward secret (only their prekeys can open it). Photos, PDFs and office files go without their metadata, from a copy, and it says what was removed; `--keep-metadata` sends them as they are. `--pad`: pad the total to a Padmé size, so its exact size doesn't show (live, with cloak 0.8 or later on the other side) |
-| `cloak receive [CODE]` | Receive with a code; without one, collect what your contacts and groups left you, marking items "not forward secret" or "sender unverified" when they came to your long-term key. `--from NAME`: from one contact, then wait for them if there was nothing. `-o, --output PATH` (`-` for stdout; default: its own name, here). `-y, --yes`: accept without asking. `-w, --watch`: keep watching for messages and files from your contacts (or `--from`). `--notify` (with `--watch`): a desktop notification for each (who from, not what). `--port PORT`: for a shared port, the port to open here (default: the same number, or any free one) |
+| `cloak send PATH` | Send a file, a folder, or stdin (`-`). Prints a code for the other side. `--to NAME`: to a contact, no code (`@GROUP` for a group); left in their mailbox if they're not waiting (bigger than a mailbox takes, 32 MB: it waits for them). `--wait` (with `--to`): wait for them instead of leaving it. `--require-fs` (with `--to`): don't leave it unless it's forward secret (only their prekeys can open it). Photos, PDFs and office files go without their metadata, from a copy, and it says what was removed; `--keep-metadata` sends them as they are. `--pad`: pad the total to a Padmé size, so its exact size doesn't show (live, with cloak 0.8 or later on the other side) |
+| `cloak receive [CODE]` | Receive with a code; without one, collect what your contacts and groups left you, marking items "not forward secret" or "sender unverified" when they came to your long-term key. `--from NAME`: from one contact: a live send from them if they're waiting to send, and what they left; with neither, wait for them. `-o, --output PATH` (`-` for stdout; default: its own name, here). `-y, --yes`: accept without asking. `-w, --watch`: keep watching for messages and files from your contacts (or `--from`). `--notify` (with `--watch`): a desktop notification for each (who from, not what). `--port PORT`: for a shared port, the port to open here (default: the same number, or any free one) |
 | `cloak chat [CODE\|NAME\|@GROUP]` | Without an argument, start a chat and print a code. With a code, join. With a contact's name or `@group`, chat with them (offline: what you type goes to their mailbox). Type a line and press Enter; Ctrl-D leaves. `--cover [SECONDS]` (`CLOAK_COVER`): cover traffic, dummy frames at random moments (every second on average, or SECONDS) so when you type doesn't show; about 1 MB an hour ([security.md](security.md#cover-traffic)) |
 | `cloak pair [CODE]` | Pair once with someone. Without a code, prints one; the other side runs `cloak pair CODE`. `--name NAME`: what to save them as (asked otherwise). Both sides show a safety number to compare |
 | `cloak message NAME [TEXT]...` (`msg`) | Leave a message in a contact's mailbox (`@GROUP` for a group). Without TEXT, reads stdin. `--require-fs`: don't leave it unless it's forward secret |
@@ -569,7 +569,7 @@ them too.
 |---|---|---|
 | `cloak fetch URL...` | A page as Markdown (`--format text\|html`, `--raw`, `--json`), in windows (`--max-length`, `--start-index`); `--render auto\|always\|never` for JavaScript pages | [agent-tools.md](agent-tools.md#the-command-line) |
 | `cloak search QUERY` | Several engines, merged (`--engines`, `-n`, `--time day\|week\|month\|year`, `--site`, `--json`) | [agent-tools.md](agent-tools.md#search-engines) |
-| `cloak mcp` | An MCP server for any agent: `--agent NAME`, `--tools web,seal,memory,send,open,secrets`, `--http PORT` (127.0.0.1, with a token) | [agents.md](agents.md) |
+| `cloak mcp` | An MCP server for any agent: `--agent NAME`, `--tools web,seal,memory,send,open,secrets`, `--http PORT` (127.0.0.1, with a token), `--computer` (a sandboxed desktop the model drives) | [agents.md](agents.md) |
 | `cloak agent profile\|secret\|memory\|log\|check\|retention` | What an agent may reach, credentials it uses without seeing, its memory, the audit log | [agents.md](agents.md) |
 | `cloak code [PROMPT]` | The coding agent: `-c` carries on, `-p` answers once and exits, `--llm`/`--model` choose the model, `--offline`, `--bg`; `cloak code login\|secret\|ps\|attach\|audit\|schedule\|acp` | [code.md](code.md) |
 

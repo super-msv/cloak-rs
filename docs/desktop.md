@@ -8,6 +8,7 @@ the same settings folder, and it can run the system-wide VPN for you.
 - [Messages, files and groups](#messages-files-and-groups)
 - [The system-wide VPN](#the-system-wide-vpn)
 - [Settings](#settings)
+- [An agent's computer, live](#an-agents-computer-live)
 - [What it keeps](#what-it-keeps)
 - [Build it yourself](#build-it-yourself)
 
@@ -18,12 +19,20 @@ for Linux (x86_64), a `.dmg` for each kind of Mac, and an installer for
 Windows (x86_64). [building.md](building.md#verifying-a-download) shows how
 to check them. macOS and Windows will warn about an unknown developer.
 
+Once it's installed, `cloak desktop` opens it from a terminal. It looks in
+`CLOAK_DESKTOP` (a path), next to `cloak`, on your `PATH`, then where the
+installers put it. An AppImage is found when `CLOAK_DESKTOP` names it.
+
 ## Messages, files and groups
 
 Everything [send.md](send.md) describes, in a window:
 
 - Conversations with contacts and groups, with threads, reactions and
   search. Pictures and videos are shown in place.
+- Delete a message (the trash button beside it, or right-click): from
+  your history, or, for your own, for everyone. Their app removes it from
+  its history next time it checks; a copy they already made (a
+  screenshot, a file they saved) stays theirs.
 - Drag and drop files to send them: photos, PDFs and office files go
   without their metadata (GPS position, camera, author), and a note says
   what was removed ([send.md](send.md#files-go-without-their-metadata)).
@@ -51,7 +60,11 @@ Everything [send.md](send.md) describes, in a window:
 - Desktop notifications that name the sender, never the content.
 - It watches every contact's and group's mailbox while it runs, and keeps
   running in the tray when the window closes (unless turned off), so it
-  keeps receiving. It can start at login, hidden in the tray.
+  keeps receiving. It can start at login, hidden in the tray. On a full
+  check it brings up every mailbox's VPN tunnel at once (the mailboxes
+  themselves are still opened one at a time, with pauses), and when the
+  relay says something came for a contact, it looks only in that
+  contact's recent mailboxes.
 
 Run the app or `cloak receive` for one identity at a time: whichever
 collects a mailbox item first gets it.
@@ -124,6 +137,22 @@ has the steps for when there's no app left.
 | What's encrypted | | As `cloak vault status`: how many files are encrypted, what's left unencrypted on purpose and why (instructions you wrote, plugins, Tor's public cache, public server lists), anything that shouldn't be, and whether a duress passphrase is set (shown only after you unlocked with your real passphrase) |
 
 Every split in the window can be dragged; the widths are remembered.
+
+## An agent's computer, live
+
+When cloak code (`--computer`) or `cloak mcp --computer` runs a computer
+for a model, it shows in the sidebar while it runs, with what it is and
+who drives it. **Watch** opens its screen, a few pictures a second:
+
+- **Pause** holds the model: its next action waits until you resume.
+- **Take over** pauses it and sends your own clicks, right-clicks,
+  scrolling and keys to that screen, in its own pixels. Stop taking over,
+  then Resume, to hand it back.
+
+Only computers on this machine, of your own user, can be watched: each
+offers a socket in your runtime folder that only you can open, and your
+own desktop (`--computer desktop`) offers none. [computer.md](computer.md#the-live-view)
+has the protocol, for a viewer of your own.
 
 ## Locking and screen capture
 

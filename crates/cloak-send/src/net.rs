@@ -288,11 +288,34 @@ async fn loopback(host: &str, port: u16) -> io::Result<tokio::net::TcpStream> {
     tokio::net::TcpStream::connect(&local[..]).await
 }
 
+/// Tunnel connections still open (see [`settle`]).
+static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Before the program ends: lets the connections it dropped close. Through
+/// a tunnel, closing is a packet the tunnel sends, and a process that
+/// exits first never sends it: the relay then keeps a channel we were
+/// waiting on, for minutes, and the next meeting finds it taken. Waits
+/// at most `limit`, and not at all when nothing is open.
+pub async fn settle(limit: std::time::Duration) {
+    use std::sync::atomic::Ordering;
+    if OPEN.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let end = tokio::time::Instant::now() + limit;
+    while OPEN.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < end {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The tunnel sends the close.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+}
+
 /// A tunnel stream as an ordinary byte stream.
 fn bridge(stream: cloak_reqwest::Stream) -> tokio::io::DuplexStream {
+    use std::sync::atomic::Ordering;
     let (ours, theirs) = tokio::io::duplex(256 * 1024);
     let (mut read, mut write) = tokio::io::split(theirs);
     let cloak_reqwest::Stream { tx, mut rx } = stream;
+    OPEN.fetch_add(1, Ordering::SeqCst);
     tokio::spawn(async move {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
@@ -306,6 +329,8 @@ fn bridge(stream: cloak_reqwest::Stream) -> tokio::io::DuplexStream {
             }
         }
         // Dropping tx half-closes the tunnel connection.
+        drop(tx);
+        OPEN.fetch_sub(1, Ordering::SeqCst);
     });
     tokio::spawn(async move {
         while let Some(data) = rx.recv().await {
@@ -375,6 +400,43 @@ pub async fn connect_mailbox(
         &isolation,
     )
     .await
+}
+
+/// Starts, all at once, the tunnels mailboxes `ids` will be opened
+/// through (each its own: see [`mailbox_isolation`]), so opening them one
+/// after another, with pauses, doesn't wait for a tunnel each time. The
+/// relay sees nothing of it.
+pub async fn prepare_mailboxes(relay: &RelayUrl, route: &Route, ids: &[&str]) {
+    let isolations = ids.iter().map(|id| mailbox_isolation(id)).collect();
+    prepare(relay, route, isolations).await
+}
+
+/// Starts, all at once, the tunnels named channels (two contacts' meeting
+/// channels, see [`connect_named`]) will be opened through. The relay
+/// sees nothing of it.
+pub async fn prepare_channels(relay: &RelayUrl, route: &Route, channels: &[String]) {
+    let isolations = channels.iter().map(|c| format!("channel:{c}")).collect();
+    prepare(relay, route, isolations).await
+}
+
+/// Starts the tunnels for connections under `isolations`, all at once.
+async fn prepare(relay: &RelayUrl, route: &Route, isolations: Vec<String>) {
+    match route {
+        Route::Vpn(connector) if !is_local(&relay.host) => {
+            let all = isolations
+                .iter()
+                .map(|isolation| connector.prepare(&relay.host, relay.port, isolation));
+            futures_util::future::join_all(all).await;
+        }
+        #[cfg(feature = "sim")]
+        Route::Sim(d) => {
+            let all = isolations
+                .iter()
+                .map(|isolation| d.prepare(&relay.host, relay.port, isolation));
+            futures_util::future::join_all(all).await;
+        }
+        _ => {}
+    }
 }
 
 /// Connects to mailbox `id` to be told when items arrive.

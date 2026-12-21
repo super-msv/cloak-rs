@@ -89,6 +89,25 @@ struct Tunnel {
     name: &'static str,
     exits: Vec<String>,
     obs: Shared,
+    /// How long a tunnel to an exit takes to come up, the first time
+    /// it's used (the [`Run::tunnels`] model).
+    setup: Duration,
+    /// Starting tunnels ahead (`Dial::prepare`) does that.
+    prepared: bool,
+    /// When each exit's tunnel is (or was) up.
+    up: Arc<Mutex<BTreeMap<String, tokio::time::Instant>>>,
+}
+
+impl Tunnel {
+    /// When the tunnel to `exit` is up: it starts now if it hasn't yet.
+    fn up(&self, exit: &str) -> tokio::time::Instant {
+        *self
+            .up
+            .lock()
+            .unwrap()
+            .entry(exit.to_string())
+            .or_insert_with(|| tokio::time::Instant::now() + self.setup)
+    }
 }
 
 /// A stable pick of exit for an isolation key, as a VPN pool keeps one
@@ -109,6 +128,7 @@ impl Dial for Tunnel {
 
     fn dial(&self, host: &str, port: u16, isolation: &str) -> Dialing {
         let exit = self.exits[pick(isolation, self.exits.len())].clone();
+        let up = self.up(&exit);
         let header = format!("{host} {port} {isolation}\n");
         let (obs, home, name, isolation) = (
             self.obs.clone(),
@@ -117,6 +137,7 @@ impl Dial for Tunnel {
             isolation.to_string(),
         );
         Box::pin(async move {
+            tokio::time::sleep_until(up).await;
             let r = async {
                 let mut s = tokio::time::timeout(
                     Duration::from_secs(10),
@@ -136,6 +157,29 @@ impl Dial for Tunnel {
             Ok(Box::pin(r?) as Pin<Box<dyn Io>>)
         })
     }
+
+    fn prepare(
+        &self,
+        _host: &str,
+        _port: u16,
+        isolation: &str,
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        if !self.prepared {
+            return Box::pin(async {});
+        }
+        let up = self.up(&self.exits[pick(isolation, self.exits.len())]);
+        Box::pin(tokio::time::sleep_until(up))
+    }
+}
+
+/// How a run models the VPN's tunnels (see [`Run::tunnels`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Tunnels {
+    /// How long one takes to come up, the first time it's used.
+    pub setup: Duration,
+    /// Whether starting them ahead (`Dial::prepare`) does that; false
+    /// models cloak before it could.
+    pub prepared: bool,
 }
 
 /// `Route::Direct` in the simulation: from whichever machine asks.
@@ -227,6 +271,9 @@ pub struct Run {
     pub sim: turmoil::Sim<'static>,
     pub dir: PathBuf,
     pub exits: Vec<String>,
+    /// How tunnels are modelled (default: up at once, as before this
+    /// model).
+    pub tunnels: Tunnels,
     _guard: Guard,
     _log: tracing::subscriber::DefaultGuard,
 }
@@ -346,6 +393,10 @@ impl Run {
             sim,
             dir,
             exits: Vec::new(),
+            tunnels: Tunnels {
+                setup: Duration::ZERO,
+                prepared: true,
+            },
             _guard: Guard,
         };
         for i in 0..net.exits {
@@ -432,6 +483,10 @@ impl Run {
                 name: if via == Via::Vpn { "vpn" } else { "tor" },
                 exits: self.exits.clone(),
                 obs: self.obs.clone(),
+                setup: self.tunnels.setup,
+                // As `Connector::prepare`: over Tor, nothing.
+                prepared: self.tunnels.prepared && via == Via::Vpn,
+                up: Arc::default(),
             })),
         };
         Link::new(relay, route)

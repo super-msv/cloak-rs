@@ -3,6 +3,88 @@
 What changed in each release of cloak, newest first. Every crate, the
 Python package and the desktop app share one version number.
 
+## 0.8.3 (2026-12-21)
+
+- **Computer use** ([computer.md](docs/computer.md)): with `cloak code
+  --computer`, any model can see a screen and drive its mouse and
+  keyboard.
+  - By default a **sandboxed virtual desktop** of its own (Linux, with
+    Xvfb or Xephyr): a browser on its own display, its apps in the full
+    sandbox with none of your files, their connections only through a
+    proxy that follows the session's egress policy over the VPN or Tor.
+  - `--computer browser`: the private headless browser only, on any
+    system with Chrome or Chromium.
+  - `--computer desktop`: your own screen (X11; Wayland through the
+    desktop portal on GNOME and KDE, or the compositor's own protocols on
+    Hyprland, Sway, river and Wayfire), only after you say yes each
+    session, told that every screenshot goes to the model's provider. `[computer] real_desktop =
+    "allow"` skips the question for unattended runs, `"never"` refuses it.
+  - Anthropic's models get Anthropic's own computer tool, OpenAI's
+    `computer-use-preview` its own through the Responses API (nothing
+    stored at OpenAI; its safety checks ask you), every other model a
+    `computer` function tool with the same actions. Screenshots are scaled
+    to 1280×800 and clicks scaled back; only the last few are sent again.
+  - The screen counts as untrusted content, and text typed into the
+    sandbox goes through the exfiltration guard.
+  - `/computer` shows it, switches, pauses, stops or turns it off;
+    `[computer]` in your own `code.toml` sets the defaults.
+- **`cloak mcp --computer`**: the same sandboxed desktop as an MCP tool,
+  for any client, with screenshots as image content; its connections
+  follow the agent's profile.
+- **Desktop app:** a running agent's computer shows in the sidebar: watch
+  its screen live, pause the model, take over with your own clicks and
+  keys.
+
+- **Desktop app:** delete a message, from your history or (your own) for
+  everyone: the contact's or group's app takes it out of theirs. Only the
+  sender's own messages can go that way. Older versions ignore it.
+- **Messaging:** two contacts meet again when one side vanished without
+  the relay knowing (Ctrl-C, a closed chat, a crash): its leftover
+  waiting connection kept the meeting place taken for up to 10 minutes,
+  so `send --wait`, `receive --from` and chats took minutes to connect.
+  A pairing nobody answers in 20 seconds is let go, a taken meeting
+  place is asked for less and less often, and connections close before
+  cloak exits.
+- **VPN:** a server that doesn't answer the handshake is skipped under all
+  its routes at once (a dead multihop entry cost 5 seconds per exit
+  behind it).
+- **Messaging:** `cloak chat NAME`, `receive --from`, `send --to` and the
+  desktop app get going in seconds instead of up to a minute or more:
+  - the VPN tunnels of every mailbox to be opened (and of the meeting
+    channels) come up all at once beforehand, so opening mailboxes one at
+    a time, with pauses, doesn't wait on a tunnel each (the relay sees
+    nothing of it; the pauses stay).
+  - `cloak chat NAME` comes up as soon as it knows whether they're online
+    (it looks for them and watches their mailbox at once), and what they
+    left shows up on the screen as it's collected, once: it was collected
+    twice before the screen came up. While the chat is on, only today's
+    mailbox is looked at when the relay says something came.
+  - `cloak receive --from NAME` takes a sender who's waiting
+    (`send --wait`) first, and collects what they left after it: an old
+    item in the mailbox used to end it, leaving the sender waiting. With
+    nothing either way, it collects while it waits on the meeting channel.
+  - `cloak send --to NAME` of something bigger than a mailbox takes, to
+    someone offline, waits for them (as `--wait` does) and says so,
+    instead of failing.
+  - A VPN server that didn't answer is remembered for a few minutes in
+    the cache folder (its address and public key only), so the next
+    command skips it at once instead of waiting for its handshake again.
+  - The desktop app warms every mailbox's tunnel at once on a full check,
+    and when the relay says something came, looks only in that contact's
+    recent mailboxes.
+  - `-v` shows seconds since the start on each line, to see where the
+    time goes.
+- **cloak-send (library):** `mailbox::collect_with` with `Options`
+  (`recent`: only the mailboxes that can still get something; `stop`: a
+  `Stop` that ends a collect between items, never halfway through one),
+  `mailbox::prepare`, `net::prepare_channels`. `Link::wait_for` looks for
+  a waiting sender first and returns `Incoming { left, live, more }`
+  (both, when there's both), and takes a `waiting` callback.
+
+- **cloak:** `cloak desktop` opens the desktop app (from `CLOAK_DESKTOP`,
+  next to `cloak`, on your `PATH`, or where its installers put it), or
+  says how to get it.
+
 ## 0.8.2 (2026-12-19)
 
 - **cloak code:** `ask_timeout = "5m"` in code.toml (or `--ask-timeout

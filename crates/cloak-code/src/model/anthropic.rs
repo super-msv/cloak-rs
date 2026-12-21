@@ -79,6 +79,11 @@ impl Anthropic {
                 .tools
                 .iter()
                 .map(|t| {
+                    if let Some((w, h)) = r.computer
+                        && t.name == crate::computer::TOOL
+                    {
+                        return computer_tool(r.model, w, h);
+                    }
                     let mut tool = json!({
                         "name": t.name, "description": t.description, "input_schema": t.schema,
                     });
@@ -114,11 +119,17 @@ impl Anthropic {
         events: &UnboundedSender<Event>,
         cancel: &CancellationToken,
     ) -> Result<Reply, ModelError> {
-        let headers = vec![
+        let mut headers = vec![
             ("content-type".to_string(), "application/json".to_string()),
             ("x-api-key".to_string(), self.key.to_string()),
             ("anthropic-version".to_string(), VERSION.to_string()),
         ];
+        if r.computer.is_some() && r.tools.iter().any(|t| t.name == crate::computer::TOOL) {
+            headers.push((
+                "anthropic-beta".to_string(),
+                computer_version(r.model).1.to_string(),
+            ));
+        }
         let body = serde_json::to_vec(&self.body(r)).expect("serializes");
         let url = format!("{}/v1/messages", self.base_url);
         let stream = self.transport.post(&url, &headers, body).await?;
@@ -135,7 +146,81 @@ impl Anthropic {
     }
 }
 
+/// The version of Anthropic's computer tool for `model`, and the beta
+/// header that turns it on: `computer_20251124` (with zoom) for Opus 4.5
+/// and the models after it, `computer_20250124` before.
+pub fn computer_version(model: &str) -> (&'static str, &'static str) {
+    let lower = model.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split(['-', '.', '@', ':']).collect();
+    let family = parts
+        .iter()
+        .position(|p| matches!(*p, "opus" | "sonnet" | "haiku"));
+    let num = |s: Option<&&str>| s.and_then(|s| s.parse::<u32>().ok()).filter(|n| *n < 100);
+    // `claude-opus-4-5`: the version after the family; `claude-3-7-sonnet`:
+    // before it.
+    let (major, minor) = match family {
+        Some(i) => match num(parts.get(i + 1)) {
+            Some(m) => (m, num(parts.get(i + 2)).unwrap_or(0)),
+            None if i >= 2 => (
+                num(parts.get(i - 2)).unwrap_or(0),
+                num(parts.get(i - 1)).unwrap_or(0),
+            ),
+            None => (num(parts.get(i.wrapping_sub(1))).unwrap_or(0), 0),
+        },
+        None => (0, 0),
+    };
+    let opus = family.is_some_and(|i| parts[i] == "opus");
+    let newer = major >= 5 || (major == 4 && (minor >= 6 || (opus && minor >= 5)));
+    if newer {
+        ("computer_20251124", "computer-use-2025-11-24")
+    } else {
+        ("computer_20250124", "computer-use-2025-01-24")
+    }
+}
+
+/// Anthropic's own computer tool, for a display of `w`×`h`.
+pub fn computer_tool(model: &str, w: u32, h: u32) -> Value {
+    let (version, _) = computer_version(model);
+    let mut t = json!({
+        "type": version,
+        "name": crate::computer::TOOL,
+        "display_width_px": w,
+        "display_height_px": h,
+    });
+    if version == "computer_20251124" {
+        t["enable_zoom"] = true.into();
+    }
+    t
+}
+
 fn convert(m: &Message) -> Option<Value> {
+    // A tool's images go in its result.
+    let mut nested: std::collections::HashMap<&str, Vec<Value>> = Default::default();
+    let results: std::collections::HashSet<&str> = m
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            Block::ToolResult { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    for b in &m.content {
+        if let Block::Image {
+            media_type,
+            data,
+            tool: Some(t),
+            ..
+        } = b
+            && results.contains(t.as_str())
+        {
+            nested
+                .entry(t.as_str())
+                .or_default()
+                .push(json!({"type": "image", "source": {
+                    "type": "base64", "media_type": media_type, "data": data,
+                }}));
+        }
+    }
     let content: Vec<Value> = m
         .content
         .iter()
@@ -157,9 +242,21 @@ fn convert(m: &Message) -> Option<Value> {
                 id,
                 content,
                 is_error,
-            } => Some(json!({
-                "type": "tool_result", "tool_use_id": id, "content": content, "is_error": is_error,
-            })),
+            } => Some(match nested.get(id.as_str()) {
+                Some(images) => {
+                    let mut parts = vec![json!({"type": "text", "text": content})];
+                    parts.extend(images.iter().cloned());
+                    json!({
+                        "type": "tool_result", "tool_use_id": id, "content": parts,
+                        "is_error": is_error,
+                    })
+                }
+                None => json!({
+                    "type": "tool_result", "tool_use_id": id, "content": content,
+                    "is_error": is_error,
+                }),
+            }),
+            Block::Image { tool: Some(t), .. } if nested.contains_key(t.as_str()) => None,
             Block::Image {
                 media_type, data, ..
             } => Some(json!({"type": "image", "source": {
@@ -341,6 +438,7 @@ mod tests {
             messages: &msgs,
             max_tokens: 64000,
             effort: Some(Effort::High),
+            computer: None,
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let r = p.send(&req, &tx, &CancellationToken::new()).await.unwrap();
@@ -423,6 +521,7 @@ mod tests {
             messages: &msgs,
             max_tokens: 8000,
             effort: Some(Effort::Low),
+            computer: None,
         });
         let assistant = body["messages"][1]["content"].as_array().unwrap();
         assert_eq!(assistant.len(), 2);
@@ -446,6 +545,7 @@ mod tests {
             messages: &msgs,
             max_tokens: 10,
             effort: None,
+            computer: None,
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let r = p.send(&req, &tx, &CancellationToken::new()).await.unwrap();
@@ -460,6 +560,7 @@ mod tests {
             media_type: "image/jpeg".into(),
             data: "QUJD".into(),
             name: "a.jpg".into(),
+            tool: None,
         });
         let v = convert(&m).unwrap();
         assert_eq!(v["content"][1]["type"], "image");
@@ -468,5 +569,117 @@ mod tests {
         assert_eq!(v["content"][1]["source"]["data"], "QUJD");
         // The file's name stays here.
         assert!(!v.to_string().contains("a.jpg"));
+    }
+
+    #[test]
+    fn computer_versions() {
+        assert_eq!(computer_version("claude-opus-4-5").0, "computer_20251124");
+        assert_eq!(computer_version("claude-opus-5-5").0, "computer_20251124");
+        assert_eq!(computer_version("claude-sonnet-4-6").0, "computer_20251124");
+        assert_eq!(computer_version("claude-sonnet-5").0, "computer_20251124");
+        assert_eq!(computer_version("claude-sonnet-4-5").0, "computer_20250124");
+        assert_eq!(
+            computer_version("claude-3-7-sonnet-latest").0,
+            "computer_20250124"
+        );
+        assert_eq!(
+            computer_version("claude-opus-4-1-20250805").0,
+            "computer_20250124"
+        );
+        assert_eq!(
+            computer_version("claude-opus-4-5").1,
+            "computer-use-2025-11-24"
+        );
+        let t = computer_tool("claude-opus-5-5", 1280, 800);
+        assert_eq!(t["display_width_px"], 1280);
+        assert_eq!(t["enable_zoom"], true);
+        assert!(
+            computer_tool("claude-sonnet-4-5", 1, 1)
+                .get("enable_zoom")
+                .is_none()
+        );
+    }
+
+    /// The computer tool goes as Anthropic's own, with its beta header;
+    /// its screenshot goes inside its result.
+    #[tokio::test]
+    async fn the_computer_tool_is_native() {
+        let ok = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_vec();
+        let t = Arc::new(Recorded::new(vec![Ok(ok)]));
+        let p = Anthropic::new(DEFAULT_BASE, Zeroizing::new("k".into()), t.clone());
+        let tools = vec![
+            ToolSpec {
+                name: "read".into(),
+                description: "read".into(),
+                schema: json!({"type": "object"}),
+            },
+            ToolSpec {
+                name: crate::computer::TOOL.into(),
+                description: "use a computer".into(),
+                schema: json!({"type": "object"}),
+            },
+        ];
+        let msgs = vec![
+            Message::user("look"),
+            Message {
+                role: crate::model::Role::Assistant,
+                content: vec![Block::ToolUse {
+                    id: "c1".into(),
+                    name: "computer".into(),
+                    input: json!({"action": "screenshot"}),
+                }],
+            },
+            Message {
+                role: crate::model::Role::User,
+                content: vec![
+                    Block::ToolResult {
+                        id: "c1".into(),
+                        content: "1280×800".into(),
+                        is_error: false,
+                    },
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data: "UE5H".into(),
+                        name: "computer-screenshot.png".into(),
+                        tool: Some("c1".into()),
+                    },
+                ],
+            },
+        ];
+        let req = Request {
+            model: "claude-opus-5-5",
+            system: "s",
+            tools: &tools,
+            messages: &msgs,
+            max_tokens: 10,
+            effort: None,
+            computer: Some((1280, 800)),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = p.send(&req, &tx, &CancellationToken::new()).await;
+        let sent = t.sent.lock().unwrap();
+        assert!(
+            sent[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "anthropic-beta" && v == "computer-use-2025-11-24")
+        );
+        let body = sent[0].json();
+        assert_eq!(body["tools"][0]["name"], "read");
+        assert_eq!(body["tools"][1]["type"], "computer_20251124");
+        assert_eq!(body["tools"][1]["display_height_px"], 800);
+        let last = &body["messages"][2]["content"];
+        assert_eq!(last.as_array().unwrap().len(), 1, "{last}");
+        assert_eq!(last[0]["type"], "tool_result");
+        assert_eq!(last[0]["content"][0]["text"], "1280×800");
+        assert_eq!(last[0]["content"][1]["type"], "image");
+        assert_eq!(last[0]["content"][1]["source"]["data"], "UE5H");
+        // Not native: an ordinary function.
+        let body = p.body(&Request {
+            computer: None,
+            ..req
+        });
+        assert_eq!(body["tools"][1]["name"], "computer");
+        assert!(body["tools"][1]["input_schema"].is_object());
     }
 }

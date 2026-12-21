@@ -1190,6 +1190,7 @@ mod tests {
                     media_type: "image/png".into(),
                     data: "AA==".into(),
                     name: "x.png".into(),
+                    tool: None,
                 },
             ],
         });

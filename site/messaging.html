@@ -114,6 +114,7 @@ Starting a chat. The other person runs:
 <span class="p">$</span> cloak chat sam
 <span class="p">$</span> cloak contacts                         <span class="c"># names and safety numbers</span></pre>
       <p>Later meetings need both keys to find each other on the relay and to get through the handshake, so nobody else can join or pose as either of you.</p>
+      <p>Meeting takes seconds. The tunnels for your meeting place and your mailboxes come up all at once, before anything reaches the relay, while each mailbox is still opened on its own exit, one at a time. A chat opens as soon as cloak knows whether they're online, and what they left fills in behind it. <code>cloak receive --from</code> takes someone waiting to send first, then what they left. A side that vanished, like a closed laptop or Ctrl-C, no longer keeps you apart: cloak lets go of a meeting nobody answers and tries again.</p>
     </div>
   </div>
 </section>
@@ -126,7 +127,7 @@ Starting a chat. The other person runs:
       <p class="lede">If a contact isn't online, what you send waits in their mailbox on the relay, and the command returns. Up to 32 MB an item, kept 7 days.</p>
     </div>
     <div class="bento">
-      <div class="panel c3"><span class="tag">cloak message</span><h3>Leave it, collect it</h3><p><code>cloak chat sam</code> works the same way: type away, and it goes live when they join. <code>--wait</code> waits for them instead of leaving it.</p>
+      <div class="panel c3"><span class="tag">cloak message</span><h3>Leave it, collect it</h3><p><code>cloak chat sam</code> works the same way: type away, and it goes live when they join. <code>--wait</code> waits for them instead of leaving it, and something too big for a mailbox waits for them by itself.</p>
 <pre class="snippet"><span class="p">$</span> cloak send plans.pdf --to sam
 <span class="p">$</span> cloak message sam <span class="s">"plans are in"</span>   <span class="c"># or: cloak msg</span>
 

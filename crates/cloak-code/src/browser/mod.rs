@@ -76,6 +76,9 @@ pub struct Settings {
     pub local_ports: Vec<u16>,
     /// How long a page may take to load, and the browser to answer.
     pub timeout: Duration,
+    /// The pages' size in pixels, exactly (computer use's display size);
+    /// unset: the window's.
+    pub viewport: Option<(u32, u32)>,
 }
 
 impl Default for Settings {
@@ -84,6 +87,7 @@ impl Default for Settings {
             path: None,
             local_ports: Vec::new(),
             timeout: Duration::from_secs(30),
+            viewport: None,
         }
     }
 }
@@ -726,6 +730,14 @@ impl Browser {
             local,
         });
         cdp.call("Page.enable", json!({}), s).await?;
+        if let Some((w, h)) = self.settings.viewport {
+            cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                json!({"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false}),
+                s,
+            )
+            .await?;
+        }
         // Every request stops here first (and the proxy's login is
         // answered here, never by a person).
         cdp.call(
@@ -1133,6 +1145,59 @@ impl Browser {
         let page = self.read_live(live).await?;
         notes.extend(self.take_notes());
         Ok((page, notes))
+    }
+
+    /// Sends input to the open page as it is (computer use): DevTools
+    /// `Input.*` commands, in order. With `wait`, then waits for a
+    /// navigation they started, as a click does. Returns the notes (a
+    /// link to another site stopped, say).
+    pub async fn input(
+        &self,
+        calls: Vec<(&'static str, Value)>,
+        wait: bool,
+        ctx: &Context,
+    ) -> Result<Vec<String>, String> {
+        let _call = self.enter(ctx);
+        let mut guard = self.live.lock().await;
+        let live = guard
+            .as_mut()
+            .ok_or("no page is open: open one with browser_navigate")?;
+        let session = live
+            .tab
+            .as_ref()
+            .map(|t| t.session.clone())
+            .ok_or("no page is open: open one with browser_navigate")?;
+        let s = Some(session.as_str());
+        let (navs, loads, stopped) = self.marks();
+        for (method, params) in calls {
+            live.cdp.call(method, params, s).await?;
+        }
+        let mut notes = Vec::new();
+        if wait {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let was_stopped = self.shared.stopped.load(Ordering::Relaxed) > stopped;
+            if *self.shared.navs.borrow() > navs && !was_stopped && !self.wait_load(loads).await {
+                notes.push(format!(
+                    "the page was still loading after {}s",
+                    self.settings.timeout.as_secs()
+                ));
+            }
+            if self.shared.stopped.load(Ordering::Relaxed) > stopped {
+                self.back_from_error(live).await;
+            }
+            live.refs.clear();
+        }
+        notes.extend(self.take_notes());
+        Ok(notes)
+    }
+
+    /// Whether a page is open.
+    pub async fn has_page(&self) -> bool {
+        self.live
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|l| l.tab.is_some() && l.cdp.alive())
     }
 
     /// A screenshot of the open page (the part shown, or all of it), as

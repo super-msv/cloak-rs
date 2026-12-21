@@ -39,6 +39,9 @@ pub enum What {
     Timer,
     /// The sender's new identity key (see [`crate::rotate`]).
     Rotate,
+    /// The sender deletes their messages for everyone (see
+    /// [`crate::unsend`]).
+    Delete,
 }
 
 /// The sender's first message.
@@ -490,6 +493,7 @@ impl Target {
             (What::Reaction, _) => return Err("that's a reaction, not a file".into()),
             (What::Timer, _) => return Err("that's a timer setting, not a file".into()),
             (What::Rotate, _) => return Err("that's a change of key, not a file".into()),
+            (What::Delete, _) => return Err("that's a deletion, not a file".into()),
             (What::Device, _) => {
                 return Err("that's for linking a device: use `cloak devices link`".into());
             }

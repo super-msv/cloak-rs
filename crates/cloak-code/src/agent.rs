@@ -1936,14 +1936,26 @@ impl Agent {
                     self.host.run(id, name, input.clone(), events, cancel)
                 }))
                 .await;
-                for ((id, _, _), mut out) in batch.into_iter().zip(outs) {
+                for ((id, name, _), mut out) in batch.into_iter().zip(outs) {
                     if !out.images.is_empty() && !provider.vision() {
                         out.content.push_str(
-                            "\n\n(The image itself isn't shown: this model doesn't take images.)",
+                            "\n\n(The image itself isn't shown: this model doesn't take images.",
                         );
+                        if name == crate::computer::TOOL {
+                            out.content.push_str(
+                                " The computer's `describe` action gives the screen as text.",
+                            );
+                        }
+                        out.content.push(')');
                         out.images.clear();
                     }
-                    shown.extend(out.images.iter().map(crate::images::Image::block));
+                    shown.extend(out.images.iter().map(|i| {
+                        let mut b = i.block();
+                        if let Block::Image { tool, .. } = &mut b {
+                            *tool = Some(id.clone());
+                        }
+                        b
+                    }));
                     results.push(Block::ToolResult {
                         id,
                         content: out.content,
@@ -2016,6 +2028,12 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Result<Reply, crate::model::ModelError> {
         let messages = crate::model::for_provider(&self.session.messages, provider);
+        let messages = match self.host.registry.get(crate::computer::TOOL) {
+            Some(_) => std::borrow::Cow::Owned(
+                crate::computer::trim_screenshots(&messages, self.keep_screenshots()).into_owned(),
+            ),
+            None => messages,
+        };
         self.request(
             provider,
             &messages,
@@ -2026,6 +2044,27 @@ impl Agent {
             cancel,
         )
         .await
+    }
+
+    /// The computer tool's display size, when it's offered and the
+    /// provider should get it as its own computer tool.
+    fn native_computer(&self) -> Option<(u32, u32)> {
+        if !self.specs.iter().any(|s| s.name == crate::computer::TOOL) {
+            return None;
+        }
+        self.host
+            .registry
+            .get(crate::computer::TOOL)
+            .and_then(|t| t.native_computer())
+    }
+
+    /// How many computer screenshots the model is sent again.
+    fn keep_screenshots(&self) -> usize {
+        self.host
+            .registry
+            .get(crate::computer::TOOL)
+            .and_then(|t| t.keep_screenshots())
+            .unwrap_or(3)
     }
 
     /// Sends one request: every request to the model goes through here.
@@ -2073,6 +2112,7 @@ impl Agent {
             messages: &messages,
             max_tokens,
             effort,
+            computer: self.native_computer(),
         };
         let mut out =
             crate::sent::Outgoing::new(provider.name(), &self.session.model, &system, &messages);
@@ -2464,6 +2504,106 @@ mod tests {
             got.push(e);
         }
         got
+    }
+
+    fn with_computer(
+        dir: &std::path::Path,
+        fake: Arc<Fake>,
+        mode: crate::computer::Mode,
+    ) -> (Agent, Arc<cloak_computer::FakeScreen>) {
+        let (c, screen) = crate::computer::tests::over_fake(mode);
+        let mut registry = Registry::builtin();
+        registry.add(Arc::new(crate::computer::ComputerTool(c)));
+        let specs = registry.specs();
+        let host = ToolHost::new(registry, context(dir), Rules::default(), Mode::Auto, true);
+        let a = Agent {
+            backend: Backend::Model(fake),
+            host,
+            system: "test system".into(),
+            specs,
+            session: Session::new(dir, "fake", "fake-model"),
+            window: 100_000,
+            max_tokens: 1000,
+            effort: None,
+            notes: Vec::new(),
+        };
+        (a, screen)
+    }
+
+    /// A computer screenshot reaches the model as an image tied to its
+    /// call, the screen taints the session, and only the latest
+    /// screenshots go again.
+    #[tokio::test]
+    async fn the_computer_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = || ("computer", json!({"action": "screenshot"}));
+        let fake = Arc::new(Fake::new(vec![
+            turn("", vec![shot()]),
+            turn(
+                "",
+                vec![(
+                    "computer",
+                    json!({"action": "left_click", "coordinate": [10, 20]}),
+                )],
+            ),
+            turn("", vec![shot()]),
+            turn("", vec![shot()]),
+            turn("", vec![shot()]),
+            turn("Done.", vec![]),
+        ]));
+        let (mut a, screen) =
+            with_computer(dir.path(), fake.clone(), crate::computer::Mode::Sandbox);
+        run(&mut a, "look", vec![]).await;
+        assert!(!screen.inputs().is_empty());
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!(seen.len(), 6);
+        // The first screenshot: right after its result, tied to the call.
+        let after_first = seen[1].2.last().unwrap();
+        let Block::ToolResult { id, .. } = &after_first.content[0] else {
+            panic!("{after_first:?}")
+        };
+        assert!(after_first.content.iter().any(|b| matches!(b,
+            Block::Image { tool: Some(t), name, .. }
+                if t == id && name.starts_with(crate::computer::SCREENSHOT))));
+        // By the last request, five screenshots were taken (the click
+        // takes one too): three are sent.
+        let images = seen[5]
+            .2
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| matches!(b, Block::Image { .. }))
+            .count();
+        assert_eq!(images, 3);
+        assert!(a.host.ctx.agents.session().tainted().is_some());
+    }
+
+    /// The real desktop asks before its first use (saying screenshots go
+    /// to the provider); no means nothing is seen or sent.
+    #[tokio::test]
+    async fn the_real_desktop_asks_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::new(vec![
+            turn("", vec![("computer", json!({"action": "screenshot"}))]),
+            turn("ok", vec![]),
+        ]));
+        let (mut a, screen) =
+            with_computer(dir.path(), fake.clone(), crate::computer::Mode::Desktop);
+        let events = run(&mut a, "look", vec![Answer::No(None)]).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::Notice { text } if text.starts_with("asked: "))),
+            "{events:?}"
+        );
+        assert!(screen.inputs().is_empty());
+        let seen = fake.seen.lock().unwrap();
+        assert!(
+            !seen[1]
+                .2
+                .iter()
+                .flat_map(|m| &m.content)
+                .any(|b| matches!(b, Block::Image { .. }))
+        );
     }
 
     #[tokio::test]

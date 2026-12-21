@@ -59,6 +59,9 @@ pub struct Flags {
     /// `--direct-commands`: where the sandbox can't keep commands to
     /// cloak's proxy, let them run anyway.
     pub direct_commands: bool,
+    /// `--computer`: computer use, and where (`sandbox`, `browser`,
+    /// `desktop`, `off`).
+    pub computer: Option<String>,
 }
 
 /// A flag's value: JSON text as is, else the file it names.

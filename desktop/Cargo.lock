@@ -1240,12 +1240,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "cloak-computer"
+version = "0.8.3"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "image",
+ "libc",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "cloak-desktop"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "block2",
  "chacha20poly1305 0.10.1",
  "clap",
+ "cloak-computer",
  "cloak-reqwest",
  "cloak-send",
  "cloak-vpn",
@@ -1275,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-netstack"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytes",
  "cloak-reqwest",
@@ -1289,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-policy"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "reqwest",
@@ -1300,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-reqwest"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "arti-client",
  "base64 0.22.1",
@@ -1337,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-send"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "age",
  "bech32",
@@ -1371,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "cloak-vpn"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "clap",
  "cloak-netstack",

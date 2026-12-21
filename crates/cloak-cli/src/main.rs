@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 mod commands;
+mod desktop;
 mod doctor;
 mod vault;
 mod wipe;
@@ -22,6 +23,7 @@ Start here
   wipe --now           Destroy your encrypted settings at once
   doctor               Check for leaks: your address, DNS, IPv6, the system
                        VPN and your settings (--compare-direct, --json)
+  desktop              Open the desktop app
   doctor --leaks       A self-contained leak test: every path's exit, DNS,
                        IPv6, WebRTC, the kill switch with the tunnel gone
 
@@ -101,6 +103,24 @@ from it (or the values by hand), saves the credentials in your settings
 folder, then fetches your address through the VPN to test them. Run it as
 root (Administrator on Windows) to set up the system-wide VPN (`cloak up`).
 ";
+
+/// `cloak mcp`: cloak-agents' server, with cloak code's computer tool
+/// (`--computer`, Linux).
+fn mcp(args: Vec<OsString>) -> ExitCode {
+    cloak_agents::cli::mcp_main_with(
+        args,
+        Box::new(|extra: &cloak_agents::tool::Extra| {
+            #[cfg(target_os = "linux")]
+            return cloak_code::computer::mcp::tools(extra);
+            #[cfg(not(target_os = "linux"))]
+            if extra.computer {
+                Err("the computer tool's sandboxed desktop is Linux only for now".into())
+            } else {
+                Ok(Vec::new())
+            }
+        }),
+    )
+}
 
 /// `cloak setup`, then a test through the new credentials. `args` are what
 /// follows `setup`: only `--help` is taken.
@@ -207,8 +227,9 @@ fn run(mut args: Vec<OsString>) -> ExitCode {
         "vault" => vault::main(rest(2, "cloak vault")),
         "wipe" => wipe::main(rest(2, "cloak wipe")),
         "agent" => cloak_agents::cli::main_from(rest(2, "cloak agent")),
-        "mcp" => cloak_agents::cli::mcp_main(rest(2, "cloak mcp")),
+        "mcp" => mcp(rest(2, "cloak mcp")),
         "doctor" => doctor::main(rest(2, "cloak doctor")),
+        "desktop" => desktop::main(rest(2, "cloak desktop")),
         "tunnel" => cloak_tunnel::main_from(rest(2, "cloak tunnel"), &["tunnel"]),
         "run" | "socks" | "connect" => cloak_tunnel::main_from(rest(1, "cloak"), &["tunnel"]),
         "vpn" => cloak_vpn::main_from(rest(2, "cloak vpn"), &["vpn"]),

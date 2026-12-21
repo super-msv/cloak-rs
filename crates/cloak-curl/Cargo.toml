@@ -33,7 +33,7 @@ tor-pt = ["tor", "cloak-reqwest/tor-pt"]
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 cloak-reqwest = { workspace = true, features = ["cli"] }
-cloak-vpn = { path = "../cloak-vpn", version = "0.8.2", optional = true }
+cloak-vpn = { path = "../cloak-vpn", version = "0.8.3", optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
 reqwest = { workspace = true, features = ["gzip", "brotli", "deflate", "zstd"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "fs", "io-std"] }

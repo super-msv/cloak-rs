@@ -292,6 +292,7 @@ pub mod style;
 pub mod tor;
 mod tunnel;
 mod udp_over_tcp;
+mod unreachable;
 pub mod vault;
 
 pub use bootstrap::Bootstrap;

@@ -155,6 +155,34 @@ pub struct Policy {
     /// ([`devices`]).
     #[serde(default)]
     pub devices: Vec<devices::Allow>,
+    /// A display of its own instead of yours (the computer-use desktop's
+    /// virtual one): with the `display` device allowed, commands get it
+    /// (its socket, and its cookie read-only), never your Wayland or X11
+    /// session.
+    #[serde(default)]
+    pub display: Option<OwnDisplay>,
+}
+
+/// A display commands use instead of yours ([`Policy::display`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnDisplay {
+    /// `:N`.
+    pub display: String,
+    /// Its cookie's file.
+    pub xauthority: PathBuf,
+}
+
+impl Policy {
+    /// What the devices' plan reads for `var`: the own display's, where
+    /// there is one, else yours.
+    pub fn display_var(&self, var: &str) -> Option<String> {
+        match (&self.display, var) {
+            (Some(d), "DISPLAY") => Some(d.display.clone()),
+            (Some(d), "XAUTHORITY") => Some(d.xauthority.to_string_lossy().into_owned()),
+            (Some(_), "WAYLAND_DISPLAY") => None,
+            _ => std::env::var(var).ok(),
+        }
+    }
 }
 
 /// An overlay for one command (Linux): the project is the lower layer.
@@ -579,6 +607,7 @@ impl Policy {
             shared_git: shared_git(workspace),
             overlay: None,
             devices: Vec::new(),
+            display: None,
         }
     }
 

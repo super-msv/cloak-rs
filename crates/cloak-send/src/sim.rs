@@ -103,6 +103,16 @@ mod replace {
         /// Connects to `host:port`, with the isolation key the connection
         /// would have through a VPN or Tor.
         fn dial(&self, host: &str, port: u16, isolation: &str) -> Dialing;
+        /// Starts what a connection under `isolation` would go through,
+        /// without connecting (see `cloak_reqwest::Connector::prepare`).
+        fn prepare(
+            &self,
+            _host: &str,
+            _port: u16,
+            _isolation: &str,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async {})
+        }
     }
 
     /// What a simulation replaces.

@@ -416,7 +416,8 @@ impl LinkArgs {
             tracing_subscriber::fmt()
                 .with_env_filter("cloak_reqwest=debug,cloak_send=debug")
                 .with_writer(|| crate::chat_ui::LogWriter)
-                .without_time()
+                // Seconds since the start, to see where the time goes.
+                .with_timer(tracing_subscriber::fmt::time::uptime())
                 .with_target(false)
                 .try_init()
                 .ok();
@@ -520,6 +521,9 @@ pub fn command_names() -> Vec<String> {
         .collect()
 }
 
+/// The result of a command stopped with Ctrl-C.
+const INTERRUPTED: &str = "interrupted";
+
 /// Runs the command line: `args` is `cloak <send|receive|chat|relay> …`.
 pub fn main_from(args: Vec<OsString>) -> ExitCode {
     let warnings = cloak_reqwest::envfile::load_default();
@@ -537,8 +541,19 @@ pub fn main_from(args: Vec<OsString>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match runtime.block_on(run(cli.command)) {
+    let result = runtime.block_on(async {
+        let result = tokio::select! {
+            r = run(cli.command) => r,
+            _ = tokio::signal::ctrl_c() => Err(INTERRUPTED.into()),
+        };
+        // What the command dropped (on Ctrl-C, everything) closes before
+        // the program ends, so the relay knows we left.
+        net::settle(std::time::Duration::from_secs(1)).await;
+        result
+    });
+    match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e == INTERRUPTED => ExitCode::from(130),
         // Already shown (by the chat screen).
         Err(e) if e == crate::chat_ui::SHOWN => ExitCode::FAILURE,
         Err(e) => {
@@ -587,44 +602,7 @@ async fn run(command: Command) -> Result<(), String> {
             port,
             link,
             ..
-        } if code.is_empty() => {
-            let (me, them) = (me()?, contact(&name)?);
-            let link = link.link().await?;
-            // Opened first: nothing left meanwhile is missed.
-            let mut watcher = mailbox::Watcher::open(&link, &me, &them).await.ok();
-            if collect(
-                &link,
-                &me,
-                &them,
-                &mut Collect::files(output.as_deref(), yes),
-            )
-            .await?
-                > 0
-            {
-                return Ok(());
-            }
-            eprintln!("Waiting for {} to send (Ctrl-C to cancel)...", them.name);
-            let meet = link.meet(&me, &them);
-            tokio::pin!(meet);
-            loop {
-                tokio::select! {
-                    met = &mut meet => {
-                        let (mut session, _) = met?;
-                        let offer = crate::read_offer(&mut session).await?;
-                        return receive_offer(session, offer, output, yes, port).await;
-                    }
-                    // Left in the mailbox (they found nobody waiting).
-                    open = mailbox::changed(&mut watcher, mailbox::recheck(), mailbox::Pace::Background) => {
-                        if !open {
-                            watcher = mailbox::Watcher::open(&link, &me, &them).await.ok();
-                        }
-                        if collect(&link, &me, &them, &mut Collect::files(output.as_deref(), yes)).await? > 0 {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
+        } if code.is_empty() => receive_from(&name, output, yes, port, &link).await,
         Command::Receive {
             code,
             output,
@@ -995,16 +973,20 @@ async fn send(
             let link = args.link().await?;
             match link.meet_now(&me, &them).await? {
                 Some((session, _)) => session,
+                // Too big for their mailbox: it waits for them, as
+                // --wait would.
+                None if too_big_to_leave(&offer) => {
+                    eprintln!(
+                        "{} isn't online, and {} is too big to leave in a mailbox (at most {} MB): \
+                         waiting for them to receive it (`cloak receive --from` with your name; \
+                         Ctrl-C to cancel)...",
+                        them.name,
+                        describe(&offer),
+                        mailbox::CONTENT_MAX / 1_000_000
+                    );
+                    link.meet(&me, &them).await?.0
+                }
                 None => {
-                    if offer.size.is_some_and(|s| s > mailbox::CONTENT_MAX) {
-                        return Err(format!(
-                            "{} isn't online, and {} is too big to leave in a mailbox (at most {} MB): \
-                             use --wait to wait for them",
-                            them.name,
-                            describe(&offer),
-                            mailbox::CONTENT_MAX / 1_000_000
-                        ));
-                    }
                     let mut progress = progress();
                     let content = Content::Source(&source);
                     let result = mailbox::leave_checked(
@@ -1069,6 +1051,11 @@ async fn send(
     Ok(())
 }
 
+/// Whether `offer` is too big for a mailbox: it can only go live.
+fn too_big_to_leave(offer: &crate::Offer) -> bool {
+    offer.size.is_some_and(|s| s > mailbox::CONTENT_MAX)
+}
+
 fn confirm(question: &str) -> Result<bool, String> {
     if !io::stdin().is_terminal() {
         return Err("not asking without a terminal: pass --yes to accept".into());
@@ -1095,6 +1082,51 @@ async fn receive(
     let link = args.link().await?;
     let (session, offer) = link.join(&code).await?;
     receive_offer(session, offer, output, yes, port).await
+}
+
+/// `cloak receive --from NAME`: what they left, and what they're sending
+/// live (both, if there's both); with neither, waits for them.
+async fn receive_from(
+    name: &str,
+    output: Option<PathBuf>,
+    yes: bool,
+    port: Option<u16>,
+    args: &LinkArgs,
+) -> Result<(), String> {
+    let (me, them) = (me()?, contact(name)?);
+    let link = args.link().await?;
+    let mut how = Collect::files(output.as_deref(), yes);
+    let mut left = 0;
+    let got = {
+        let mut choose = chooser(&them, &mut how, &mut left);
+        let mut progress = progress();
+        let mut waiting = || {
+            end_progress();
+            eprintln!("Waiting for {} to send (Ctrl-C to cancel)...", them.name);
+        };
+        let got = link
+            .wait_for(
+                &me,
+                &them,
+                &store()?,
+                &mut choose,
+                &mut progress,
+                &mut waiting,
+            )
+            .await;
+        end_progress();
+        got?
+    };
+    show(&link, &me, &them, got.left, &how, left).await?;
+    if let Some((session, offer)) = got.live {
+        let output = how.output.map(|p| p.to_path_buf());
+        receive_offer(*session, offer, output, yes, port).await?;
+    }
+    // What the live transfer came before.
+    if got.more {
+        collect(&link, &me, &them, &mut how).await?;
+    }
+    Ok(())
 }
 
 /// `cloak share`: offers a port, to a contact (again each time they come)
@@ -1875,9 +1907,6 @@ fn ago(at: u64) -> String {
     }
 }
 
-/// Collects what `them` left for you: messages are printed; files are
-/// saved (asking first, unless `yes`), or left for later with
-/// `messages_only`. Returns how many items it collected.
 /// How [`collect`] treats what it finds.
 struct Collect<'a> {
     output: Option<&'a std::path::Path>,
@@ -1908,29 +1937,49 @@ impl<'a> Collect<'a> {
     }
 }
 
+/// Collects what `them` left for you: messages are printed; files are
+/// saved (asking first, unless `yes`), or left for later with
+/// `messages_only`. Returns how many items it collected.
 async fn collect(
     link: &Link,
     me: &Identity,
     them: &Contact,
     how: &mut Collect<'_>,
 ) -> Result<usize, String> {
+    let mut left = 0;
+    let result = {
+        let mut choose = chooser(them, how, &mut left);
+        let mut progress = progress();
+        let result = mailbox::collect(link, me, them, &store()?, &mut choose, &mut progress).await;
+        end_progress();
+        result
+    };
+    show(link, me, them, result?, how, left).await
+}
+
+/// What [`collect`] does with each item, as `how` says: `left` counts
+/// the files left for later.
+fn chooser<'a>(
+    them: &'a Contact,
+    how: &'a mut Collect<'_>,
+    left: &'a mut usize,
+) -> impl FnMut(&mailbox::Header) -> Result<Choice, String> + Send + 'a {
     let (output, yes, messages_only) = (how.output, how.yes, how.messages_only);
     let notify = how.watching.as_ref().is_some_and(|(_, n)| *n);
     let mut asked = how.watching.as_mut().map(|(a, _)| &mut **a);
-    let mut left = 0;
-    let mut choose = |h: &mailbox::Header| -> Result<Choice, String> {
+    move |h: &mailbox::Header| -> Result<Choice, String> {
         let offer = &h.offer;
         if offer.what == What::Group {
             return Ok(Choice::Memory(1 << 20));
         }
-        if offer.what == What::Reaction {
+        if offer.what == What::Reaction || offer.what == What::Delete {
             return Ok(Choice::Memory(4096));
         }
         if offer.what == What::Message {
             return Ok(Choice::Memory(mailbox::CONTENT_MAX));
         }
         if messages_only || !matches!(offer.what, What::File | What::Folder | What::Stream) {
-            left += 1;
+            *left += 1;
             return Ok(Choice::Leave);
         }
         if let Some(asked) = asked.as_deref_mut() {
@@ -1963,15 +2012,26 @@ async fn collect(
         );
         if !yes && !confirm(&question)? {
             eprintln!("Left in the mailbox for later.");
-            left += 1;
+            *left += 1;
             return Ok(Choice::Leave);
         }
         Ok(Choice::Save(target))
-    };
-    let mut progress = progress();
-    let result = mailbox::collect(link, me, them, &store()?, &mut choose, &mut progress).await;
-    end_progress();
-    let collected = result?;
+    }
+}
+
+/// Shows what [`collect`] got (messages printed, files said where they
+/// were saved) and returns how many there were; `left` files were left
+/// for later.
+async fn show(
+    link: &Link,
+    me: &Identity,
+    them: &Contact,
+    collected: Vec<mailbox::Collected>,
+    how: &Collect<'_>,
+    left: usize,
+) -> Result<usize, String> {
+    let messages_only = how.messages_only;
+    let notify = how.watching.as_ref().is_some_and(|(_, n)| *n);
     let (changes, collected) = crate::group::take(link, &store()?, me, &them.key, collected).await;
     for c in &changes {
         eprintln!("{}.", crate::chat_ui::change_text(c));
@@ -1994,6 +2054,8 @@ async fn collect(
                     );
                 }
             }
+            // The command line keeps no history: nothing to delete.
+            (Some(_), _) if c.header.offer.what == What::Delete => {}
             (Some(data), _) if c.header.offer.what == What::Rotate => {
                 if !data.is_empty() {
                     eprintln!("{}.", transfer::clean(&String::from_utf8_lossy(data)));
@@ -2079,6 +2141,9 @@ async fn collect_groups(
                 let notice = crate::timer::notice(&from, s.secs);
                 eprintln!("In @{group}: {notice} ({when}).");
             }
+            continue;
+        }
+        if p.header.offer.what == What::Delete {
             continue;
         }
         if p.header.offer.what == What::Message {
@@ -2511,31 +2576,24 @@ fn notification_command(text: &str) -> std::process::Command {
 async fn contact_chat(name: &str, args: &LinkArgs) -> Result<(), String> {
     let (me, them) = (me()?, contact(name)?);
     let link = args.link().await?;
-    // Messages left while you were away first; the chat goes ahead without.
-    if let Err(e) = collect(&link, &me, &them, &mut Collect::messages()).await {
-        eprintln!("(couldn't check for messages from {}: {e})", them.name);
-    }
     let note = format!(
         "safety number {} · nothing is stored",
         safety_number(me.public(), &them.key)
     );
-    let met = link.meet_now(&me, &them).await?;
-    if met.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
-        let dir = store()?;
-        let offline = crate::chat_ui::Offline {
-            link: &link,
-            me: &me,
-            them: &them,
-            dir: &dir,
-        };
-        let note = format!(
-            "safety number {} · messages left while they're away stay in their mailbox up to 7 days{}",
-            safety_number(me.public(), &them.key),
-            timer_note(crate::timer::for_contact(&dir, &them.key))
-        );
-        return crate::chat_ui::run_offline(offline, &note).await;
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return chat_screen(&link, &me, &them, note).await;
     }
-    let (mut session, leads) = match met {
+    // Messages left while you were away, while looking for them online
+    // (each on its own connection): the chat goes ahead without the first.
+    let mut messages = Collect::messages();
+    let (left, met) = tokio::join!(
+        collect(&link, &me, &them, &mut messages),
+        link.meet_now(&me, &them)
+    );
+    if let Err(e) = left {
+        eprintln!("(couldn't check for messages from {}: {e})", them.name);
+    }
+    let (mut session, leads) = match met? {
         Some(met) => met,
         None => {
             eprintln!(
@@ -2545,20 +2603,68 @@ async fn contact_chat(name: &str, args: &LinkArgs) -> Result<(), String> {
             link.meet(&me, &them).await?
         }
     };
-    if leads {
-        crate::offer_chat(&mut session).await?;
-    } else {
-        let offer = crate::read_offer(&mut session).await?;
-        if offer.what != What::Chat {
-            let _ = crate::decline(&mut session).await;
-            return Err(format!(
-                "{} is sending you something: run `cloak receive --from {}`",
-                them.name, them.name
-            ));
-        }
-        crate::accept_chat(&mut session).await?;
-    }
+    agree_on_chat(&mut session, leads, &them).await?;
     talk(session, &them.name, &note).await
+}
+
+/// A contact chat on the terminal's chat screen, which comes up as soon
+/// as it's known whether they're online: looking for them, and watching
+/// their mailbox, at once. What they left is collected on the screen
+/// meanwhile (once the watcher is open: nothing left in between is
+/// missed), and shows up there.
+async fn chat_screen(
+    link: &Link,
+    me: &Identity,
+    them: &Contact,
+    note: String,
+) -> Result<(), String> {
+    let dir = store()?;
+    let (met, watcher) = tokio::join!(
+        link.meet_now(me, them),
+        mailbox::Watcher::open(link, me, them)
+    );
+    let offline = crate::chat_ui::Offline {
+        link,
+        me,
+        them,
+        dir: &dir,
+        watcher: watcher.ok(),
+    };
+    match met? {
+        Some((mut session, leads)) => {
+            agree_on_chat(&mut session, leads, them).await?;
+            crate::chat_ui::run_contact(offline, Some(session), &note).await
+        }
+        None => {
+            let note = format!(
+                "safety number {} · messages left while they're away stay in their mailbox up to 7 days{}",
+                safety_number(me.public(), &them.key),
+                timer_note(crate::timer::for_contact(&dir, &them.key))
+            );
+            crate::chat_ui::run_contact(offline, None, &note).await
+        }
+    }
+}
+
+/// Agrees on a chat with a contact just met: the side that `leads` offers
+/// it, the other takes it (and turns down anything else).
+async fn agree_on_chat(
+    session: &mut crate::Session,
+    leads: bool,
+    them: &Contact,
+) -> Result<(), String> {
+    if leads {
+        return crate::offer_chat(session).await;
+    }
+    let offer = crate::read_offer(session).await?;
+    if offer.what != What::Chat {
+        let _ = crate::decline(session).await;
+        return Err(format!(
+            "{} is sending you something: run `cloak receive --from {}`",
+            them.name, them.name
+        ));
+    }
+    crate::accept_chat(session).await
 }
 
 #[cfg(test)]

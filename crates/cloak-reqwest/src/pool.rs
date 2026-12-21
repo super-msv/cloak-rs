@@ -31,6 +31,9 @@ fn early_check(connect_timeout: Duration) -> Duration {
 
 /// Entry servers tried before giving up on bringing an exit up.
 const ENTRY_ATTEMPTS: usize = 3;
+/// How a tunnel's error starts when its server never answered the
+/// handshake (see `tunnel.rs`).
+const NO_HANDSHAKE: &str = "no WireGuard handshake reply";
 /// How the error starts when no entry server could be reached.
 const ENTRY_FAILED: &str = "entry ";
 /// Keepalive (seconds) for both tunnels of a multihop route, so the entry
@@ -49,6 +52,9 @@ pub(crate) struct Settings {
     /// Every tunnel makes the post-quantum exchange its server offers (all
     /// of them offer one: the others were left out).
     pub quantum: bool,
+    /// Where servers that failed are remembered for the next program (see
+    /// [`crate::unreachable`]); None: not at all.
+    pub remember: Option<std::path::PathBuf>,
 }
 
 pub(crate) struct Pool {
@@ -78,8 +84,19 @@ impl Pool {
         settings: Settings,
     ) -> Arc<Pool> {
         let tunnels = endpoints.iter().map(|_| Mutex::new(None)).collect();
-        let cooldown = endpoints.iter().map(|_| AtomicU64::new(0)).collect();
-        let entry_cooldown = entries.iter().map(|_| AtomicU64::new(0)).collect();
+        // Servers an earlier program found dead stay skipped as long as
+        // they would have in it.
+        let remembered = |list: &[Endpoint]| -> Vec<AtomicU64> {
+            let left = match &settings.remember {
+                Some(file) => crate::unreachable::load(file, list),
+                None => vec![Duration::ZERO; list.len()],
+            };
+            left.iter()
+                .map(|d| AtomicU64::new(d.as_millis() as u64))
+                .collect()
+        };
+        let cooldown = remembered(&endpoints);
+        let entry_cooldown = remembered(&entries);
         Arc::new(Pool {
             endpoints,
             tunnels,
@@ -230,7 +247,11 @@ impl Pool {
                 // for a while.
                 Err(ConnectError::Tunnel(e)) => {
                     tracing::warn!(endpoint = %endpoint.name, error = %e, "VPN endpoint failed");
-                    self.cool_down(index);
+                    if e.starts_with(NO_HANDSHAKE) {
+                        self.cool_down_server(index);
+                    } else {
+                        self.cool_down(index);
+                    }
                     self.strategy
                         .report(&self.endpoints, index, Outcome::TunnelFailed);
                     last_error = format!("{}: {e}", endpoint.name);
@@ -242,6 +263,25 @@ impl Pool {
             io::ErrorKind::NotConnected,
             format!("no working VPN tunnel after {attempts} endpoints (last: {last_error})"),
         ))
+    }
+
+    /// Starts the tunnel the strategy would pick for `host:port` under
+    /// `isolation` (see [`crate::Connector::prepare`]); a failed one is
+    /// cooled down as a connection's would be.
+    pub async fn prepare(&self, host: &str, port: u16, isolation: &str) {
+        let Ok(index) = self.pick(host, port, 0, isolation) else {
+            return;
+        };
+        if let Err(e) = self.tunnel(index).await {
+            tracing::debug!(endpoint = %self.endpoints[index].name, "preparing: {e}");
+            if e.starts_with(NO_HANDSHAKE) {
+                self.cool_down_server(index);
+            } else if !e.starts_with(ENTRY_FAILED) {
+                self.cool_down(index);
+            }
+            self.strategy
+                .report(&self.endpoints, index, Outcome::TunnelFailed);
+        }
     }
 
     /// Connects through `tunnel`, within the connect timeout (`None` once
@@ -289,12 +329,16 @@ impl Pool {
     /// times) while it picks ones that recently failed.
     fn pick(&self, host: &str, port: u16, attempt: usize, isolation: &str) -> io::Result<usize> {
         let mut index = 0;
-        for _ in 0..32 {
+        for i in 0..32 {
             index = self.strategy.select(&Selection {
                 endpoints: &self.endpoints,
                 host,
                 port,
-                attempt,
+                // Asked again, it's as for another try: a strategy that
+                // keeps a site on one endpoint (`Sticky`) would otherwise
+                // pick the same, cooling one (one at the same server as a
+                // route that failed) every time.
+                attempt: if i == 0 { attempt } else { attempt.max(1) },
                 isolation,
             });
             if index >= self.endpoints.len() {
@@ -342,6 +386,23 @@ impl Pool {
     fn cool_down(&self, index: usize) {
         let until = self.now_ms() + self.settings.cooldown.as_millis() as u64;
         self.cooldown[index].store(until, Ordering::Relaxed);
+        if let Some(file) = &self.settings.remember {
+            crate::unreachable::remember(file, &self.endpoints[index], self.settings.cooldown);
+        }
+    }
+
+    /// Skips, for a while, every endpoint at the same server address as
+    /// `index`: one that gave no handshake reply. A provider's multihop
+    /// routes all start at their entry server's address, and when it's
+    /// down, trying its other routes one by one costs a handshake timeout
+    /// each.
+    fn cool_down_server(&self, index: usize) {
+        let ip = self.endpoints[index].wireguard.server.ip();
+        for (i, e) in self.endpoints.iter().enumerate() {
+            if e.wireguard.server.ip() == ip {
+                self.cool_down(i);
+            }
+        }
     }
 
     /// The running tunnel for an endpoint, starting it if needed. Concurrent
@@ -421,6 +482,9 @@ impl Pool {
                     tracing::warn!(entry = %entry.name, error = %e, "entry server failed");
                     let until = self.now_ms() + self.settings.cooldown.as_millis() as u64;
                     self.entry_cooldown[index].store(until, Ordering::Relaxed);
+                    if let Some(file) = &self.settings.remember {
+                        crate::unreachable::remember(file, entry, self.settings.cooldown);
+                    }
                     last_error = format!("{ENTRY_FAILED}{}: {e}", entry.name);
                 }
             }

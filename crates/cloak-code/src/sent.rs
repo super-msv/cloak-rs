@@ -156,6 +156,7 @@ fn stored_form(m: &Message) -> Message {
                     media_type,
                     data,
                     name,
+                    tool,
                 } => Block::Image {
                     media_type: media_type.clone(),
                     data: format!(
@@ -164,6 +165,7 @@ fn stored_form(m: &Message) -> Message {
                         data.len()
                     ),
                     name: name.clone(),
+                    tool: tool.clone(),
                 },
                 b => b.clone(),
             })
@@ -276,6 +278,7 @@ impl Log {
                     media_type,
                     data,
                     name,
+                    ..
                 } = b
                 {
                     r.images.push(format!(
@@ -617,6 +620,7 @@ impl Log {
                         media_type,
                         data,
                         name,
+                        ..
                     } => out.push(format!("  [image {name} ({media_type}), {data}]")),
                 }
             }
@@ -747,6 +751,7 @@ mod tests {
                         media_type: "image/png".into(),
                         data: "A".repeat(4096),
                         name: "shot.png".into(),
+                        tool: None,
                     },
                 ],
             },

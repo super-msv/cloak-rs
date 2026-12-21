@@ -191,6 +191,7 @@ pub mod sim;
 pub mod strip;
 pub mod timer;
 pub mod transfer;
+pub mod unsend;
 
 #[cfg(feature = "cli")]
 mod chat_ui;
@@ -327,59 +328,140 @@ impl Link {
         me: &contacts::Identity,
         them: &contacts::Contact,
     ) -> Result<(Session, bool), String> {
+        self.meet_saying(me, them, None).await
+    }
+
+    /// [`meet`](Link::meet), saying in `alone` whether it's waiting on the
+    /// channel with nobody there (they weren't waiting when it looked).
+    async fn meet_saying(
+        &self,
+        me: &contacts::Identity,
+        them: &contacts::Contact,
+        alone: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(Session, bool), String> {
         let deadline = tokio::time::Instant::now() + relay::WAIT;
+        // Their channel's tunnels (two around midnight) come up at once.
+        let channels = contacts::channels_at(me, &them.key, mailbox::now());
+        net::prepare_channels(&self.relay, &self.route, &channels).await;
         let late = || format!("{} didn't come within 10 minutes", them.name);
-        let ws = 'meet: loop {
+        let leads = me.public() < &them.key;
+        // How long to wait before asking again while the channel is taken:
+        // longer each time, so a channel nobody answers on isn't hammered.
+        let mut pause = TAKEN_PAUSE;
+        loop {
             if tokio::time::Instant::now() > deadline {
                 return Err(late());
             }
-            // The channel changes at midnight (UTC): near it, theirs may
-            // be the other day's.
-            let t = mailbox::now();
-            let channels = contacts::channels_at(me, &them.key, t);
-            for channel in &channels {
-                match net::connect_named(&self.relay, &self.route, channel, Role::Receive).await {
-                    Ok(mut ws) => {
-                        session::wait_paired(&mut ws, Duration::from_secs(30))
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        break 'meet ws;
-                    }
-                    Err(ConnectError::NotFound) | Err(ConnectError::Taken) => {}
-                    Err(e) => return Err(e.to_string()),
+            let ws = match self.meet_once(me, them, deadline, alone).await? {
+                Met::Paired(ws) => *ws,
+                Met::Taken => {
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(TAKEN_PAUSE_MAX);
+                    continue;
                 }
-            }
-            match net::connect_named(&self.relay, &self.route, &channels[0], Role::Send).await {
-                Ok(mut ws) => {
-                    // Until midnight at most, then on the new day's.
-                    let midnight = (contacts::epoch(t) + 1) * contacts::EPOCH;
-                    let today = Duration::from_secs(midnight.saturating_sub(t).max(1));
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    match session::wait_paired(&mut ws, left.min(today)).await {
-                        Ok(()) => break ws,
-                        Err(session::Error::Timeout) if today < left => continue,
-                        Err(session::Error::Timeout) => return Err(late()),
-                        Err(e) => return Err(e.to_string()),
-                    }
-                }
-                // They opened it meanwhile (or a meeting is still ending).
-                Err(ConnectError::Taken) => {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                Met::Again => continue,
+                Met::Late => return Err(late()),
+            };
+            match Session::establish_known_within(ws, me, &them.key, leads, ANSWER).await {
+                Ok(session) => return Ok((session, leads)),
+                // Paired with a side that never answered: one that left
+                // without the relay knowing (its process ended, and its
+                // tunnel with it), which the relay keeps waiting. Leaving
+                // ends that channel: meet again.
+                Err(session::Error::Timeout | session::Error::Gone) => {
+                    tracing::debug!("paired, but nobody answered: meeting again");
+                    pause = TAKEN_PAUSE;
                 }
                 Err(e) => return Err(e.to_string()),
             }
-        };
-        let leads = me.public() < &them.key;
-        let session = Session::establish_known(ws, me, &them.key, leads)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok((session, leads))
+        }
     }
 
-    /// Waits for something from a contact: what they left in your mailbox
-    /// (checked first, then every few seconds), or a live transfer if they
-    /// send while you wait. `choose` and `progress` are as for
-    /// [`mailbox::collect`]; `dir` is the contacts folder.
+    /// One try at meeting: joining the side waiting on one of today's
+    /// channels, else waiting on it ourselves.
+    async fn meet_once(
+        &self,
+        me: &contacts::Identity,
+        them: &contacts::Contact,
+        deadline: tokio::time::Instant,
+        alone: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Met, String> {
+        use std::sync::atomic::Ordering;
+        // The channel changes at midnight (UTC): near it, theirs may be the
+        // other day's.
+        let t = mailbox::now();
+        let channels = contacts::channels_at(me, &them.key, t);
+        if let Some(mut ws) = self.waiting_on(&channels).await? {
+            tracing::debug!("meeting {}: they're waiting", them.name);
+            return match session::wait_paired(&mut ws, Duration::from_secs(30)).await {
+                Ok(()) => Ok(Met::Paired(Box::new(ws))),
+                Err(_) => Ok(Met::Again),
+            };
+        }
+        match net::connect_named(&self.relay, &self.route, &channels[0], Role::Send).await {
+            Ok(mut ws) => {
+                tracing::debug!("meeting {}: waiting for them", them.name);
+                // Until midnight at most, then on the new day's.
+                let midnight = (contacts::epoch(t) + 1) * contacts::EPOCH;
+                let today = Duration::from_secs(midnight.saturating_sub(t).max(1));
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if let Some(alone) = alone {
+                    alone.store(true, Ordering::SeqCst);
+                }
+                let paired = session::wait_paired(&mut ws, left.min(today)).await;
+                if let Some(alone) = alone {
+                    alone.store(false, Ordering::SeqCst);
+                }
+                match paired {
+                    Ok(()) => Ok(Met::Paired(Box::new(ws))),
+                    Err(session::Error::Timeout) if today < left => Ok(Met::Again),
+                    Err(session::Error::Timeout) => Ok(Met::Late),
+                    // The relay ended the channel: wait on a new one.
+                    Err(_) => Ok(Met::Again),
+                }
+            }
+            // They opened it meanwhile, or a meeting (or a side that left
+            // without the relay knowing) still holds it.
+            Err(ConnectError::Taken) => Ok(Met::Taken),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Waits for something from a contact: what they left in your mailbox,
+    /// and a live transfer if they're sending (`cloak send --to`) or send
+    /// while you wait. `choose` and `progress` are as for
+    /// [`mailbox::collect`]; `dir` is the contacts folder; `waiting` is
+    /// called when there was nothing, and it starts to wait for them.
+    ///
+    /// It looks for them on your channel first (while it opens a watcher
+    /// on their mailbox): a sender who's waiting there goes first, before
+    /// the mailbox is collected, so the transfer starts at once; then
+    /// [`more`](Incoming::more) says to collect after it. If they aren't
+    /// there, their mailbox is collected while it waits for them on the
+    /// channel; with something in it, it returns that (an old item doesn't
+    /// keep it waiting), else it waits. A sender who comes while the
+    /// mailbox is collected stops the collect after the item it's on. With nothing either
+    /// way, it waits (up to [`relay::WAIT`]) for whichever comes first:
+    /// them online, or something in the mailbox.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn run(link: cloak_send::Link, me: cloak_send::contacts::Identity, sam: cloak_send::contacts::Contact) -> Result<(), String> {
+    /// use cloak_send::mailbox::Choice;
+    ///
+    /// let dir = std::path::Path::new("/home/me/.config/cloak/send");
+    /// let mut choose = |_: &cloak_send::mailbox::Header| Ok(Choice::Memory(1 << 20));
+    /// let got = link
+    ///     .wait_for(&me, &sam, dir, &mut choose, &mut |_, _| {}, &mut || println!("waiting for sam..."))
+    ///     .await?;
+    /// println!("{} left in the mailbox", got.left.len());
+    /// if let Some((session, offer)) = got.live {
+    ///     println!("and live: {} ({:?})", offer.name, offer.what);
+    /// #   drop(session);
+    /// }
+    /// # Ok(()) }
+    /// ```
     pub async fn wait_for(
         &self,
         me: &contacts::Identity,
@@ -387,30 +469,115 @@ impl Link {
         dir: &std::path::Path,
         choose: &mut (dyn FnMut(&mailbox::Header) -> Result<mailbox::Choice, String> + Send),
         progress: transfer::Progress<'_>,
+        waiting: &mut (dyn FnMut() + Send),
     ) -> Result<Incoming, String> {
-        // Opened first: nothing left meanwhile is missed.
-        let mut watcher = mailbox::Watcher::open(self, me, them).await.ok();
-        let got = mailbox::collect(self, me, them, dir, choose, progress).await?;
-        if !got.is_empty() {
-            return Ok(Incoming::Left(got));
-        }
-        let meet = self.meet(me, them);
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let alone = AtomicBool::new(false);
+        let meet = self.meet_saying(me, them, Some(&alone));
         tokio::pin!(meet);
+        let stop = mailbox::Stop::new();
+        let options = mailbox::Options {
+            recent: false,
+            stop: Some(stop.clone()),
+        };
+        let live = |met: Result<(Session, bool), String>| async {
+            let (mut session, _) = met?;
+            let offer = read_offer(&mut session).await?;
+            Ok::<_, String>((Box::new(session), offer))
+        };
+        // First whether they're waiting to send (the meeting finds them,
+        // or starts waiting alone), while the watcher opens: a sender
+        // waiting goes first, and the mailbox after (`more`).
+        let opening = mailbox::Watcher::open(self, me, them);
+        tokio::pin!(opening);
+        let mut watcher = None;
+        let mut opened = false;
+        let looked = tokio::time::sleep(LOOK);
+        tokio::pin!(looked);
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        while !opened || !(alone.load(Ordering::SeqCst) || looked.is_elapsed()) {
+            tokio::select! {
+                met = &mut meet => {
+                    return Ok(Incoming { left: Vec::new(), live: Some(live(met).await?), more: true });
+                }
+                w = &mut opening, if !opened => {
+                    watcher = w.ok();
+                    opened = true;
+                }
+                () = &mut looked => {}
+                _ = tick.tick() => {}
+            }
+        }
+        // Then the mailbox, while the meeting waits. A collect is never
+        // dropped halfway: asked to stop, it ends after the item it's on.
+        let (mut watcher, left) = {
+            // The watcher is open: nothing left meanwhile is missed.
+            let first = async {
+                let got =
+                    mailbox::collect_with(self, me, them, dir, choose, progress, &options).await;
+                (watcher, got)
+            };
+            tokio::pin!(first);
+            tokio::select! {
+                met = &mut meet => {
+                    stop.stop();
+                    let (_, got) = first.await;
+                    return match (live(met).await, got) {
+                        // The live transfer first: the rest of the mailbox
+                        // after it (`more`).
+                        (Ok(live), got) => Ok(Incoming { left: got.unwrap_or_default(), live: Some(live), more: true }),
+                        (Err(_), Ok(left)) if !left.is_empty() => Ok(Incoming { left, live: None, more: true }),
+                        (Err(e), _) => Err(e),
+                    };
+                }
+                (watcher, got) = &mut first => (watcher, got?),
+            }
+        };
+        if !left.is_empty() {
+            // A sender who's waiting is met in a moment; one who isn't
+            // (it's waiting on the channel alone) isn't waited for.
+            let grace = tokio::time::sleep(SENDER_GRACE);
+            tokio::pin!(grace);
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    met = &mut meet => {
+                        let live = match live(met).await {
+                            Ok(live) => Some(live),
+                            Err(e) => {
+                                tracing::debug!("meeting {}: {e}", them.name);
+                                None
+                            }
+                        };
+                        return Ok(Incoming { left, live, more: false });
+                    }
+                    () = &mut grace => return Ok(Incoming { left, live: None, more: false }),
+                    _ = tick.tick() => {
+                        if alone.load(Ordering::SeqCst) {
+                            return Ok(Incoming { left, live: None, more: false });
+                        }
+                    }
+                }
+            }
+        }
+        waiting();
+        let recent = mailbox::Options {
+            recent: true,
+            stop: None,
+        };
         loop {
             tokio::select! {
                 met = &mut meet => {
-                    let (mut session, _) = met?;
-                    let offer = read_offer(&mut session).await?;
-                    return Ok(Incoming::Live(Box::new(session), offer));
+                    return Ok(Incoming { left: Vec::new(), live: Some(live(met).await?), more: false });
                 }
                 // Left in the mailbox (they found nobody waiting).
                 open = mailbox::changed(&mut watcher, mailbox::recheck(), mailbox::Pace::Background) => {
                     if !open {
                         watcher = mailbox::Watcher::open(self, me, them).await.ok();
                     }
-                    let got = mailbox::collect(self, me, them, dir, choose, progress).await?;
-                    if !got.is_empty() {
-                        return Ok(Incoming::Left(got));
+                    let left = mailbox::collect_with(self, me, them, dir, choose, progress, &recent).await?;
+                    if !left.is_empty() {
+                        return Ok(Incoming { left, live: None, more: false });
                     }
                 }
             }
@@ -424,37 +591,92 @@ impl Link {
         me: &contacts::Identity,
         them: &contacts::Contact,
     ) -> Result<Option<(Session, bool)>, String> {
-        let mut found = None;
-        for channel in contacts::channels_at(me, &them.key, mailbox::now()) {
-            match net::connect_named(&self.relay, &self.route, &channel, Role::Receive).await {
-                Ok(ws) => {
-                    found = Some(ws);
-                    break;
-                }
-                Err(ConnectError::NotFound) | Err(ConnectError::Taken) => {}
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        let Some(mut ws) = found else {
+        let channels = contacts::channels_at(me, &them.key, mailbox::now());
+        net::prepare_channels(&self.relay, &self.route, &channels).await;
+        let Some(mut ws) = self.waiting_on(&channels).await? else {
             return Ok(None);
         };
-        session::wait_paired(&mut ws, Duration::from_secs(30))
+        if session::wait_paired(&mut ws, Duration::from_secs(30))
             .await
-            .map_err(|e| e.to_string())?;
+            .is_err()
+        {
+            return Ok(None);
+        }
         let leads = me.public() < &them.key;
-        let session = Session::establish_known(ws, me, &them.key, leads)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(Some((session, leads)))
+        match Session::establish_known_within(ws, me, &them.key, leads, ANSWER).await {
+            Ok(session) => Ok(Some((session, leads))),
+            // Someone who left without the relay knowing: not online.
+            Err(session::Error::Timeout | session::Error::Gone) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 
-/// What [`Link::wait_for`] got.
-pub enum Incoming {
+impl Link {
+    /// Joins whoever is waiting on one of `channels` (one, or around
+    /// midnight two: today's and the other day's), asking on all of them
+    /// at once, each on its own connection. None: nobody is.
+    async fn waiting_on(&self, channels: &[String]) -> Result<Option<Ws>, String> {
+        let asked = channels
+            .iter()
+            .map(|c| net::connect_named(&self.relay, &self.route, c, Role::Receive));
+        let mut error = None;
+        for answer in futures_util::future::join_all(asked).await {
+            match answer {
+                Ok(ws) => return Ok(Some(ws)),
+                Err(ConnectError::NotFound) | Err(ConnectError::Taken) => {}
+                Err(e) => error = error.or(Some(e.to_string())),
+            }
+        }
+        error.map_or(Ok(None), Err)
+    }
+}
+
+/// How [`Link::meet_once`] went.
+enum Met {
+    /// Paired with the other side (or with one that left: see
+    /// [`ANSWER`]).
+    Paired(Box<Ws>),
+    /// The channel is taken: ask again in a moment.
+    Taken,
+    /// Try again now (the day changed, or the relay ended the channel).
+    Again,
+    /// Waited until the deadline.
+    Late,
+}
+
+/// How long a contact has to answer once paired. Longer only on a very
+/// slow route: a side that's really there answers in a few round trips.
+/// One that doesn't left without the relay knowing.
+const ANSWER: Duration = Duration::from_secs(20);
+
+/// The first pause before asking again for a taken channel, and the
+/// longest.
+const TAKEN_PAUSE: Duration = Duration::from_millis(500);
+const TAKEN_PAUSE_MAX: Duration = Duration::from_secs(5);
+
+/// How long [`Link::wait_for`] looks for a sender who's waiting before it
+/// collects anyway, if the meeting neither finds them nor starts waiting
+/// alone (a channel that's taken, say).
+const LOOK: Duration = Duration::from_secs(15);
+
+/// How long [`Link::wait_for`], having found something in the mailbox,
+/// gives the meeting it started at the same time to find a sender who's
+/// waiting: they're found in a few round trips, and one who isn't there
+/// is known sooner (the meeting waits alone).
+const SENDER_GRACE: Duration = Duration::from_secs(30);
+
+/// What [`Link::wait_for`] got: items from the mailbox, a live transfer,
+/// or both.
+pub struct Incoming {
     /// Items from the mailbox.
-    Left(Vec<mailbox::Collected>),
+    pub left: Vec<mailbox::Collected>,
     /// A live transfer: the session and its offer (not yet accepted).
-    Live(Box<Session>, Offer),
+    pub live: Option<(Box<Session>, Offer)>,
+    /// The mailbox wasn't looked through to the end (the live transfer
+    /// came first, and a sender shouldn't wait for it): collect again
+    /// after it ([`mailbox::collect`]).
+    pub more: bool,
 }
 
 /// Reads the other side's offer.

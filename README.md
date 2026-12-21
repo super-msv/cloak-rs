@@ -115,7 +115,8 @@ pip install cloak-requests   # Python (pre-built wheels; no Rust needed)
 ```
 
 **The desktop app**: installers for Linux, macOS and Windows are on each
-release page ([desktop.md](docs/desktop.md)).
+release page ([desktop.md](docs/desktop.md)). Once it's installed,
+`cloak desktop` opens it from a terminal.
 
 ## Set up your VPN
 
@@ -323,7 +324,7 @@ messages, backups, running your own relay);
 
 The same identity, contacts and groups as `cloak send`, in a window:
 conversations, groups, files by drag and drop, reactions, search,
-disappearing messages, port sharing, sealing, linked devices, backups,
+disappearing messages, deleting messages (yours for everyone too), port sharing, sealing, linked devices, backups,
 themes. With a passphrase, it locks itself when you're away and keeps its
 window out of screenshots and screen sharing (Windows, macOS). It also runs the
 system-wide VPN for you, with its rules, blocklists, multihop, obfuscation,
@@ -340,6 +341,7 @@ cloak code "fix the failing test"
 cloak code login anthropic           # an API key, saved encrypted
 cloak code --llm anthropic           # a cloud model, over your VPN or Tor
 cloak code -c                        # carry on the last session here
+cloak code --computer                # computer use, on a sandboxed desktop of its own
 ```
 
 It reads and edits files, runs commands and tests, and explains what it
@@ -363,10 +365,18 @@ subagents, worktrees, schedules and an editor protocol (ACP) are all
 there. A cloud provider still sees your prompts and your account: cloak
 hides your address, not who you are to it. [code.md](docs/code.md).
 
+With `--computer`, any model can see a screen and drive its mouse and
+keyboard: a sandboxed virtual desktop of its own (its apps' traffic
+through cloak, none of your files), the private browser, or your own
+screen when you allow it for the session. Anthropic's and OpenAI's own
+computer tools are used where they exist; the desktop app watches it
+live, pauses it and lets you take over. [computer.md](docs/computer.md).
+
 ### Agent tools: cloak mcp and cloak agent
 
 ```sh
 cloak mcp --agent coder                     # an MCP server: web, seal, memory
+cloak mcp --computer                        # plus a sandboxed desktop to drive
 cloak agent profile set coder --allow docs.rs --allow crates.io
 cloak agent secret add github --host api.github.com --agent coder
 cloak agent log --agent coder --since 2h    # what it did, from an encrypted log

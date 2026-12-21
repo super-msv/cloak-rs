@@ -1,8 +1,11 @@
 //! OpenAI's Chat Completions API, which most servers speak: Ollama,
 //! llama.cpp's server, LM Studio, vLLM, OpenRouter, and OpenAI itself.
 //!
-//! TODO(polish): OpenAI's Responses API (reasoning summaries, encrypted
-//! reasoning items carried between turns).
+//! OpenAI's computer-use model, given the computer tool, goes through
+//! the Responses API instead ([`super::responses`]).
+//!
+//! TODO(polish): the Responses API for every OpenAI model (reasoning
+//! summaries, encrypted reasoning items carried between turns).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -120,6 +123,25 @@ impl OpenAi {
             headers.push(("authorization".into(), format!("Bearer {}", k.as_str())));
         }
         headers.extend(self.headers.iter().cloned());
+        // OpenAI's computer-use model, with its own computer tool: the
+        // Responses API.
+        if self.flavor == Flavor::OpenAi && super::responses::applies(r) {
+            let body = serde_json::to_vec(&super::responses::body(r)).expect("serializes");
+            let url = format!("{}/responses", self.base_url);
+            let stream = self.transport.post(&url, &headers, body).await?;
+            let mut parser = super::responses::Parser::default();
+            let mut streamed = false;
+            let result = sse::drive(stream, cancel, |e| {
+                streamed = true;
+                parser.event(&e.data, events)
+            })
+            .await;
+            return match result {
+                Err(e) if !streamed && !e.cancelled => Err(ModelError::retryable(e.message)),
+                Err(e) => Err(e),
+                Ok(()) => parser.finish(),
+            };
+        }
         let body = serde_json::to_vec(&self.body(r)).expect("serializes");
         let url = format!("{}/chat/completions", self.base_url);
         let stream = self.transport.post(&url, &headers, body).await?;
@@ -406,6 +428,7 @@ mod tests {
             messages,
             max_tokens: 100,
             effort: Some(crate::model::Effort::High),
+            computer: None,
         }
     }
 
@@ -572,6 +595,7 @@ mod tests {
                     media_type: "image/jpeg".into(),
                     data: "QUJD".into(),
                     name: "a.jpg".into(),
+                    tool: None,
                 },
             ],
         };
@@ -587,6 +611,7 @@ mod tests {
             media_type: "image/jpeg".into(),
             data: "QUJD".into(),
             name: "a.jpg".into(),
+            tool: None,
         });
         let out = convert(&m);
         assert_eq!(out[0]["content"][0]["text"], "what is it?");
@@ -602,5 +627,41 @@ mod tests {
                 .vision(true)
                 .vision
         );
+    }
+
+    /// OpenAI's computer-use model with the computer tool: the Responses
+    /// API, and its computer call read as cloak's action.
+    #[tokio::test]
+    async fn the_computer_use_model_goes_through_responses() {
+        let sse = concat!(
+            "event: response.completed\n",
+            r#"data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"computer_call","id":"cu_1","call_id":"c1","action":{"type":"screenshot"},"pending_safety_checks":[]}],"usage":{"input_tokens":3,"output_tokens":2}}}"#,
+            "\n\n"
+        );
+        let t = Arc::new(Recorded::new(vec![Ok(sse.as_bytes().to_vec())]));
+        let p = OpenAi::new(
+            "openai",
+            "https://api.openai.com/v1",
+            Some(Zeroizing::new("k".into())),
+            t.clone(),
+            Flavor::OpenAi,
+        );
+        let tools = vec![ToolSpec {
+            name: "computer".into(),
+            description: "d".into(),
+            schema: json!({"type": "object"}),
+        }];
+        let msgs = vec![Message::user("look")];
+        let mut r = request(&msgs, &tools);
+        r.model = "computer-use-preview";
+        r.computer = Some((1280, 800));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let reply = p.send(&r, &tx, &CancellationToken::new()).await.unwrap();
+        assert_eq!(reply.stop, StopReason::ToolUse);
+        let uses = reply.message.tool_uses();
+        assert_eq!(uses[0].2["action"], "screenshot");
+        let sent = t.sent.lock().unwrap();
+        assert_eq!(sent[0].url, "https://api.openai.com/v1/responses");
+        assert_eq!(sent[0].json()["tools"][0]["type"], "computer_use_preview");
     }
 }

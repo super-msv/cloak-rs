@@ -74,6 +74,11 @@
 //! - `groups`: posts, a member removed and maybe added back, weekly new
 //!   sender keys.
 //! - `watchers`: watching several mailboxes across midnight.
+//! - `speed`: how long `cloak chat NAME`, `receive --from` and `send
+//!   --wait` take to get going through a VPN whose tunnels take 1.5 s to
+//!   come up, on a slow route, as cloak did before (no tunnel started
+//!   ahead, the steps one after another) and as it does now
+//!   (`CLOAK_SIM_SPEED=1` prints the times).
 //! - `flood`: flooders from many sources (scripts that never do the
 //!   proof of work, and some that do at a modelled CPU's speed) scanning
 //!   codes, squatting channels and pouring into a known mailbox, while two
@@ -160,6 +165,10 @@
 //!   project; each one's sandbox checked, the unsandboxed ones fired for
 //!   real, the networked ones connecting through their proxy; then the
 //!   plugin changed and its hooks fired again.
+//! - `code_computer`: cloak-code's computer tool over a fake screen:
+//!   random action scripts in the sandboxed desktop or your own (with
+//!   `real_desktop` ask, allow or never), under random permission modes,
+//!   numbers of screenshots kept, and answers.
 //! - `code_images`: cloak-code's images: random PNG, JPEG, WebP and GIF
 //!   files carrying EXIF with a GPS position, text chunks and comments
 //!   (some big enough to be scaled, some named as another format),
@@ -270,6 +279,8 @@
 //! | Each mailbox and channel has its own isolation key (its own exit connection) | `isolation_per_name` | every scenario |
 //! | Watches move to the next day's mailboxes at times of their own | `rollover_spread` | `watchers` |
 //! | A notification is acted on after its random delay (3 to 60 s), never sooner | `fetch_after_delay` | `watchers` |
+//! | One collect opens a person's mailboxes one at a time, at least 200 ms apart, however many tunnels came up at once | `mailboxes_apart` | `speed` |
+//! | A chat, `receive --from` and `send --wait` get going sooner than before; a sender who's waiting is met even with something old in the mailbox; nothing left is lost | `faster`, `sender_met`, `nothing_lost` | `speed` |
 //! | The relay's limits hold (item and mailbox sizes) | `relay_limits` | every scenario |
 //! | Nothing the relay holds or logs comes from a caller's address: no address in its state or log (every level), and every key it holds is a channel or mailbox a request named | `relay_keeps_no_caller_key` | every scenario |
 //! | The relay asks for proof of work only under load, as seen on the wire (requests or bytes a second, or what mailboxes could hold, past a threshold within the time the difficulty takes to ease off) | `pow_only_under_load` | every scenario |
@@ -319,6 +330,7 @@
 //! | cloak-code: under `--max-egress-bytes`, what leaves (model request bodies plus tools' sends, subagents' included) never passes the budget by more than one request; no model request goes that would pass it, and the turn ends with `max_egress` whenever something was held back | `egress_budget_respected` | `code_budget` |
 //! | cloak-code: a subagent that read untrusted content taints its parent when its report comes back, and the report is marked untrusted | `subagent_taint_propagates` | `code_subagents` |
 //! | cloak-code: a background session never runs a tool without the permission decision a foreground one would get: asked, offered "don't ask again" and let through exactly alike; an answer the terminal's picker wouldn't offer is refused; a question nobody answers never lets the call run | `background_same_permissions` | `code_background` |
+//! | cloak-code: computer use never touches your own desktop (no screenshot sent, no input) before you said yes to the question naming the provider, unless `real_desktop = "allow"`; never with `"never"` or in plan mode; a screenshot sent taints the session; no request carries more screenshots than are kept, each beside its own call's result, and none to a model without vision | `real_desktop_only_when_allowed`, `screen_untrusted`, `screenshots_trimmed` | `code_computer` |
 //! | cloak-code: an image reaches the model only as pixels (PNG or JPEG with no EXIF, GPS, XMP, ICC, text chunks or comments, no byte of what was planted in them), within the size caps; a model without vision gets none | `images_sent_without_metadata` | `code_images` |
 //! | cloak-code: the redaction count shown is exactly the secret values replaced in tool output; bytes and requests shown per provider are what the audit log recorded | `redactions_counted`, `traffic_matches_log` | `code` |
 //! | cloak-code: in offline mode nothing goes anywhere but this machine: no model call, web tool, command's, MCP server's or hook's connection is let through to the local network or beyond (the audit logs hold no such entry), no hook runs where its network isn't enforced, and an allowed port on this machine stays reachable | `offline_nothing_leaves` | `code_privacy` |

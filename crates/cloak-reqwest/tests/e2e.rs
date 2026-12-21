@@ -71,6 +71,122 @@ async fn sequential_skips_dead_endpoint() {
     }
 }
 
+/// A server that never answers the handshake is skipped under all its
+/// routes at once (a provider's multihop routes share their entry
+/// server's address), not tried route by route.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_silent_server_is_skipped_under_every_route() {
+    let mut first = fake_server("first").await;
+    let mut second = fake_server("second").await;
+    // One silent server (another loopback address), two routes to it.
+    for (e, port) in [(&mut first, 1), (&mut second, 2)] {
+        let socket = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        drop(socket);
+        e.wireguard.server = std::net::SocketAddr::new(addr.ip(), addr.port() + port);
+    }
+    let client = Client::builder()
+        .provider(vec![first, second, fake_server("live").await])
+        .strategy(RoundRobin::default())
+        .handshake_timeout(Duration::from_millis(800))
+        .build()
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let body = client
+        .get(url("/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "live");
+    // One handshake timeout, not two.
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A tunnel started ahead (`Connector::prepare`) is the one the
+/// connection under the same isolation key then takes: the default
+/// strategy keeps each key on its pick.
+#[tokio::test]
+async fn a_prepared_tunnel_is_the_one_used() {
+    let connector = Client::builder()
+        .provider(vec![fake_server("alpha").await, fake_server("beta").await])
+        .server_cache(None)
+        .build_connector()
+        .await
+        .unwrap();
+    connector.prepare(SERVER_IP, 80, "a").await;
+    connector.prepare(SERVER_IP, 80, "b").await;
+    // In the other order: a fresh pick would now be alpha's turn.
+    for (key, name) in [("b", "beta"), ("a", "alpha")] {
+        let (_, endpoint) = connector
+            .connect_isolated_via(SERVER_IP, 80, key)
+            .await
+            .unwrap();
+        assert_eq!(endpoint.unwrap().name, name);
+    }
+}
+
+/// A server that didn't answer is remembered (in the cache folder) by the
+/// next program, which goes straight to another one instead of waiting
+/// for its handshake again.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_dead_server_is_skipped_by_the_next_program_too() {
+    let cache = std::env::temp_dir().join(format!("cloak-e2e-unreachable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    // Silent, at another address than the live one (a server that doesn't
+    // answer is skipped under every route at its address).
+    let mut dead = fake_server("dead").await;
+    let unused = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+    dead.wireguard.server = unused.local_addr().unwrap();
+    drop(unused);
+    let live = fake_server("live").await;
+    let client = || {
+        Client::builder()
+            .provider(vec![dead.clone(), live.clone()])
+            .strategy(RoundRobin::default())
+            .server_cache(Some(cache.clone()))
+            .handshake_timeout(Duration::from_millis(800))
+    };
+    let get = |client: Client| async move {
+        let started = std::time::Instant::now();
+        let body = client
+            .get(url("/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        (body, started.elapsed())
+    };
+    let (body, took) = get(client().build().await.unwrap()).await;
+    assert_eq!(body, "live");
+    assert!(took >= Duration::from_millis(800), "{took:?}");
+    let remembered = std::fs::read_to_string(cache.join("unreachable")).unwrap();
+    assert!(
+        remembered.contains(&dead.wireguard.server.to_string()),
+        "{remembered}"
+    );
+    assert!(
+        !remembered.contains(&live.wireguard.server.to_string()),
+        "{remembered}"
+    );
+    // The next program: no handshake timeout.
+    let (body, took) = get(client().build().await.unwrap()).await;
+    assert_eq!(body, "live");
+    assert!(took < Duration::from_millis(800), "{took:?}");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 /// What goes into the tunnel has Windows' TTL, as the browsers cloak
 /// impersonates claim Windows.
 #[tokio::test]
