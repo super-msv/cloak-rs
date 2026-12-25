@@ -4,6 +4,6 @@
   "description": "The exact wrangler that deploys the relay: CI installs it with npm ci, from package-lock.json",
   "license": "MIT",
   "devDependencies": {
-    "wrangler": "4.176.0"
+    "wrangler": "4.176.2"
   }
 }
