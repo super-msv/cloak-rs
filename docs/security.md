@@ -77,6 +77,15 @@ Everything else (blocklists, Tor's directory, messaging, connections from
 VPN's profiles) goes through the VPN or Tor, unless you've opted in to
 something above.
 
+`cloak doctor` and `cloak setup`'s test ask two outside echo services,
+through the VPN: `api.ipify.org` (the address it sees) and `bash.ws`
+(which DNS servers looked up a test name). `--compare-direct` asks
+the same two services directly, to show your own address beside the VPN's.
+With the system VPN's kill switch or IPv6 block on, it also tries one TCP
+connection to Cloudflare's DNS address over IPv6
+(`[2606:4700:4700::1111]:443`), which should be stopped. Nothing is sent
+on it.
+
 ## Who sees what
 
 With the VPN (one hop):

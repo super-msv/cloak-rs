@@ -297,12 +297,22 @@ fn read(dir: &Path, name: &str) -> Option<(String, Duration)> {
     (!text.is_empty()).then_some((text, age))
 }
 
-/// Writes a copy whole or not at all.
+/// Writes a copy whole or not at all. The temporary file is made new (a
+/// link already there is never followed), and the rename replaces the
+/// name itself, not what a link there points to.
 fn write(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
     std::fs::create_dir_all(dir)?;
     let path = path(dir, name);
-    let tmp = path.with_extension(format!("tmp{:x}", rand::random::<u32>()));
-    std::fs::write(&tmp, text)?;
+    let tmp = path.with_extension(format!("tmp{:x}", rand::random::<u64>()));
+    std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
     std::fs::rename(&tmp, &path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })

@@ -18,7 +18,8 @@
 //! lookup, nothing leaves. It can't find what has no pattern: a person's
 //! name you didn't list, a street address in an unusual form, a date of
 //! birth, an ID number of a format it doesn't know, a value spelled out
-//! or split over lines, or anything inside an image.
+//! or split over lines (but a listed name or term wrapped onto the next
+//! line is found), or anything inside an image.
 //!
 //! ```
 //! use cloak_code::placeholders::{Map, Settings};
@@ -434,11 +435,17 @@ fn merge(into: &mut Swapped, more: Swapped) {
     }
 }
 
-/// How a value is compared: an email or name in any case, numbers by
-/// their digits only.
+/// How a value is compared: an email or name in any case (a name's or
+/// term's words with any space between them), numbers by their digits
+/// only.
 fn normal(kind: Kind, v: &str) -> String {
     match kind {
-        Kind::Email | Kind::Name | Kind::Term | Kind::Address => v.to_lowercase(),
+        Kind::Name | Kind::Term => v
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase(),
+        Kind::Email | Kind::Address => v.to_lowercase(),
         Kind::Phone | Kind::Card => v.chars().filter(char::is_ascii_digit).collect(),
         Kind::Iban => v
             .chars()
@@ -703,7 +710,10 @@ fn every<'t>(re: &Regex, text: &'t str) -> Vec<regex::Match<'t>> {
 
 /// Where `word` stands alone in `text`, in any case.
 fn word_spans(text: &str, word: &str) -> Vec<(usize, usize)> {
-    let pattern = format!("(?i){}", regex::escape(word));
+    // Its words with any space between them: a name wrapped onto the next
+    // line (`Ann\nSmith`), or with two spaces, is still the name.
+    let words: Vec<String> = word.split_whitespace().map(regex::escape).collect();
+    let pattern = format!("(?i){}", words.join(r"\s+"));
     let Ok(re) = Regex::new(&pattern) else {
         return Vec::new();
     };
@@ -915,6 +925,9 @@ mod tests {
         assert_eq!(used.len(), 3);
         // The first form seen comes back.
         assert_eq!(m.reveal("<NAME_1>"), "ann smith");
+        // Wrapped onto the next line, it's the same name.
+        let (t, _) = m.hide("signed, Ann\n  Smith", &s);
+        assert_eq!(t, "signed, <NAME_1>");
     }
 
     #[test]

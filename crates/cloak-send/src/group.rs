@@ -547,7 +547,9 @@ pub fn describe(m: &Member, contacts: &Contacts, me: &Identity) -> String {
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "a member".into())
     };
-    format!("{} (via {by})", m.name)
+    // The name whoever added them gave: anything at all, so control
+    // characters and escapes are taken out before it reaches a terminal.
+    format!("{} (via {by})", crate::transfer::clean(&m.name))
 }
 
 /// Whether you've paired with this member yourself.
@@ -1749,6 +1751,29 @@ async fn collect_box(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name someone else gave a member reaches the terminal without its
+    /// escapes (one that would set the clipboard, here).
+    #[test]
+    fn members_named_by_others_are_cleaned() {
+        let dir = std::env::temp_dir().join(format!("cloak-group-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = Identity::load_or_create(&dir).unwrap();
+        let contacts = Contacts::load(&dir).unwrap();
+        let m = Member {
+            key: *Identity::generate().public(),
+            name: "eve\x1b]52;c;cm0gLXJmIH4=\x07\u{202e}".into(),
+            added_by: *Identity::generate().public(),
+        };
+        let shown = describe(&m, &contacts, &me);
+        assert!(shown.starts_with("eve"), "{shown}");
+        assert!(
+            !shown.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{shown:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn group(members: &[&Identity]) -> Group {
         let list = members

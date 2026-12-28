@@ -1343,8 +1343,10 @@ impl Egress {
     }
 }
 
-/// Whether `host` is this machine or a private network: `localhost`,
-/// `*.local`, `*.internal`, and any address that isn't public unicast
+/// Whether `host` is this machine or a private network: a local name
+/// ([`cloak_reqwest::address::is_local_name`]: `localhost`, `*.local`,
+/// `*.internal`, `*.corp`, a name without a dot…), and any address that
+/// isn't public unicast
 /// (see [`cloak_reqwest::address::is_public`]: loopback, private, CGNAT,
 /// link-local, unique-local, multicast, reserved, and the IPv6 forms that
 /// carry such an IPv4 address).
@@ -1353,12 +1355,9 @@ pub fn is_private(host: &str) -> bool {
     if let Ok(ip) = h.parse::<IpAddr>() {
         return !cloak_reqwest::address::is_public(ip);
     }
-    h == "localhost"
-        || h.ends_with(".localhost")
-        || h.ends_with(".local")
-        || h.ends_with(".internal")
-        || h.ends_with(".lan")
-        || h.ends_with(".home.arpa")
+    // The web tools' rule, in every spelling: a dotless name, a trailing
+    // dot, `.corp`, `.intranet`...
+    cloak_reqwest::address::is_local_name(h)
 }
 
 #[cfg(test)]
@@ -1444,7 +1443,10 @@ mod tests {
         ] {
             assert!(is_private(host), "{host}");
         }
-        for host in ["9.9.9.9", "2620:fe::fe", "example.com"] {
+        for host in ["intranet", "wiki.corp", "printer.local.", "NAS.LAN"] {
+            assert!(is_private(host), "{host}");
+        }
+        for host in ["9.9.9.9", "2620:fe::fe", "example.com", "example.com."] {
             assert!(!is_private(host), "{host}");
         }
     }

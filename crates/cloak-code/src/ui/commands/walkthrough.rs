@@ -226,6 +226,20 @@ pub fn shown(t: &Turn) -> Turn {
     t
 }
 
+/// `t` with `scrub` applied to what you or the model wrote: the prompt,
+/// the commands and the commands that changed files.
+pub fn scrubbed(t: &mut Turn, scrub: &dyn Fn(&str) -> String) {
+    t.prompt = scrub(&t.prompt);
+    for (c, _) in &mut t.commands {
+        *c = scrub(c);
+    }
+    for (_, _, by) in &mut t.files {
+        if let Some(b) = by {
+            *b = scrub(b);
+        }
+    }
+}
+
 /// The view, `w` columns wide. `route`: how the model is reached
 /// (`direct`: in the clear, shown in the warning colour).
 pub fn render(t: &Turn, route: &str, direct: bool, w: usize, pal: &Palette) -> Vec<String> {
@@ -388,6 +402,10 @@ async fn run(cx: Cx<'_>, args: Vec<String>) -> Flow {
         last.then_some(ui.stats.tools.as_slice()),
     );
     t.local_model = matches!(app.route.as_str(), "local" | "local (LAN)");
+    // Saved secrets out of what's shown, as `/export` takes them out: a
+    // value you pasted into the prompt, or one a command spelled out.
+    let scrub = super::export::scrubber(app);
+    scrubbed(&mut t, &scrub);
     let direct = app.tone == crate::net::Tone::Warning;
     let rows = render(&t, &app.route, direct, width().saturating_sub(2), &ui.pal);
     ui.say(rows);
@@ -468,6 +486,20 @@ mod tests {
                 content: vec![result("1", false), result("2", true), result("3", false)],
             },
         ]
+    }
+
+    #[test]
+    fn saved_secrets_are_scrubbed() {
+        let mut t = Turn {
+            prompt: "use hunter2hunter2 for the login".into(),
+            ..Turn::default()
+        };
+        t.commands
+            .push(("curl -u me:hunter2hunter2 x".into(), Some(false)));
+        let scrub = |s: &str| s.replace("hunter2hunter2", "[credential X]");
+        scrubbed(&mut t, &scrub);
+        assert!(!t.prompt.contains("hunter2"), "{}", t.prompt);
+        assert!(!t.commands[0].0.contains("hunter2"), "{}", t.commands[0].0);
     }
 
     #[test]

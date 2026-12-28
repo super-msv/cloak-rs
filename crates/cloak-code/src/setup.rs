@@ -224,7 +224,7 @@ pub async fn provider(
             for (k, v) in &p.headers {
                 o = o.header(k, v);
                 // A credential in a header is scrubbed like a saved key.
-                if secrets::credential_header(k) {
+                if secrets::credential_header_value(k, v) {
                     let label = format!("{name} {k} header");
                     secrets.remember(&label, v);
                     // `Bearer TOKEN`: the token alone too.
@@ -1469,6 +1469,7 @@ pub fn system_prompt(root: &Path, sandbox: &Sandbox, host: &ToolHost) -> String 
         root,
         os: std::env::consts::OS,
         sandbox: &sandbox.describe(),
+        confined: !matches!(sandbox.level(), crate::sandbox::Level::Off(_)),
         instructions: &instructions,
         skills: &host.ctx.skills,
         secrets: &secret_names,

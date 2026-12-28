@@ -1,8 +1,10 @@
 //! Sealing and opening files with [age](https://age-encryption.org/), as
 //! `cloak seal` and `cloak open` do.
 //!
-//! Sealing is safe for an agent: it only makes a file that you (or the
-//! contacts named) can open. Opening is not: what's inside comes from
+//! Sealing for you and your contacts is safe for an agent: it only makes
+//! a file that you (or the contacts named) can open. Sealing for an
+//! `age1…` key could be for anyone, so the tool asks you first
+//! ([`approve`]); every seal is in the audit log. Opening is not safe: what's inside comes from
 //! whoever sealed it, and could be anything you've been sent. So
 //! [`open`] is a tool only when you turn it on (`cloak mcp --tools open`),
 //! asks you every time, refuses files sealed with a passphrase, and
@@ -75,6 +77,48 @@ pub fn seal(
     }
     cloak_send::seal::seal_for(&recipients, input, output).map_err(Error::Failed)?;
     Ok(to.join(", "))
+}
+
+/// Before the `seal` tool seals anything: records it in the audit log,
+/// and asks you first when it's for an `age1…` key, which could be
+/// anyone's (a prompt-injected model could name its own and seal your
+/// files for it). Sealing for `me` and your contacts doesn't ask: only
+/// you and they can open what it makes.
+pub async fn approve(ctx: &Context, to: &[String], path: Option<&str>) -> Result<(), Error> {
+    let egress = ctx.egress();
+    let mut entry = egress.entry("seal", Decision::Allow);
+    entry.method = Some("seal".into());
+    entry.path = Some(match path {
+        Some(p) => format!("{p} for {}", to.join(", ")),
+        None => format!("a text for {}", to.join(", ")),
+    });
+    let keys: Vec<&str> = to
+        .iter()
+        .filter(|t| t.starts_with("age1"))
+        .map(String::as_str)
+        .collect();
+    if !keys.is_empty() {
+        let what = path.map_or_else(|| "a text".to_string(), |p| format!("the file {p}"));
+        let q = format!(
+            "The agent `{}` wants to seal {what} for {}, which isn't you or one of your \
+             contacts: whoever has that key can open it. Allow it?",
+            egress.agent(),
+            keys.join(", ")
+        );
+        if !ctx.confirm(&q).await {
+            entry.decision = Decision::Refused;
+            entry.reason = Some("you didn't approve it".into());
+            egress.record(&entry);
+            return Err(Error::Denied(
+                "sealing for an age1… key wasn't approved (an MCP client that can't ask can \
+                 seal only for me and contacts)"
+                    .into(),
+            ));
+        }
+        entry.decision = Decision::Approved;
+    }
+    egress.record(&entry);
+    Ok(())
 }
 
 /// Opens a file sealed for you, after asking you (every time). Files

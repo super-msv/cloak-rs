@@ -384,8 +384,8 @@ after 10 minutes, and stores only encrypted mailbox items, for at most 7 days.
 - Anyone can run their own: `cloak relay`, then `cloak send --relay ws://host:port`
   (or `wss://` behind a TLS proxy).
   It gives a connection 10 seconds to finish its handshake, and takes at most
-  64 at once from one address (a TLS proxy on the same machine only counts
-  towards the total) and 4096 in all.
+  4096 at once in all. Nothing is limited per address: it keeps nothing
+  about who connects.
 - A connection that goes silent without closing is given up on: the TLS
   and WebSocket handshakes, and each relay command waiting for its
   reply, fail after a minute, and the caller tries again as after any

@@ -33,12 +33,27 @@ pub const TAINT: Command = Command {
 /// One source: what, and when (seconds since 1970).
 pub type Source = (String, u64);
 
+/// The switch, in the audit log: a session reviewed later shows when
+/// untrusted content stopped (or started again) making things ask.
+fn logged(app: &crate::setup::App, method: &str, why: &str) {
+    let egress = app.agent.host.ctx.agents.egress();
+    let mut e = egress.entry("taint", cloak_agents::audit::Decision::Allow);
+    e.method = Some(method.into());
+    e.reason = Some(why.into());
+    egress.record(&e);
+}
+
 async fn run(cx: Cx<'_>, args: Vec<String>) -> Flow {
     let Cx { app, ui, .. } = cx;
     let s = app.agent.host.ctx.agents.session();
     match args.first().map(String::as_str) {
         Some("off") => {
             s.set_trusting(true);
+            logged(
+                app,
+                "off",
+                "untrusted content no longer makes anything ask (/taint off)",
+            );
             ui.notice(
                 "Untrusted content no longer makes anything ask, for this session: risky \
                  actions follow your mode and rules. Deny rules, ask rules and protected paths \
@@ -49,6 +64,11 @@ async fn run(cx: Cx<'_>, args: Vec<String>) -> Flow {
         }
         Some("on") => {
             s.set_trusting(false);
+            logged(
+                app,
+                "on",
+                "risky actions ask again after untrusted content (/taint on)",
+            );
             ui.notice("After untrusted content, risky actions and odd outgoing data ask again.");
             return Flow::Continue;
         }

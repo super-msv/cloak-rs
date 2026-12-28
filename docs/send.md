@@ -591,5 +591,5 @@ sees your address:
 - Mailboxes are best effort: a full mailbox or relay drops the oldest
   items, and a relay can hold items back. Missing numbers are noticed;
   the newest withheld ones aren't.
-- Unlinking a device doesn't take your identity key back from it, and
-  changing your identity key isn't implemented yet.
+- Unlinking a device doesn't take your identity key back from it: after
+  unlinking one you don't trust, [change your key](#changing-your-key).

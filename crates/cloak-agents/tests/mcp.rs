@@ -261,7 +261,11 @@ async fn round_trip() {
         .iter()
         .map(|e| e["decision"].as_str().unwrap())
         .collect();
-    assert_eq!(decisions, ["allow", "refused", "approved", "deny", "deny"]);
+    // ... and the seal, last.
+    assert_eq!(
+        decisions,
+        ["allow", "refused", "approved", "deny", "deny", "allow"]
+    );
 
     // Sam got the two that went.
     let me_c = Contact {

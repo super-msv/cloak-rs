@@ -252,21 +252,33 @@ pub fn e2e_seal<'py>(
             .map_err(ConfigError::new_err)?
             .data
     };
-    let recipients = to
-        .iter()
-        .map(|t| {
+    // As `cloak seal` does: cloak keys sealed for with their post-quantum
+    // age keys when every one is known and no classical age1… key is
+    // given alongside (which would let a classical break open it anyway).
+    let recipients = (|| -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        let mut keys = Vec::new();
+        for t in &to {
             if t.starts_with("age1") {
-                return Ok(t.clone());
-            }
-            let key = if t == "me" && contact(t).is_err() {
-                *me()?.public()
+                out.push(t.clone());
+            } else if t == "me" && contact(t).is_err() {
+                keys.push(*me()?.public());
             } else {
-                contact(t)?.key
-            };
-            Ok(cloak_send::seal::recipient(&key))
-        })
-        .collect::<Result<Vec<_>, String>>()
-        .map_err(ConfigError::new_err)?;
+                keys.push(contact(t)?.key);
+            }
+        }
+        if !keys.is_empty() {
+            let classical_given = out.iter().any(|r| !r.starts_with("age1pq1"));
+            let (pq, all_pq) = cloak_send::seal::recipients_for(&store()?, &me()?, &keys);
+            if all_pq && !classical_given {
+                out.extend(pq);
+            } else {
+                out.extend(keys.iter().map(cloak_send::seal::recipient));
+            }
+        }
+        Ok(out)
+    })()
+    .map_err(ConfigError::new_err)?;
     if recipients.is_empty() == passphrase.is_none() {
         return Err(ConfigError::new_err(
             "give `to` or `passphrase` (one of them)",

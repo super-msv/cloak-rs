@@ -213,6 +213,19 @@ pub enum Unenforced {
     Allowed,
 }
 
+/// The proxy variables a command gets: the six that point at cloak's
+/// proxy, then the two that leave nothing out of it.
+const PROXY_VARS: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
 /// How to start the system-wide cloak VPN, for this system.
 pub fn system_vpn_command() -> &'static str {
     if cfg!(windows) {
@@ -567,7 +580,13 @@ impl Policy {
         .map(|d| home.join(d))
         .filter(|p| p.exists())
         .collect();
-        let mut hidden: Vec<PathBuf> = SECRETS.iter().map(|d| home.join(d)).collect();
+        // Secrets, and the coding CLIs' sign-ins (a CLI agent gets a copy
+        // in a home of its own, never these).
+        let mut hidden: Vec<PathBuf> = SECRETS
+            .iter()
+            .chain(crate::permissions::CLI_CREDENTIALS)
+            .map(|d| home.join(d))
+            .collect();
         if let Some(c) = cloak_reqwest::envfile::config_dir() {
             hidden.push(c);
         }
@@ -618,7 +637,9 @@ impl Policy {
     /// (`XDG_RUNTIME_DIR`, the session bus, for `systemd-run --user`),
     /// and this machine left out of cloak's proxy (`NO_PROXY`), since
     /// nothing holds commands to the proxy here and a connection to this
-    /// machine never leaves it.
+    /// machine never leaves it. Where you allowed direct connections
+    /// (`--direct`, `--direct-commands`), no proxy at all: a server the
+    /// agent restarts connects as it does from your terminal.
     pub fn env_unsandboxed(&self, extra: &[(String, String)]) -> Vec<(String, String)> {
         let mut env = self.env(&[]);
         for k in SESSION {
@@ -626,7 +647,9 @@ impl Policy {
                 env.push((k.to_string(), v));
             }
         }
-        if matches!(self.net, Net::Proxy { .. }) {
+        if matches!(self.unenforced, Some(Unenforced::Allowed)) {
+            env.retain(|(k, _)| !PROXY_VARS.contains(&k.as_str()));
+        } else if matches!(self.net, Net::Proxy { .. }) {
             env.retain(|(k, _)| k != "NO_PROXY" && k != "no_proxy");
             env.push(("NO_PROXY".into(), LOOPBACK.into()));
             env.push(("no_proxy".into(), LOOPBACK.into()));
@@ -696,15 +719,8 @@ impl Policy {
         }
         if let Net::Proxy { port, auth, .. } = &self.net {
             let url = format!("http://{auth}@127.0.0.1:{port}");
-            for k in [
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-            ] {
-                env.push((k.into(), url.clone()));
+            for k in &PROXY_VARS[..6] {
+                env.push((k.to_string(), url.clone()));
             }
             env.push(("NO_PROXY".into(), String::new()));
             env.push(("no_proxy".into(), String::new()));
@@ -1316,7 +1332,8 @@ impl Sandbox {
                 the environment, not enforced."
                 .into(),
             Level::Off(why) if self.policy.is_some() => format!(
-                "Commands run without a sandbox ({why}): they can change any of your files, and \
+                "Commands run without a sandbox ({why}): they can change any of your files, \
+                 reach localhost directly and use your session (systemctl --user, D-Bus), and \
                  cloak's proxy is only asked for through their environment (a clean one, \
                  without your other variables), not enforced."
             ),
@@ -1974,7 +1991,11 @@ mod unsandboxed_env_tests {
         assert_eq!(get(&env, "NO_PROXY"), Some(LOOPBACK));
         assert_eq!(get(&env, "no_proxy"), Some(LOOPBACK));
         assert_eq!(env.iter().filter(|(k, _)| k == "NO_PROXY").count(), 1);
-        assert_eq!(get(&env, "USER"), Some(NEUTRAL_USER));
+        // Windows names you in USERNAME (kept, as the persona's), elsewhere USER.
+        let user = if cfg!(windows) { "USERNAME" } else { "USER" };
+        if !cfg!(windows) || std::env::var(user).is_ok() {
+            assert_eq!(get(&env, user), Some(NEUTRAL_USER));
+        }
         assert_eq!(get(&env, "CLOAK_SECRET_X"), Some("v"));
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         for (k, _) in std::env::vars() {
@@ -1985,7 +2006,27 @@ mod unsandboxed_env_tests {
         }
     }
 
+    /// Direct connections allowed (`--direct`): no proxy at all, so a
+    /// server restarted from here connects as from your terminal.
+    #[test]
+    fn direct_means_no_proxy() {
+        let mut p = policy();
+        p.unenforced = Some(Unenforced::Allowed);
+        let env = p.env_unsandboxed(&[]);
+        for k in PROXY_VARS {
+            assert_eq!(get(&env, k), None, "{k}");
+        }
+        for k in SESSION {
+            assert_eq!(get(&env, k), std::env::var(k).ok().as_deref(), "{k}");
+        }
+        // Covered by the system VPN instead: the proxy stays.
+        p.unenforced = Some(Unenforced::SystemVpn);
+        let env = p.env_unsandboxed(&[]);
+        assert_eq!(get(&env, "HTTPS_PROXY"), Some("http://a:b@127.0.0.1:4242"));
+    }
+
     /// The command really gets it.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_unsandboxed_command_sees_it() {
         let sb = Sandbox::with_level(policy(), PathBuf::new(), Level::Off("test".into()));

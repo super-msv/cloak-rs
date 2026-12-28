@@ -14,10 +14,11 @@
 //! for); every session asks again (no restore token is kept).
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Mutex;
 
 use futures_util::StreamExt;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant as OwnedValue, Variant as Value};
 
 use crate::action::{Button, Point};
 use crate::frame::Frame;
@@ -226,13 +227,11 @@ where
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface("org.freedesktop.portal.Request")
-        .map_err(err)?
         .member("Response")
-        .map_err(err)?
         .path(ObjectPath::try_from(path.as_str()).map_err(err)?)
-        .map_err(err)?
-        .build();
-    let mut answers = zbus::MessageStream::for_match_rule(rule, conn, Some(4))
+        .build()
+        .map_err(err)?;
+    let mut answers = zbus::MessageStream::for_match_rule(rule, conn, NonZeroUsize::new(4))
         .await
         .map_err(err)?;
     conn.call_method(Some(DEST), PATH, Some(iface), method, &body(&t))

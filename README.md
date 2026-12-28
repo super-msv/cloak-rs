@@ -601,8 +601,8 @@ document in one file.
 ## Trust: releases and the warrant canary
 
 - Release files are built by GitHub Actions from the tagged commit, with
-  signed build provenance and a Sigstore-signed `SHA256SUMS`; Linux builds
-  are checked to be reproducible
+  signed build provenance and a Sigstore-signed `SHA256SUMS`; the Linux
+  x86_64 build is checked to be reproducible
   ([how to check a download](docs/building.md#verifying-a-download)).
 - **Warrant canary.** Once a month the maintainer signs a statement that
   no warrants, gag orders, searches or backdoor requests have been

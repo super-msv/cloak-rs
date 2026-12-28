@@ -482,6 +482,17 @@ pub fn credential_header(name: &str) -> bool {
             .any(|w| n.contains(w))
 }
 
+/// Whether a provider's header carries a credential, by its name
+/// ([`credential_header`]) or its value: a header called anything
+/// (`X-Org`, `X-Api`) whose value, or a word of it, looks like a key
+/// ([`cloak_agents::guard::random_looking`]).
+pub fn credential_header_value(name: &str, value: &str) -> bool {
+    credential_header(name)
+        || value
+            .split_whitespace()
+            .any(cloak_agents::guard::random_looking)
+}
+
 /// AWS credentials in the environment, if both parts are set.
 fn aws_from_env() -> Option<Credentials> {
     let a = std::env::var("AWS_ACCESS_KEY_ID").ok()?;
@@ -674,6 +685,17 @@ mod tests {
         for h in ["X-Title", "HTTP-Referer", "Accept"] {
             assert!(!credential_header(h), "{h}");
         }
+        // Named anything, a value that looks like a key counts too.
+        assert!(credential_header_value(
+            "X-Org",
+            "org-Zk3vQ9xLmP2wR7tY8uB4nC6dHq"
+        ));
+        assert!(credential_header_value(
+            "X-Pass",
+            "Basic Zk3vQ9xLmP2wR7tY8uB4nC6dHq"
+        ));
+        assert!(!credential_header_value("Accept", "application/json"));
+        assert!(!credential_header_value("X-Title", "my-coding-agent"));
     }
 
     #[test]

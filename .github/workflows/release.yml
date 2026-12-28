@@ -73,14 +73,13 @@ jobs:
               gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
                 --title "cloak ${GITHUB_REF_NAME#v}"
           else
-            # Move the nightly tag to this commit, and keep one release for it.
-            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true ||
-              gh api -X POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/nightly -f sha="$GITHUB_SHA"
-            notes="Built from every change to main (${GITHUB_SHA:0:7}, $(date -u +%Y-%m-%d)). For the newest features and fixes; may break. Stable releases: https://github.com/$GH_REPO/releases/latest"
-            if gh release view nightly >/dev/null 2>&1; then
-              gh release edit nightly --prerelease --notes "$notes"
-            else
-              gh release create nightly --prerelease --title "Nightly" --notes "$notes"
+            # One release for nightly. Its tag moves to this commit only once
+            # this commit's files are up (in publish), so the tag never names
+            # a commit the files there weren't built from.
+            if ! gh release view nightly >/dev/null 2>&1; then
+              gh api -X POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/nightly -f sha="$GITHUB_SHA" || true
+              gh release create nightly --prerelease --title "Nightly" \
+                --notes "Built from every change to main. For the newest features and fixes; may break."
             fi
           fi
 
@@ -337,3 +336,11 @@ jobs:
           # A .sha256 next to each file too, for a quick check of one download.
           (cd dist && for f in *; do sha256sum -- "$f" > "$f.sha256"; done)
           gh release upload "${{ needs.prepare.outputs.tag }}" dist/* SHA256SUMS SHA256SUMS.sigstore.json --clobber
+          # Nightly: now that its files are this commit's, the tag and the
+          # notes say so.
+          if [ "${{ needs.prepare.outputs.tag }}" = nightly ]; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true ||
+              gh api -X POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/nightly -f sha="$GITHUB_SHA"
+            notes="Built from every change to main (${GITHUB_SHA:0:7}, $(date -u +%Y-%m-%d)). For the newest features and fixes; may break. Stable releases: https://github.com/$GH_REPO/releases/latest"
+            gh release edit nightly --prerelease --notes "$notes"
+          fi

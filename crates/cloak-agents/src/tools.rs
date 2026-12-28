@@ -687,6 +687,7 @@ fn seal() -> Spec {
         run: |args, ctx| {
             Box::pin(async move {
                 let a: SealArgs = parse_args(args)?;
+                crate::seal::approve(ctx, &a.to, a.path.as_deref()).await?;
                 let input: Vec<u8> = match (&a.text, &a.path) {
                     (Some(t), None) => t.as_bytes().to_vec(),
                     (None, Some(p)) => {
@@ -951,8 +952,36 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(e, Error::Denied(_)), "{e}");
+        // The refused send, the seal and the refused open.
         let log = AuditLog::new(&dir).read(&Filter::default()).unwrap();
-        assert_eq!(log.entries.len(), 2);
+        assert_eq!(log.entries.len(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Sealing for an age1… key (anyone's) asks first: with no one to ask,
+    /// nothing is read or made, and the refusal is in the log.
+    #[tokio::test]
+    async fn sealing_for_a_strangers_key_asks() {
+        let dir = store::test_dir("tools-seal-key");
+        let r = Registry::with_groups(&[Group::Seal]);
+        let c = ctx(&dir);
+        let secret = dir.join("id_ed25519");
+        std::fs::write(&secret, "private").unwrap();
+        let out = dir.join("out.age");
+        let key = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+        let e = r
+            .call(
+                "seal",
+                json!({"to": [key], "path": secret.to_str().unwrap(), "output": out.to_str().unwrap()}),
+                &c,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Denied(_)), "{e}");
+        assert!(!out.exists());
+        let log = AuditLog::new(&dir).read(&Filter::default()).unwrap();
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.entries[0].decision, crate::audit::Decision::Refused);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

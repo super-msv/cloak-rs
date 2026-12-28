@@ -297,6 +297,37 @@ impl Tool for AgentTool {
         subject_of(input)
     }
 
+    // A file it reads (`path`: seal, send_file, open_sealed) or makes
+    // (`output`) is checked as `read` and `write` check theirs: outside
+    // the project it's risky, and a secret or protected one always asks.
+    fn risky(&self, input: &Value, ctx: &Context) -> Option<String> {
+        let read = input.get("path").and_then(Value::as_str);
+        let made = input.get("output").and_then(Value::as_str);
+        read.and_then(|p| crate::tools::fs::outside_read(&ctx.resolve(p), ctx))
+            .or_else(|| {
+                made.and_then(|p| {
+                    let p = ctx.resolve(p);
+                    (!ctx.inside(&p))
+                        .then(|| format!("writes outside the project ({})", p.display()))
+                })
+            })
+    }
+
+    fn protected(&self, input: &Value, ctx: &Context) -> Option<String> {
+        let roots = ctx.roots();
+        let check = |key: &str, edit: bool| {
+            let p = ctx.resolve(input.get(key).and_then(Value::as_str)?);
+            crate::permissions::protected_under(&roots, &p, edit).or_else(|| {
+                crate::permissions::protected_under(
+                    &roots,
+                    &crate::permissions::resolve_links(&p),
+                    edit,
+                )
+            })
+        };
+        check("path", false).or_else(|| check("output", true))
+    }
+
     fn offline(&self, _input: &Value, _ctx: &Context) -> Option<String> {
         self.tool.annotations().open_world.then(|| {
             format!(
@@ -354,6 +385,16 @@ impl Tool for AgentTool {
                     let _ = events.send(UiEvent::Progress { text: m.into() });
                 }
             }));
+        }
+        // The files it was checked for, as the checks resolved them (the
+        // tool itself would take a relative path from the program's
+        // folder, not the project's).
+        let mut input = input;
+        for key in ["path", "output"] {
+            if let Some(p) = input.get(key).and_then(Value::as_str) {
+                let p = ctx.resolve(p).display().to_string();
+                input[key] = p.into();
+            }
         }
         let call = self.registry.call_with_text(self.tool.name(), input, &actx);
         let result = tokio::select! {
@@ -1129,6 +1170,29 @@ mod tests {
         );
         let off = lines.last().unwrap();
         assert!(off.contains("send") && off.contains("[tools]"), "{off}");
+    }
+
+    /// A file `seal` (or `send_file`, `open_sealed`) reads is checked as
+    /// `read` checks it, and where it writes as `write` does.
+    #[test]
+    fn agent_tool_files_are_checked_like_reads() {
+        let t = tools(&Group::DEFAULT, webs());
+        let seal = t.tools.iter().find(|t| t.spec().name == "seal").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::testing::context(dir.path());
+        if let Ok(home) = std::env::var("HOME") {
+            let key = serde_json::json!({"to": ["me"], "path": format!("{home}/.ssh/id_ed25519")});
+            assert!(seal.protected(&key, &ctx).is_some());
+            assert!(seal.risky(&key, &ctx).is_some());
+        }
+        let inside = serde_json::json!({"to": ["me"], "path": "notes.txt"});
+        assert!(seal.risky(&inside, &ctx).is_none());
+        assert!(seal.protected(&inside, &ctx).is_none());
+        let hook =
+            serde_json::json!({"to": ["me"], "text": "x", "output": ".git/hooks/pre-commit"});
+        assert!(seal.protected(&hook, &ctx).is_some());
+        let away = serde_json::json!({"to": ["me"], "text": "x", "output": "/tmp/elsewhere.age"});
+        assert!(seal.risky(&away, &ctx).is_some());
     }
 
     #[test]

@@ -200,7 +200,7 @@
     <div class="prose">
       <ul>
         <li><strong>Memory</strong>: keys, values and tagged notes per agent, encrypted, with expiry and full-text search. Each entry records where it came from; reading one that came from the web taints the session.</li>
-        <li><strong>Sealing</strong> encrypts text or a file for you, your contacts or age keys. It can't leak anything, so it's on.</li>
+        <li><strong>Sealing</strong> encrypts text or a file for you, your contacts or age keys. For you and your contacts it's on and doesn't ask, as only you and they can open what it makes; for an <code>age1…</code> key, which could be anyone's, it asks you every time. Every seal is in the log.</li>
         <li><strong>Sending</strong> goes to your own devices, or to contacts you list (<code>--send-to me,sam</code>), through cloak's end-to-end encrypted messaging. Off until you turn it on, and after reading the web it asks.</li>
       </ul>
       <p>Profiles, credentials, memory and the log are kept in the <code>agents</code> folder of cloak's settings, encrypted with the vault under a key of their own.</p>

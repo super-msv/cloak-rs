@@ -1260,7 +1260,9 @@ route, how many requests went directly, and how many values were redacted.
     you commit. List one in `allow_write` to make it writable.
   - **Hidden**: your secrets wherever that part of the home folder shows
     (`~/.ssh`, `~/.gnupg`, cloud keys, `~/.cargo/credentials.toml`,
-    `~/.npmrc`, `~/.git-credentials`...). `/run` isn't shown at all: no
+    `~/.npmrc`, `~/.git-credentials`, the claude and codex CLIs' sign-ins
+    `~/.claude/.credentials.json` and `~/.codex/auth.json`...). `/run`
+    isn't shown at all: no
     D-Bus, `docker.sock`, SSH or GPG agents, X11 or Wayland. Neither are
     devices (the GPU, sound, cameras, USB) or `/sys`, unless you allow
     them ([Devices](#devices-the-gpu-and-others)).
@@ -1401,6 +1403,11 @@ local services instead of getting 403 from the proxy. Nothing holds
 commands to the proxy here anyway, and a connection to this machine
 never leaves it. Your other variables still aren't passed on: they may
 hold tokens that a plain `env` would show the model.
+With `--direct` (or `--direct-commands`) as well, commands get no proxy
+at all: a server the agent starts or restarts connects as it would from
+your terminal, not through cloak. The model is told the same: that
+commands run on your machine without a sandbox and that restarting your
+services works, not that it's sandboxed.
 
 The proxy sends each connection through cloak's routes (VPN, or Tor), or
 directly only with `--direct`. It never connects to this machine or your
@@ -2952,10 +2959,11 @@ before the result; `--no-wait-agents` gives the result without waiting
 background sessions, subagents run in the foreground; in the editor, the
 `task` call's title says what its agent is doing as it goes.
 
-Built in: `explore` (read-only search of the code and the web; uses a local
-model when one is set up and answering, so exploring needn't leave the
-machine), `plan` (read-only, returns a plan) and `general` (all of the
-session's tools). Your own go in `.cloak/agents/NAME.md` (or
+Built in: `explore` (read-only search of the code and the web), `plan`
+(read-only, returns a plan) and `general` (all of the session's tools),
+all on the session's model: whatever you picked with `--llm`, `--model`
+or `/model`. A subagent runs on another model only when its file says
+so (`model: local`, or a provider and model). Your own go in `.cloak/agents/NAME.md` (or
 `.claude/agents/`, Claude Code's format works), or
 `~/.config/cloak/agents/` for every project:
 
@@ -2964,7 +2972,7 @@ session's tools). Your own go in `.cloak/agents/NAME.md` (or
 name: reviewer
 description: Reviews a change for bugs. Use after editing code.
 tools: read, glob, grep, shell     # leave out for all of the session's
-model: inherit                     # or PROVIDER, or PROVIDER/MODEL
+model: inherit                     # or local, PROVIDER, or PROVIDER/MODEL
 route: local                       # inherit, local, vpn, vpn:CC, tor
 ---
 You review code. Run the tests and report real problems only.
@@ -3005,7 +3013,7 @@ from a template; `@agent-NAME` in a message asks for that agent. Settings:
 max_parallel = 4      # how many run at once
 max_depth = 1         # 1: subagents can't start their own
 wake_on_report = true # a finished background agent's report starts a short turn
-# local = "ollama"    # the local model explore prefers (PROVIDER or PROVIDER/MODEL)
+# local = "ollama"    # the model an agent with `model: local` uses (PROVIDER or PROVIDER/MODEL)
 ```
 
 ## Specs: `/spec`

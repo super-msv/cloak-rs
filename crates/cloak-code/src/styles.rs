@@ -235,6 +235,7 @@ mod tests {
             root: Path::new("/p"),
             os: "linux",
             sandbox: "full",
+            confined: true,
             instructions: &[],
             skills: &[],
             secrets: &[],

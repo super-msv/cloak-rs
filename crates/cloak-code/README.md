@@ -72,8 +72,7 @@ A coding agent in your terminal, private by default.
   `attach ID` takes one back. Same permissions, sandbox and route as in
   the terminal; a question waits for you, never approved on its own. A
   per-user daemon on a private socket owns them, with no network listener.
-- **Subagents** for side work: `explore` (read-only, on a local model when
-  one answers), `plan`, `general`, or your own in `.cloak/agents/NAME.md`
+- **Subagents** for side work: `explore` (read-only), `plan`, `general`, or your own in `.cloak/agents/NAME.md`
   (Claude Code's `.claude/agents` work too), several at once, in the
   background by default: the conversation goes on and each report
   reaches the model when it's done. They're listed under the prompt with

@@ -31,10 +31,19 @@ esac
 
 # Three current headlines: proof the statement wasn't written in advance.
 # Fetched text, so no control characters (a terminal escape could hide a
-# line from the maintainer reading the file before signing it).
+# line from the maintainer reading the file before signing it): C0 and
+# DEL by tr; C1 (U+0080-U+009F, which some terminals take as escapes) and
+# the bidi controls (U+202A-U+202E, U+2066-U+2069, U+200E, U+200F,
+# U+061C, which reorder what's shown) by their UTF-8 bytes.
+c1=$(printf '\302[\200-\237]')
+bidi1=$(printf '\342\200[\216\217\252-\256]')
+bidi2=$(printf '\342\201[\246-\251]')
+alm=$(printf '\330\234')
 headlines=$(fetch https://feeds.bbci.co.uk/news/world/rss.xml |
     sed -n 's/.*<title><!\[CDATA\[\(.*\)\]\]><\/title>.*/\1/p' |
-    sed -n 2,4p | tr -d '\000-\010\013-\037\177' | cut -c1-200 | sed 's/^/  - /')
+    sed -n 2,4p | tr -d '\000-\010\013-\037\177' |
+    LC_ALL=C sed -e "s/$c1//g" -e "s/$bidi1//g" -e "s/$bidi2//g" -e "s/$alm//g" |
+    cut -c1-200 | sed 's/^/  - /')
 [ -n "$headlines" ] || { echo "canary.sh: couldn't read the headlines" >&2; exit 1; }
 
 cat >"$out" <<EOF

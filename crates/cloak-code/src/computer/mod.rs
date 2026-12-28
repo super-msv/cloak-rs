@@ -404,6 +404,8 @@ impl Computers {
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
+                    // What the Linux desktop is started with.
+                    let _ = (sandbox, &self.egress, &self.runtime);
                     return Err(
                         "the sandboxed virtual desktop is Linux only for now: use the \
                          browser-only sandbox (`--computer browser`)"

@@ -3,6 +3,73 @@
 What changed in each release of cloak, newest first. Every crate, the
 Python package and the desktop app share one version number.
 
+## 0.8.5 (2026-12-28)
+
+- **Security, D-Bus:** zbus 6.9 fixes RUSTSEC-2026-0724 (a D-Bus message
+  with an unknown header field stopped zbus reading its connection).
+  Computer use's desktop-portal backend and the desktop app's sleep
+  listener on the system bus now use it. The desktop app's notification
+  and "show in folder" plugins still use zbus 5 (no fixed release yet),
+  on your session bus only.
+
+- **Code:** with `--no-sandbox`, the model was still told its commands
+  ran sandboxed, so it said it couldn't restart your services when it
+  could. It's now told they run on your machine, in your session, with
+  localhost reached directly. With `--direct` (or `--direct-commands`)
+  too, commands no longer get cloak's proxy variables, so a server the
+  agent restarts connects as one you start from your terminal does.
+- **Code:** the built-in `explore` subagent ran on any local model it
+  could find (one on your network too) instead of the model you chose.
+  It now uses the session's model, like the other built-ins; an agent
+  file can still ask for `model: local`.
+- **Security, system VPN:** started by the desktop app with your
+  settings folder, the system VPN took `CLOAK_CACHE_DIR` from it, so
+  something running as you could choose the server lists root uses, in a
+  folder it writes to. Root now keeps its own cache, and the server-list
+  cache's temporary file is always made new (never through a link).
+- **Security, agents:** the `seal` tool asks you before sealing for an
+  `age1…` key (it could be anyone's) and records every seal in the audit
+  log. In cloak code, a file it seals, sends or opens is checked as
+  `read` checks it: outside the project it's risky, and a secret file
+  (`~/.ssh`, …) always asks.
+- **Security, messaging:** a group member's name, given by whoever added
+  them, is cleaned of escape sequences everywhere it's shown
+  (`cloak group show` printed it as it came).
+- **Canary:** `contrib/check-canary.sh` reads the date from the signed
+  text only (a `Date:` line added outside it counted) and refuses one in
+  the future.
+- **CI:** checks run on pull requests again: they cloned the branch
+  named by the run, which a pull request doesn't have.
+- **Security, code:** the claude and codex CLIs' sign-ins
+  (`~/.claude/.credentials.json`, `~/.codex/auth.json`) are hidden from
+  commands like `~/.ssh` is, where the sandbox shows your home folder.
+  A provider header named anything (`X-Org`) is scrubbed like a key when
+  its value looks like one. `/walkthrough` takes saved secrets out of the
+  prompt and commands it shows. Plugins are fetched over https only
+  (`http://` URLs are refused, and git won't follow a redirect to http).
+  `/taint off` and `/taint on` are in the audit log.
+- **Security, agents:** private hosts are recognised as the web tools
+  recognise them: names without a dot, a trailing dot, `.corp`,
+  `.intranet`, `.home` and the rest, not only `localhost`, `.local`,
+  `.internal`, `.lan` and `.home.arpa`. `send_file` checks every file for
+  secrets before it goes, not only text files.
+- **Privacy, code:** a name or term you listed for placeholders is found
+  when it's wrapped onto the next line too.
+- **Python:** `e2e_seal` seals for contacts with their post-quantum keys
+  when all are known, as `cloak seal` does (it always used X25519).
+- **Desktop app:** sealing for someone whose post-quantum key isn't known
+  yet says it used X25519 keys, as `cloak seal` does. A message whose
+  sender couldn't be verified says so in words, and its notification
+  too, not only with an icon.
+- **Canary:** `contrib/canary.sh` also strips C1 and bidi control
+  characters from the headlines it fetches.
+- **Releases:** the nightly tag moves to a commit once that commit's
+  files are up, not before they're built.
+- **Docs:** the relay's "keeps no logs" says what it means (Workers Logs
+  off; Cloudflare still sees connections); reproducible builds are the
+  Linux x86_64 build's; stale notes on changing your identity key and a
+  relay limit per address are fixed.
+
 ## 0.8.4 (2026-12-21)
 
 - **Code:** with `--no-sandbox`, a service an agent started or

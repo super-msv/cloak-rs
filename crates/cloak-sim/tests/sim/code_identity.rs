@@ -397,6 +397,11 @@ fn unenforced(seed: u64, d: &Path, trace: &mut Vec<String>) -> Result<(), String
                 .collect();
             let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
             let url = format!("http://{auth}@127.0.0.1:{port}");
+            let off = matches!(level, Level::Off(_));
+            // No sandbox and direct connections allowed by you (not the
+            // system VPN covering it): no proxy, as from your terminal.
+            // Anywhere else, the proxy.
+            let direct = off && !vpn && allowed;
             for k in [
                 "HTTPS_PROXY",
                 "HTTP_PROXY",
@@ -404,8 +409,9 @@ fn unenforced(seed: u64, d: &Path, trace: &mut Vec<String>) -> Result<(), String
                 "https_proxy",
                 "http_proxy",
             ] {
-                if get(k) != Some(url.as_str()) {
-                    return fail(NAME, seed, format!("{k} = {:?}", get(k)));
+                let want = (!direct).then_some(url.as_str());
+                if get(k) != want {
+                    return fail(NAME, seed, format!("{k} = {:?}, direct {direct}", get(k)));
                 }
             }
             if get("USER") != Some("user") || get("TZ") != Some("UTC") {
@@ -421,8 +427,7 @@ fn unenforced(seed: u64, d: &Path, trace: &mut Vec<String>) -> Result<(), String
             // No sandbox: this machine stays out of the proxy (nothing
             // holds commands to it, and loopback never leaves), so local
             // services they start or call work.
-            let off = matches!(level, Level::Off(_));
-            if off && get("NO_PROXY") != Some(cloak_code::sandbox::LOOPBACK) {
+            if off && !direct && get("NO_PROXY") != Some(cloak_code::sandbox::LOOPBACK) {
                 return fail(NAME, seed, format!("NO_PROXY {:?}", get("NO_PROXY")));
             }
             for (k, _) in &env {

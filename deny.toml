@@ -22,6 +22,14 @@ ignore = [
     # client only verifies relays' RSA signatures with their public keys:
     # nothing here decrypts with an RSA private key. No fixed release exists.
     { id = "RUSTSEC-2023-0071", reason = "no RSA private-key decryption anywhere; Arti verifies public-key signatures only" },
+    # A D-Bus message with an unknown header field stops zbus before 6.9
+    # reading its connection. cloak's own code uses 6.9 (cloak-computer,
+    # and the desktop app's system-bus sleep listener). Only the desktop
+    # app's Tauri notification and opener plugins, at their latest
+    # releases, still need zbus 5, on the session bus: a program running
+    # as you could stop the app's notifications or "show in folder", no
+    # more. Drop this once they move to zbus 6.9.
+    { id = "RUSTSEC-2026-0724", reason = "only Tauri's notification/opener plugins (latest releases) still on zbus 5, session bus; cloak's own code uses 6.9" },
 ]
 
 [licenses]

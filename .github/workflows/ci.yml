@@ -20,8 +20,13 @@ permissions:
 
 env:
   # A plain clone rather than actions/checkout: it detects the repository's
-  # SHA-256 object format by itself.
-  CLONE: git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" .
+  # SHA-256 object format by itself. Then the commit this run is for, on a
+  # push or a pull request (whose ref, `refs/pull/N/merge`, is no branch
+  # to clone).
+  CLONE: |
+    git clone -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" .
+    git fetch -q --depth 1 origin "$GITHUB_SHA" || git fetch -q --depth 1 origin "$GITHUB_REF"
+    git checkout -q --detach FETCH_HEAD
   CARGO_TERM_COLOR: always
 
 jobs:

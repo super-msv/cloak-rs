@@ -1220,8 +1220,11 @@ pub async fn seal(
     if me {
         keys.push(*you.public());
     }
-    let (recipients, _) = cloak_send::seal::recipients_for(&core.dir, &you, &keys);
+    let (recipients, post_quantum) = cloak_send::seal::recipients_for(&core.dir, &you, &keys);
     let pass = passphrase.filter(|p| !p.is_empty());
+    // Said once it's sealed, as `cloak seal` says it, rather than quietly
+    // classical.
+    let classical = pass.is_none() && !recipients.is_empty() && !post_quantum;
     if recipients.is_empty() && pass.is_none() {
         return Err("choose who can open it, or a passphrase".into());
     }
@@ -1264,6 +1267,14 @@ pub async fn seal(
             }
             std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
             out.push(dest.display().to_string());
+        }
+        if classical {
+            let _ = app.emit(
+                "toast",
+                "Sealed with X25519 keys, which a future quantum computer could break: a \
+                 contact's post-quantum key comes with their prekeys, once you've sent them \
+                 something.",
+            );
         }
         Ok(out)
     })

@@ -160,9 +160,11 @@ pub async fn send(ctx: &Context, to: &Recipient, what: Payload<'_>) -> Result<Se
     };
     let text_to_check = match what {
         Payload::Text(t) => Some(t.to_string()),
+        // Any file, text or not: a key inside an archive or a document
+        // is still readable text among the rest.
         Payload::File(p) => std::fs::read(p)
             .ok()
-            .and_then(|b| String::from_utf8(b).ok()),
+            .map(|b| String::from_utf8_lossy(&b).into_owned()),
     };
     let findings = text_to_check
         .as_deref()

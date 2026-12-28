@@ -20,22 +20,6 @@ use url::{Host, Url};
 
 use crate::error::{Error, Result};
 
-/// Name suffixes that only mean something on a local network.
-const LOCAL_SUFFIXES: &[&str] = &[
-    "localhost",
-    "local",
-    "internal",
-    "intranet",
-    "lan",
-    "home",
-    "corp",
-    "private",
-    "localdomain",
-    "home.arpa",
-    "in-addr.arpa",
-    "ip6.arpa",
-];
-
 /// Whether `ip` must not be fetched: anything that isn't a public unicast
 /// address.
 ///
@@ -56,13 +40,7 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
 /// `*.local`, `*.internal`, `*.lan`, `*.home.arpa`…, or a name without a
 /// dot.
 pub fn is_local_name(name: &str) -> bool {
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    if !name.contains('.') {
-        return true;
-    }
-    LOCAL_SUFFIXES
-        .iter()
-        .any(|s| name == *s || name.ends_with(&format!(".{s}")))
+    cloak_reqwest::address::is_local_name(name)
 }
 
 /// Checks a URL before it is fetched: the scheme, and a host that isn't

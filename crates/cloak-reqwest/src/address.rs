@@ -3,6 +3,47 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+/// Name suffixes that only mean something on a local network.
+pub const LOCAL_SUFFIXES: &[&str] = &[
+    "localhost",
+    "local",
+    "internal",
+    "intranet",
+    "lan",
+    "home",
+    "corp",
+    "private",
+    "localdomain",
+    "home.arpa",
+    "in-addr.arpa",
+    "ip6.arpa",
+];
+
+/// Whether a host name only means something locally: `localhost`,
+/// `*.local`, `*.internal`, `*.lan`, `*.corp`, `*.home.arpa`…, or a name
+/// without a dot (a search domain would complete it to a local one).
+/// Case and a trailing dot don't matter.
+///
+/// # Examples
+///
+/// ```
+/// use cloak_reqwest::address::is_local_name;
+///
+/// assert!(is_local_name("printer.local"));
+/// assert!(is_local_name("Intranet.Corp."));
+/// assert!(is_local_name("router"));
+/// assert!(!is_local_name("example.com"));
+/// ```
+pub fn is_local_name(name: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    if !name.contains('.') {
+        return true;
+    }
+    LOCAL_SUFFIXES
+        .iter()
+        .any(|s| name == *s || name.ends_with(&format!(".{s}")))
+}
+
 /// Whether `ip` is a public unicast address: not loopback, private,
 /// shared (CGNAT), link-local (cloud metadata), multicast, reserved or
 /// documentation, nor cloak's fake DNS range; IPv6 forms that carry an

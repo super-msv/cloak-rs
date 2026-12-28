@@ -328,10 +328,15 @@ async fn collect(
             continue;
         }
         let msg = to_msg(&item, &name);
-        let note = match msg.kind.as_str() {
+        let mut note = match msg.kind.as_str() {
             "file" => format!("{name} sent you a file"),
             _ => format!("A message from {name}"),
         };
+        // Not the same as any other: whoever has your identity key could
+        // have made it.
+        if !item.sender_verified {
+            note.push_str(" (sender unverified)");
+        }
         core.post(&conv, msg, true);
         core.notify(&note);
     }

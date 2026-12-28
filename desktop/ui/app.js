@@ -786,7 +786,8 @@ function row(m, c, first, fresh, P) {
   }
   if (!m.mine && m.sender_verified === false) {
     const why = "Sender unverified: it didn't come through your prekeys, so whoever has your identity key could have made it. Expected only right after pairing or linking, or after a week offline.";
-    meta.append(h("span", { class: "fs-mark", title: why, "aria-label": why, role: "img" }, icon("alert")));
+    // In words, not only an icon: it's the one that matters most.
+    meta.append(h("span", { class: "fs-mark warn-text", title: why, "aria-label": why, role: "img" }, icon("alert"), "Sender unverified"));
   }
   if (m.expires_at) {
     const gone = `Disappears ${untilGone(m.expires_at)}`;

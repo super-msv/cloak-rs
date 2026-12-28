@@ -185,10 +185,11 @@ pub fn builtin() -> Vec<AgentDef> {
             "explore",
             "Fast, read-only search of the code (and the web, if the session has it): finding \
              files, definitions, callers, how something works. Give it a precise question; it \
-             answers with paths and line numbers. Uses a local model when one is set up, so \
-             exploring needn't leave this machine.",
+             answers with paths and line numbers.",
             Some(READ_ONLY),
-            ModelChoice::PreferLocal,
+            // The session's model, as you chose it: a local one only
+            // when you say so (`model: local` in an agent file).
+            ModelChoice::Inherit,
             "You explore code to answer one question. Search widely with grep and glob, read \
              what matters, and stop as soon as you can answer. You can't change anything. \
              Report what you found concisely: file paths with line numbers, the relevant \
@@ -570,6 +571,11 @@ mod tests {
         let defs = load(&[(p.clone(), true), (u.clone(), false)]);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["explore", "helper", "plan", "general"]);
+        // None of the built-ins goes to another model than yours.
+        assert!(
+            builtin().iter().all(|d| d.model == ModelChoice::Inherit),
+            "built-in agents run on the session's model"
+        );
         assert_eq!(defs[0].description, "mine");
         assert!(matches!(defs[0].source, Source::Project(_)));
         assert!(matches!(defs[1].source, Source::User(_)));

@@ -926,8 +926,16 @@ pub enum Location {
 /// `ssh` URL, which would connect outside cloak's proxy).
 pub fn source(arg: &str, cwd: &Path) -> Result<Location, String> {
     let a = arg.trim();
-    if a.starts_with("https://") || a.starts_with("http://") {
+    if a.starts_with("https://") {
         return Ok(Location::Git(a.to_string()));
+    }
+    // Plain http: whoever is on the way (a VPN server, say) could change
+    // the plugin's code as it comes.
+    if a.starts_with("http://") {
+        return Err(format!(
+            "{a}: cloak-code fetches plugins over https only (over plain http anyone on the \
+             way could change their code): use the repository's https:// URL"
+        ));
     }
     if a.starts_with("git@") || a.starts_with("ssh://") || a.starts_with("git://") {
         return Err(format!(
@@ -1002,8 +1010,6 @@ pub fn git_clone(url: &str, rev: Option<&str>, dest: &Path, proxy: &str) -> std:
             "protocol.allow=never",
             "-c",
             "protocol.https.allow=always",
-            "-c",
-            "protocol.http.allow=always",
             "clone",
             "--quiet",
             "--no-recurse-submodules",
@@ -1070,9 +1076,7 @@ pub fn market_plugins(root: &Path) -> Result<(String, Vec<Listed>), String> {
                     None => continue,
                 },
                 Some("url" | "git") => match o.get("url").and_then(Value::as_str) {
-                    Some(u) if u.starts_with("https://") || u.starts_with("http://") => {
-                        Location::Git(u.to_string())
-                    }
+                    Some(u) if u.starts_with("https://") => Location::Git(u.to_string()),
                     _ => continue,
                 },
                 _ => continue,
@@ -1318,6 +1322,8 @@ pub(crate) mod tests {
             Location::Folder(d.path().join("here"))
         );
         let e = source("git@github.com:o/r.git", d.path()).unwrap_err();
+        assert!(e.contains("https only"), "{e}");
+        let e = source("http://example.com/x.git", d.path()).unwrap_err();
         assert!(e.contains("https only"), "{e}");
     }
 

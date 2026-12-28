@@ -168,8 +168,8 @@ fn debug_file_is_plain_and_not_ephemeral() {
 
 /// Without a sandbox, nothing keeps a command to cloak's proxy: it runs
 /// only once you allow direct connections for commands (or with the
-/// system VPN on), and then still with the proxy and a clean environment
-/// that says nothing about you.
+/// system VPN on), and then with a clean environment that says nothing
+/// about you (and no proxy: you allowed direct connections).
 #[test]
 fn unenforced_commands_need_an_opt_in() {
     let e = env();
@@ -200,8 +200,9 @@ fn unenforced_commands_need_an_opt_in() {
         all.contains("cloak up") && all.contains("--direct-commands"),
         "{all}"
     );
-    // Opted in: it runs, with the proxy, without your variables. (The
-    // script is a Unix shell's; cmd.exe has no env or touch.)
+    // Opted in: it runs, without your variables, and (no sandbox, direct
+    // allowed) without the proxy, as from your terminal. (The script is a
+    // Unix shell's; cmd.exe has no env or touch.)
     if cfg!(windows) {
         return;
     }
@@ -212,7 +213,7 @@ fn unenforced_commands_need_an_opt_in() {
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let env = std::fs::read_to_string(e.project.join("env.txt")).unwrap();
-    assert!(env.contains("HTTPS_PROXY=http://"), "{env}");
+    assert!(!env.contains("HTTPS_PROXY="), "{env}");
     assert!(!env.contains("tok_FAKEVALUE"), "{env}");
     assert!(
         env.contains("USER=user\n") && env.contains("TZ=UTC\n"),

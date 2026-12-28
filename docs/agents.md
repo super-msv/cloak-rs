@@ -199,8 +199,13 @@ cloak agent memory namespaces
   contact through cloak send. They're off until you name who the agent may
   send to: `cloak agent profile set coder --send-to me,sam`, and the server
   is started with `--tools …,send`.
-- `seal` encrypts text or a file for you, your contacts or age keys. It
-  can't leak anything, so it's on by default.
+- `seal` encrypts text or a file for you, your contacts or age keys. For
+  you and your contacts it's on by default and doesn't ask: only you and
+  they can open what it makes. An `age1…` key could be anyone's, so
+  sealing for one asks you every time (an MCP client that can't ask can
+  only seal for you and contacts). Every seal is in the audit log. In
+  cloak code, a file it seals from outside the project, or one of your
+  secret files (`~/.ssh`, `~/.aws`, …), asks like `read` does.
 - `open_sealed` decrypts a file for the agent and asks you every time
   (`--tools …,open`).
 

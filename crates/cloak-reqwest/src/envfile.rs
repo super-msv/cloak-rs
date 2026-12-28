@@ -109,6 +109,17 @@ pub fn allowed(key: &str) -> bool {
     PREFIXES.iter().any(|p| key.starts_with(p)) && !NEVER.contains(&key)
 }
 
+/// Whether root, reading a folder someone else owns (the desktop app's
+/// `--credentials`), may take this variable from it. Where root caches
+/// server lists and blocklists is root's own: from a user's file it would
+/// be a folder they write to, so they'd choose the servers the whole
+/// system goes through, and root's writes there could be pointed (by a
+/// link) at any file.
+pub fn root_may_take(key: &str) -> bool {
+    const ROOT_NEVER: &[&str] = &["CLOAK_CACHE_DIR"];
+    allowed(key) && !ROOT_NEVER.contains(&key)
+}
+
 /// The variables [`load_default`] set, so programs cloak starts can be
 /// started without them (they're credentials).
 pub fn loaded() -> Vec<String> {
@@ -164,6 +175,14 @@ fn load_file(path: &Path, confine: Option<&Path>) -> std::io::Result<Vec<String>
         if !allowed(&key) {
             warnings.push(format!(
                 "{}: ignoring {key} (only cloak's and VPN providers' settings belong here)",
+                path.display()
+            ));
+            continue;
+        }
+        if confine.is_some() && !root_may_take(&key) {
+            warnings.push(format!(
+                "{}: ignoring {key}: the system VPN keeps its own (a folder anyone but root \
+                 can write to would let them change what root reads and writes)",
                 path.display()
             ));
             continue;
@@ -232,6 +251,14 @@ mod tests {
         ] {
             assert!(!allowed(k), "{k}");
         }
+    }
+
+    #[test]
+    fn root_keeps_its_own_cache() {
+        assert!(allowed("CLOAK_CACHE_DIR"));
+        assert!(!root_may_take("CLOAK_CACHE_DIR"));
+        assert!(root_may_take("IVPN_PRIVATE_KEY"));
+        assert!(!root_may_take("LD_PRELOAD"));
     }
 
     #[test]
